@@ -277,7 +277,9 @@ export const CeilingDesignerModal = ({
   const [error, setError] = useState('');
   const [loadedAt, setLoadedAt] = useState(null);
   const [confirmLowConfidence, setConfirmLowConfidence] = useState(false);
-  const [applyScope, setApplyScope] = useState('room');
+  // Most users expect Create ceiling to cover the complete selected floor.
+  // The room-only scope remains available as an explicit opt-in.
+  const [applyScope, setApplyScope] = useState('floor');
   const [previewError, setPreviewError] = useState('');
   const [applyingCeiling, setApplyingCeiling] = useState(false);
   const requestVersionRef = useRef(0);
@@ -453,6 +455,8 @@ export const CeilingDesignerModal = ({
       setLevels(payload.levels);
       setSelectedLevelId(nextLevelId);
       setSelectedRoomId(firstRoom?.id || '');
+      const areasOnSelectedLevel = detectedRooms.filter((room) => room.levelId === nextLevelId);
+      setApplyScope(preferredRoom ? 'room' : (areasOnSelectedLevel.length > 1 ? 'floor' : 'room'));
       setHeightOverrides(Object.fromEntries(detectedRooms.map((room) => [
         room.id,
         round3(safeNumber(room.recommendedCeilingY, safeNumber(room.floorY, 0) + 2.7)),
@@ -917,7 +921,7 @@ export const CeilingDesignerModal = ({
                       </label>
                     )}
 
-                    {previewDesign && !previewError && <div className="flex items-center gap-2 text-[10px] text-emerald-700 dark:text-emerald-300"><Check className="h-3.5 w-3.5"/> Live preview active in the 3D viewport</div>}
+                    {previewDesign && !previewError && <div className="flex items-start gap-2 text-[10px] text-emerald-700 dark:text-emerald-300"><Check className="mt-0.5 h-3.5 w-3.5 shrink-0"/><span>Live preview active in the 3D viewport. {applyScope === 'floor' ? `The preview shows the selected area; Apply to ${targetRooms.length} areas creates a separate ceiling for every detected area on this floor.` : 'Only the selected area will be updated.'}</span></div>}
                     {previewError && <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-[10px] text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200"><AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0"/>{previewError}</div>}
                   </>
                 ) : (

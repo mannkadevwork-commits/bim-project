@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { applyMaterialDefinitionToSceneTarget as applySceneMaterial, applyMaterialDefinitionToObjects as applySceneMaterials, normalizeMaterialDefinition } from '../utils/materialScene';
 import { generateGlbThumbnail } from '../utils/glbThumbnail';
 import { perfFetch, perfLog, perfTimer } from '../utils/perfLogger';
@@ -8,10 +8,13 @@ import {
   cloneProjectState,
   createInitialProjectState,
   projectStatesEqual,
+  resolveProjectStateSaveArgument,
 } from './projectHistory';
 import { applyGLBPlacementTransform, getGLBPlacementTarget, getGLBRotation, getGLBScale, isGLBModel } from '../engine/assets/GLBAssetTransform';
 import { markAssetTransformApplied } from '../engine/assets/assetTransformIdentity';
 import { sanitizeWallHostRecord } from '../engine/placement/wallHostPlacement.mjs';
+import { resolveMaterialTargetIdentity, resolveVisibleNativeIsolationSceneTarget } from '../engine/materialTargetIdentity.mjs';
+import { normalizeSketchDocument, syncRoomPropertiesFromSketchDocument } from '../utils/sketchDocument.mjs';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 
@@ -155,6 +158,7 @@ const normalizeProjectStatePayload = (value) => ({
   materials: value?.materials || {},
   furniture: sanitizePersistedFurniture(value?.furniture || []),
   structural_edits: value?.structural_edits || {},
+  sketchDocument: normalizeSketchDocument(value?.sketchDocument),
   roomProperties: value?.roomProperties && typeof value.roomProperties === 'object' && !Array.isArray(value.roomProperties)
     ? Object.fromEntries(Object.entries(value.roomProperties).map(([roomId, properties]) => [
         String(roomId),
@@ -642,8 +646,13 @@ export const useProjectSync = (activeProject) => {
     if (isSavingRef.current || !pendingSaveRef.current) return;
 
     const request = pendingSaveRef.current;
-    const { state, targetJobId, waiters = [] } = request;
-    const clientRevision = Number(request.clientRevision) || writeLocalProjectSnapshot(targetJobId, state);
+    const { targetJobId, waiters = [] } = request;
+    // Defensively recover from any stale queue entry created by a caller that
+    // accidentally forwarded a DOM/React event as the state override.
+    const state = resolveProjectStateSaveArgument(request.state, projectStateRef.current);
+    const clientRevision = request.state === state && Number(request.clientRevision)
+      ? Number(request.clientRevision)
+      : writeLocalProjectSnapshot(targetJobId, state);
     pendingSaveRef.current = null;
     isSavingRef.current = true;
     setSaveStatus('saving');
@@ -720,7 +729,9 @@ export const useProjectSync = (activeProject) => {
 
   const saveNow = (stateOverride) => {
     if (!jobId) return Promise.reject(new Error('No active project is available.'));
-    const stateToSave = stateOverride || projectStateRef.current;
+    // React passes a click/key event to handlers wired directly to onClick/onKeyDown.
+    // Never treat that event (or a DOM node) as a project-state override.
+    const stateToSave = resolveProjectStateSaveArgument(stateOverride, projectStateRef.current);
     const clientRevision = writeLocalProjectSnapshot(jobId, stateToSave);
     return new Promise((resolve, reject) => {
       const previousPending = pendingSaveRef.current?.targetJobId === jobId
@@ -978,11 +989,16 @@ export const useProjectSync = (activeProject) => {
 
   const applyMaterialDefinition = (viewerRef, selectedObject, definition, historyOptions = {}) => {
     if (!selectedObject || !viewerRef.current || !definition) return 0;
-    const isWall = !!selectedObject.isWall || String(selectedObject.type || '').toLowerCase().includes('ifcwall');
+    const targetIdentity = resolveMaterialTargetIdentity(selectedObject);
+    const sceneTargetId = targetIdentity.sceneTargetId;
+    const stateTargetId = targetIdentity.stateTargetId;
+    if (!sceneTargetId || !stateTargetId) return 0;
+
+    const isWall = targetIdentity.isWall;
     const normalized = normalizeMaterialDefinition(
       isWall ? { ...definition, surfaceScope: definition.surfaceScope || 'both' } : definition
     );
-    const previous = projectStateRef.current?.materials?.[selectedObject.id];
+    const previous = projectStateRef.current?.materials?.[stateTargetId];
 
     let sceneDefinition = normalized;
     let nextWallState = null;
@@ -1000,14 +1016,27 @@ export const useProjectSync = (activeProject) => {
       sceneDefinition = nextWallState;
     }
 
-    // Render from the full side-aware state immediately. This prevents changing
-    // the interior from accidentally clearing an already-customized exterior.
-    void applySceneMaterial(viewerRef.current, selectedObject.id, sceneDefinition);
+    // The visible isolated cut-wall model is the viewport target. The original
+    // IFC GlobalId is the persistence/compiler target. Keep those identities
+    // separate so a later repaint does not hit the hidden uncut source wall.
+    void applySceneMaterial(viewerRef.current, sceneTargetId, sceneDefinition)
+      .then((applied) => {
+        if (!applied && targetIdentity.isNativeIsolation) {
+          setToastMessage(normalized.kind === 'color'
+            ? 'The saved wall colour could not be rendered on its isolated Xeokit preview. Check the browser console for the scene target.'
+            : 'The finish is saved for final rendering, but Xeokit could not build a texture preview for this isolated wall. Check that the cut-wall IFC exposes renderable meshes.');
+        }
+      })
+      .catch((error) => {
+        if (targetIdentity.isNativeIsolation) {
+          setToastMessage(`Xeokit could not preview this wall finish: ${error?.message || 'material application failed'}`);
+        }
+      });
     if (normalized.color) setCustomColor(normalized.color);
 
     setProjectStateTracked(prev => {
       const nextMaterials = { ...(prev.materials || {}) };
-      nextMaterials[selectedObject.id] = nextWallState || normalized;
+      nextMaterials[stateTargetId] = nextWallState || normalized;
       return { ...prev, materials: nextMaterials };
     }, historyOptions);
     return 1;
@@ -1022,20 +1051,21 @@ export const useProjectSync = (activeProject) => {
     if (!viewer || !definition) return 0;
     const normalized = normalizeMaterialDefinition({ ...definition, surfaceScope: definition.surfaceScope || 'both' });
 
-    const wallIds = [];
+    const wallTargets = [];
     const metaObjects = viewer.metaScene?.metaObjects || {};
     Object.values(metaObjects).forEach(meta => {
       const type = String(meta?.type || '').toLowerCase();
-      if (!type.includes('ifcwall')) return;
-      const id = meta?.id;
-      if (!id || !viewer.scene.objects[id]) return;
-      wallIds.push(id);
+      if (!type.includes('ifcwall') && !type.includes('ifccurtainwall')) return;
+      const stateTargetId = meta?.id;
+      if (!stateTargetId || !viewer.scene.objects[stateTargetId]) return;
+      const sceneTargetId = resolveVisibleNativeIsolationSceneTarget(viewer.scene?.models, stateTargetId) || stateTargetId;
+      wallTargets.push({ stateTargetId, sceneTargetId });
     });
-    if (!wallIds.length) return 0;
+    if (!wallTargets.length) return 0;
 
     const stateBeforeApply = projectStateRef.current;
-    wallIds.forEach(id => {
-      const previous = stateBeforeApply?.materials?.[id];
+    wallTargets.forEach(({ stateTargetId, sceneTargetId }) => {
+      const previous = stateBeforeApply?.materials?.[stateTargetId];
       const { interior: currentInterior, exterior: currentExterior } = getExistingWallSurfaces(previous);
       const nextInterior = normalized.surfaceScope === 'exterior' ? currentInterior : { ...normalized, surfaceScope: null };
       const nextExterior = normalized.surfaceScope === 'interior' ? currentExterior : { ...normalized, surfaceScope: null };
@@ -1044,16 +1074,16 @@ export const useProjectSync = (activeProject) => {
         surfaceScope: 'scoped',
         surfaces: { interior: nextInterior || null, exterior: nextExterior || null },
       };
-      void applySceneMaterial(viewer, id, sceneDefinition);
+      void applySceneMaterial(viewer, sceneTargetId, sceneDefinition);
     });
 
     setCustomColor(normalized.color);
     setProjectStateTracked(prev => {
       const nextMaterials = { ...(prev.materials || {}) };
-      wallIds.forEach(id => {
-        const previous = nextMaterials[id];
+      wallTargets.forEach(({ stateTargetId }) => {
+        const previous = nextMaterials[stateTargetId];
         const { interior: currentInterior, exterior: currentExterior } = getExistingWallSurfaces(previous);
-        nextMaterials[id] = {
+        nextMaterials[stateTargetId] = {
           ...normalized,
           surfaceScope: 'scoped',
           surfaces: {
@@ -1065,7 +1095,7 @@ export const useProjectSync = (activeProject) => {
       return { ...prev, materials: nextMaterials };
     });
 
-    return wallIds.length;
+    return wallTargets.length;
   };
 
   const normalizeMatrix = (matrix) => {
@@ -1073,13 +1103,39 @@ export const useProjectSync = (activeProject) => {
     return Array.from(matrix, Number);
   };
 
+  const setFurnitureGroup = (instanceIds, groupId = null) => {
+    const ids = new Set((Array.isArray(instanceIds) ? instanceIds : []).map(String).filter(Boolean));
+    if (ids.size < 2) return 0;
+    let updatedCount = 0;
+    setProjectStateTracked((previous) => ({
+      ...previous,
+      furniture: (previous.furniture || []).map((item) => {
+        if (!ids.has(String(item?.instanceId || ''))) return item;
+        const next = { ...item };
+        if (groupId) next.groupId = String(groupId);
+        else delete next.groupId;
+        updatedCount += 1;
+        return next;
+      }),
+    }));
+    return updatedCount;
+  };
+
   // ACTION: Update asset transform
   const updateAsset = (viewerRef, selectedAssetId, axis, value, isRotation = false, isScale = false, transformOptions = {}) => {
     if (!selectedAssetId || !viewerRef.current) return;
     const assetModel = viewerRef.current.scene.models[selectedAssetId];
     if (!assetModel) return;
-    if (assetModel?._assetMeta?.windowHostWallId) {
-      setToastMessage('A hosted window is locked to its physical wall opening. Undo placement to remove it safely.');
+    const assetMeta = assetModel?._assetMeta || {};
+    const persistedAsset = (projectStateRef.current?.furniture || []).find(
+      (item) => String(item?.instanceId || '') === String(selectedAssetId),
+    );
+    const isStructurallyHosted = Boolean(
+      assetMeta.windowHostWallId || assetMeta.doorHostWallId || assetMeta.wallHostWallId || assetMeta.wallPlacementKind ||
+      persistedAsset?.windowHostWallId || persistedAsset?.doorHostWallId || persistedAsset?.wallHostWallId || persistedAsset?.wallPlacementKind
+    );
+    if (isStructurallyHosted) {
+      setToastMessage('This asset is attached to a structural host. Its transform is locked so the wall opening or mounting relationship stays intact.');
       return;
     }
     const numValue = parseFloat(value);
@@ -1666,15 +1722,77 @@ export const useProjectSync = (activeProject) => {
     if (typeof patch.name === 'string') safePatch.name = patch.name.trim().slice(0, 120);
     if (typeof patch.type === 'string') safePatch.type = patch.type.trim().slice(0, 48);
     if (!Object.keys(safePatch).length) return false;
-    setProjectStateTracked((previous) => ({
-      ...previous,
-      roomProperties: {
+    setProjectStateTracked((previous) => {
+      const sketch = normalizeSketchDocument(previous.sketchDocument);
+      let roomsChanged = false;
+      const rooms = sketch.rooms.map((room) => {
+        const matches = String(room.id) === id || String(room.sourceRoomId || '') === id
+          || String(room.navigationRoomId || '') === id;
+        if (!matches) return room;
+        const nextRoom = {
+          ...room,
+          ...(typeof safePatch.name === 'string' ? { name: safePatch.name } : {}),
+          ...(typeof safePatch.type === 'string' ? { type: safePatch.type } : {}),
+          revision: (Number(room.revision) || 1) + 1,
+        };
+        if (nextRoom.name !== room.name || nextRoom.type !== room.type) roomsChanged = true;
+        return nextRoom;
+      });
+      const sketchDocument = roomsChanged
+        ? normalizeSketchDocument({ ...sketch, rooms, revision: (Number(sketch.revision) || 0) + 1, updatedAt: new Date().toISOString() })
+        : previous.sketchDocument;
+      let nextRoomProperties = {
         ...(previous.roomProperties || {}),
         [id]: { ...(previous.roomProperties?.[id] || {}), ...safePatch },
-      },
-    }), { coalesceKey: `room-properties:${id}` });
+      };
+      if (roomsChanged) {
+        nextRoomProperties = syncRoomPropertiesFromSketchDocument(
+          nextRoomProperties, previous.sketchDocument, sketchDocument, false,
+        );
+      }
+      return { ...previous, sketchDocument, roomProperties: nextRoomProperties };
+    }, { coalesceKey: `room-properties:${id}` });
     return true;
   };
+
+  const projectStateMutationRef = useRef(setProjectStateTracked);
+  useEffect(() => {
+    projectStateMutationRef.current = setProjectStateTracked;
+  }, [setProjectStateTracked]);
+
+  const setSketchDocument = useCallback((document, options = {}) => {
+    const normalized = normalizeSketchDocument(document);
+    const roomUpdate = options.roomPropertiesUpdate;
+    const roomId = String(roomUpdate?.roomId || '').trim();
+    const patch = roomUpdate?.patch && typeof roomUpdate.patch === 'object' ? roomUpdate.patch : null;
+    const safePatch = {};
+    if (typeof patch?.name === 'string') safePatch.name = patch.name.trim().slice(0, 120);
+    if (typeof patch?.type === 'string') safePatch.type = patch.type.trim().slice(0, 48);
+
+    projectStateMutationRef.current((previous) => {
+      let nextRoomProperties = syncRoomPropertiesFromSketchDocument(
+        previous.roomProperties,
+        previous.sketchDocument,
+        normalized,
+        options.syncRoomProperties === true,
+      );
+      if (roomId && Object.keys(safePatch).length) {
+        nextRoomProperties = {
+          ...nextRoomProperties,
+          [roomId]: { ...(nextRoomProperties[roomId] || {}), ...safePatch },
+        };
+      }
+      return {
+        ...previous,
+        sketchDocument: normalized,
+        roomProperties: nextRoomProperties,
+      };
+    }, {
+      history: options.history !== false,
+      coalesceKey: options.coalesceKey || 'sketch-document',
+    });
+    return normalized;
+  }, []);
 
   const setRoomCeilingDesigns = (ceilings) => {
     const safeCeilings = Array.isArray(ceilings) ? ceilings.filter((item) => (
@@ -2015,6 +2133,7 @@ export const useProjectSync = (activeProject) => {
     applyMaterialDefinition,
     applyMaterialDefinitionToAllWalls,
     updateAsset,
+    setFurnitureGroup,
     deleteAsset,
     replaceAsset,
     spawnAsset,
@@ -2025,6 +2144,7 @@ export const useProjectSync = (activeProject) => {
     setAssetLightIntensity,
     setRoomCeilingDesigns,
     setRoomProperties,
+    setSketchDocument,
     setCeilingHiddenEntityIds,
     transformFurnitureForCalibration,
     repairLegacyCalibrationState,

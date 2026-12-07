@@ -39,6 +39,152 @@ const minDistanceToRing = (point, ring) => {
 const pointInRoom = (point, outer, holes) => pointInRing(point, outer)
   && !holes.some((hole) => pointInRing(point, hole));
 
+/** True when an X/Z point is inside the detected room and outside its holes. */
+export const isPointInsideRoomFootprint = (room, point) => {
+  const outer = normalizeRing(room?.boundary?.outer);
+  const holes = (Array.isArray(room?.boundary?.holes) ? room.boundary.holes : [])
+    .map(normalizeRing)
+    .filter((ring) => ring.length >= 3);
+  const normalized = { x: finite(point?.x, NaN), z: finite(point?.z, NaN) };
+  return Number.isFinite(normalized.x) && Number.isFinite(normalized.z)
+    && pointInRoom(normalized, outer, holes);
+};
+
+const roomPointClearance = (point, outer, holes) => {
+  let clearance = minDistanceToRing(point, outer);
+  for (const hole of holes) clearance = Math.min(clearance, minDistanceToRing(point, hole));
+  return clearance;
+};
+
+/**
+ * Keeps an object-focused camera inside the active room footprint. The ray is
+ * sampled from the selected object's centre (when safely inside) toward the
+ * requested camera position; it stops before crossing a wall boundary or a
+ * polygon hole. This is a geometric guard, not a physics collision solver.
+ */
+export const clampCameraEyeToRoom = (room, target, desiredEye, { margin = 0.22, samples = 48 } = {}) => {
+  if (!Array.isArray(desiredEye) || desiredEye.length < 3) return null;
+  const outer = normalizeRing(room?.boundary?.outer);
+  const holes = (Array.isArray(room?.boundary?.holes) ? room.boundary.holes : [])
+    .map(normalizeRing)
+    .filter((ring) => ring.length >= 3);
+  if (outer.length < 3) return null;
+
+  const desired = { x: finite(desiredEye[0], NaN), z: finite(desiredEye[2], NaN) };
+  const requestedTarget = { x: finite(target?.[0], NaN), z: finite(target?.[2], NaN) };
+  if (![desired.x, desired.z, requestedTarget.x, requestedTarget.z].every(Number.isFinite)) return null;
+
+  const safeInterior = findRoomInteriorPoint(room, 48, { avoidFurniture: false });
+  if (!safeInterior) return null;
+  const targetIsSafe = pointInRoom(requestedTarget, outer, holes)
+    && roomPointClearance(requestedTarget, outer, holes) >= margin;
+  const origin = targetIsSafe ? requestedTarget : safeInterior;
+
+  // Preserve the view vector from the actual object centre to the requested
+  // camera eye. When the target is on a wall boundary, translate that vector
+  // from a safe interior point instead of aiming the camera in an unrelated
+  // direction from the room centroid.
+  const offsetX = desired.x - requestedTarget.x;
+  const offsetZ = desired.z - requestedTarget.z;
+  const destination = { x: origin.x + offsetX, z: origin.z + offsetZ };
+  const isSafe = (point) => pointInRoom(point, outer, holes)
+    && roomPointClearance(point, outer, holes) >= margin;
+
+  let bestT = 0;
+  let low = 0;
+  let high = 1;
+  const iterations = Math.max(12, Math.min(28, Math.round(Math.log2(Math.max(16, Number(samples) || 48))) + 12));
+  for (let index = 0; index < iterations; index += 1) {
+    const t = (low + high) / 2;
+    const point = {
+      x: origin.x + (destination.x - origin.x) * t,
+      z: origin.z + (destination.z - origin.z) * t,
+    };
+    if (isSafe(point)) {
+      bestT = t;
+      low = t;
+    } else {
+      high = t;
+    }
+  }
+
+  const best = {
+    x: origin.x + (destination.x - origin.x) * bestT,
+    z: origin.z + (destination.z - origin.z) * bestT,
+  };
+  const floorY = finite(room?.floorY, 0);
+  const ceilingY = finite(room?.recommendedCeilingY, floorY + 2.8);
+  const minY = floorY + 0.45;
+  const maxY = Math.max(minY + 0.25, ceilingY - 0.12);
+  const requestedY = finite(desiredEye[1], floorY + 1.55);
+  return [best.x, Math.max(minY, Math.min(requestedY, maxY)), best.z];
+};
+
+/**
+ * Computes a high three-quarter overview pose that frames the complete room.
+ * The elevated eye clears the estimated wall top so near walls are less likely
+ * to obscure the furniture layout. The camera remains in orbit mode.
+ */
+export const getRoomOverviewCameraPose = (room, { fov = 54, padding = 1.2, direction = [1, 1.18, 1.08] } = {}) => {
+  const outer = normalizeRing(room?.boundary?.outer);
+  if (outer.length < 3) return null;
+  const xs = outer.map((point) => point.x);
+  const zs = outer.map((point) => point.z);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const minZ = Math.min(...zs), maxZ = Math.max(...zs);
+  const floorY = finite(room?.floorY, 0);
+  const ceilingY = finite(room?.recommendedCeilingY, floorY + 2.8);
+  const height = Math.max(ceilingY - floorY, 2.0);
+  const spanX = Math.max(maxX - minX, 0.5);
+  const spanZ = Math.max(maxZ - minZ, 0.5);
+
+  // Prefer the polygon area centroid so concave/L-shaped rooms don't focus the
+  // camera into an unrelated corner of their bounding rectangle. If the
+  // centroid falls outside a concave footprint or inside a hole, use the pole
+  // of inaccessibility as a guaranteed interior target.
+  let twiceArea = 0;
+  let centroidX = 0;
+  let centroidZ = 0;
+  for (let index = 0; index < outer.length; index += 1) {
+    const current = outer[index];
+    const next = outer[(index + 1) % outer.length];
+    const cross = current.x * next.z - next.x * current.z;
+    twiceArea += cross;
+    centroidX += (current.x + next.x) * cross;
+    centroidZ += (current.z + next.z) * cross;
+  }
+  const polygonCentroid = Math.abs(twiceArea) > 1e-8
+    ? { x: centroidX / (3 * twiceArea), z: centroidZ / (3 * twiceArea) }
+    : null;
+  const centroidValid = polygonCentroid && pointInRoom(
+    polygonCentroid,
+    outer,
+    (Array.isArray(room?.boundary?.holes) ? room.boundary.holes : []).map(normalizeRing).filter((ring) => ring.length >= 3),
+  );
+  const interior = centroidValid
+    ? polygonCentroid
+    : findRoomInteriorPoint(room, 48, { avoidFurniture: false });
+  const centerX = interior?.x ?? ((minX + maxX) / 2);
+  const centerZ = interior?.z ?? ((minZ + maxZ) / 2);
+  const center = [centerX, floorY + height * 0.42, centerZ];
+  const horizontalRadius = Math.max(...outer.map((point) => Math.hypot(point.x - centerX, point.z - centerZ)));
+  const radius = Math.hypot(horizontalRadius, height / 2);
+  const dirLength = Math.hypot(...direction.map((value) => finite(value, 0))) || 1;
+  const unit = direction.map((value) => finite(value, 0) / dirLength);
+  const safeFov = Math.max(35, Math.min(75, finite(fov, 54)));
+  const distanceForBounds = (radius / Math.sin((safeFov * Math.PI / 180) / 2)) * padding;
+  const minEyeY = ceilingY + Math.max(0.9, Math.max(spanX, spanZ) * 0.28);
+  const distanceForWallClearance = Math.max(0, minEyeY - center[1]) / Math.max(unit[1], 0.1);
+  const distance = Math.max(distanceForBounds, distanceForWallClearance, 2.2);
+  const eye = [
+    center[0] + unit[0] * distance,
+    center[1] + unit[1] * distance,
+    center[2] + unit[2] * distance,
+  ];
+  const aabb = [minX, floorY, minZ, maxX, ceilingY, maxZ];
+  return { roomId: room?.id ? String(room.id) : null, center, eye, look: center, up: [0, 1, 0], aabb, radius, distance, fov: safeFov };
+};
+
 /**
  * Finds a stable camera position inside a room polygon. A coarse pole-of-
  * inaccessibility search keeps the camera away from walls and polygon holes,
@@ -220,4 +366,248 @@ export const getRoomInteriorCameraPose = (room, { eyeHeight = 1.55, raySamples =
     clearance: interior.clearance,
     furnitureAvoided: interior.furnitureAvoided !== false,
   };
+};
+
+const cross2D = (ax, az, bx, bz) => ax * bz - az * bx;
+
+const clampNumber = (value, minimum, maximum) => Math.max(minimum, Math.min(maximum, value));
+
+const getRoomBoundarySegments = (outer, holes) => {
+  const rings = [outer, ...holes];
+  const segments = [];
+  rings.forEach((ring, ringIndex) => {
+    for (let index = 0; index < ring.length; index += 1) {
+      const a = ring[index];
+      const b = ring[(index + 1) % ring.length];
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const length = Math.hypot(dx, dz);
+      if (length <= 1e-8) continue;
+      segments.push({
+        a,
+        b,
+        dx,
+        dz,
+        length,
+        tangent: { x: dx / length, z: dz / length },
+        ringIndex,
+        edgeIndex: index,
+      });
+    }
+  });
+  return segments;
+};
+
+const segmentIntersectionParameters = (start, end, edge) => {
+  const rx = end.x - start.x;
+  const rz = end.z - start.z;
+  const sx = edge.b.x - edge.a.x;
+  const sz = edge.b.z - edge.a.z;
+  const denominator = cross2D(rx, rz, sx, sz);
+  if (Math.abs(denominator) <= 1e-10) return [];
+
+  const qpx = edge.a.x - start.x;
+  const qpz = edge.a.z - start.z;
+  const t = cross2D(qpx, qpz, sx, sz) / denominator;
+  const u = cross2D(qpx, qpz, rx, rz) / denominator;
+  if (t < -1e-8 || t > 1 + 1e-8 || u < -1e-8 || u > 1 + 1e-8) return [];
+  return [clampNumber(t, 0, 1)];
+};
+
+const pointOnSegmentAt = (start, end, t) => ({
+  x: start.x + (end.x - start.x) * t,
+  z: start.z + (end.z - start.z) * t,
+});
+
+/**
+ * Finds the furthest point on a movement segment that remains inside the room
+ * and at least `margin` metres from every outer wall and polygon hole. Boundary
+ * crossing parameters are included explicitly so narrow holes cannot be
+ * skipped by a coarse fixed-step sample.
+ */
+const clipRoomMovementSegment = (room, start, end, outer, holes, segments, margin, iterations = 24) => {
+  const isSafe = (point) => pointInRoom(point, outer, holes)
+    && roomPointClearance(point, outer, holes) >= margin + 1e-4;
+
+  if (!isSafe(start)) return { point: start, blocked: true, safe: false };
+  if (isSafe(end)) {
+    // Even when the endpoint is valid, the path may cross a concave notch or
+    // a polygon hole and emerge on the other side. Inspect all exact boundary
+    // intersections before accepting the endpoint.
+    const intersections = segments.flatMap((edge) => segmentIntersectionParameters(start, end, edge));
+    const parameters = [...new Set([0, ...intersections, 1].map((value) => Number(value.toFixed(10))))]
+      .sort((a, b) => a - b);
+    for (let index = 1; index < parameters.length; index += 1) {
+      const previousT = parameters[index - 1];
+      const currentT = parameters[index];
+      const midpoint = pointOnSegmentAt(start, end, (previousT + currentT) / 2);
+      const boundaryPoint = pointOnSegmentAt(start, end, currentT);
+      if (!isSafe(midpoint) || !isSafe(boundaryPoint)) {
+        let low = previousT;
+        let high = currentT;
+        for (let step = 0; step < iterations; step += 1) {
+          const middle = (low + high) / 2;
+          if (isSafe(pointOnSegmentAt(start, end, middle))) low = middle;
+          else high = middle;
+        }
+        return { point: pointOnSegmentAt(start, end, low), blocked: true, safe: true };
+      }
+    }
+    return { point: end, blocked: false, safe: true };
+  }
+
+  const intersections = segments.flatMap((edge) => segmentIntersectionParameters(start, end, edge));
+  const parameters = [...new Set([0, ...intersections, 1].map((value) => Number(value.toFixed(10))))]
+    .sort((a, b) => a - b);
+  let lastSafeT = 0;
+  const distance = Math.hypot(end.x - start.x, end.z - start.z);
+  const sampleCount = Math.max(8, Math.min(256, Math.ceil(distance / Math.max(margin * 0.5, 0.025))));
+  for (let sample = 1; sample <= sampleCount; sample += 1) {
+    parameters.push(sample / sampleCount);
+  }
+  const ordered = [...new Set(parameters.map((value) => Number(value.toFixed(10))))].sort((a, b) => a - b);
+
+  for (let index = 1; index < ordered.length; index += 1) {
+    const currentT = ordered[index];
+    const point = pointOnSegmentAt(start, end, currentT);
+    if (isSafe(point)) {
+      lastSafeT = currentT;
+      continue;
+    }
+
+    let low = lastSafeT;
+    let high = currentT;
+    for (let step = 0; step < iterations; step += 1) {
+      const middle = (low + high) / 2;
+      if (isSafe(pointOnSegmentAt(start, end, middle))) low = middle;
+      else high = middle;
+    }
+    return { point: pointOnSegmentAt(start, end, low), blocked: true, safe: true };
+  }
+
+  return { point: end, blocked: false, safe: true };
+};
+
+/**
+ * Resolves first-person movement against an authored or detected room polygon.
+ * The eye is kept inside the room footprint (and outside boundary holes),
+ * while tangential movement is projected along the nearest wall so the user
+ * can slide naturally instead of becoming stuck at a corner. The view vector
+ * is intentionally not handled here; CameraManager applies the eye correction
+ * to both eye and look only when this function actually blocks translation.
+ *
+ * @param {object} room Room with boundary.outer, optional boundary.holes,
+ *   floorY and recommendedCeilingY.
+ * @param {number[]} previousEye Last accepted camera eye [x, y, z].
+ * @param {number[]} desiredEye Camera eye after the requested movement.
+ * @param {{margin?:number, samples?:number, allowSlide?:boolean}} options
+ * @returns {number[]|null} Resolved eye position, or null for invalid geometry.
+ */
+export const resolveRoomCameraMovement = (
+  room,
+  previousEye,
+  desiredEye,
+  { margin = 0.10, samples = 48, allowSlide = true } = {},
+) => {
+  if (!Array.isArray(desiredEye) || desiredEye.length < 3) return null;
+  const outer = normalizeRing(room?.boundary?.outer);
+  const holes = (Array.isArray(room?.boundary?.holes) ? room.boundary.holes : [])
+    .map(normalizeRing)
+    .filter((ring) => ring.length >= 3);
+  if (outer.length < 3) return null;
+
+  const desiredValues = desiredEye.slice(0, 3).map(Number);
+  if (!desiredValues.every(Number.isFinite)) return null;
+  const previousValues = Array.isArray(previousEye) && previousEye.length >= 3
+    ? previousEye.slice(0, 3).map(Number)
+    : [];
+  const hasPrevious = previousValues.length === 3 && previousValues.every(Number.isFinite);
+
+  const interior = findRoomInteriorPoint(room, Math.max(36, Math.min(64, Number(samples) || 48)), { avoidFurniture: false });
+  if (!interior) return null;
+  const segments = getRoomBoundarySegments(outer, holes);
+  const maxUsableMargin = Math.max(0.015, interior.clearance * 0.45);
+  const safeMargin = clampNumber(Number(margin) || 0.10, 0.015, Math.min(0.35, maxUsableMargin));
+  const isSafe = (point) => pointInRoom(point, outer, holes)
+    && roomPointClearance(point, outer, holes) >= safeMargin + 1e-4;
+
+  let start = hasPrevious
+    ? { x: previousValues[0], z: previousValues[2] }
+    : { x: interior.x, z: interior.z };
+
+  if (!isSafe(start)) {
+    // When re-locking from outside (Free View), enter at a deterministic safe
+    // interior point. When the camera is already inside but too close to a
+    // wall, move only as far inward as needed along the line to the interior.
+    const wasInside = pointInRoom(start, outer, holes);
+    if (wasInside) {
+      let low = 0;
+      let high = 1;
+      for (let step = 0; step < 26; step += 1) {
+        const middle = (low + high) / 2;
+        const candidate = pointOnSegmentAt(start, interior, middle);
+        if (isSafe(candidate)) high = middle;
+        else low = middle;
+      }
+      start = pointOnSegmentAt(start, interior, high);
+    } else {
+      start = { x: interior.x, z: interior.z };
+    }
+  }
+
+  const desired = { x: desiredValues[0], z: desiredValues[2] };
+  let resolved = clipRoomMovementSegment(room, start, desired, outer, holes, segments, safeMargin, 26);
+  let bestPoint = resolved.point;
+
+  if (resolved.blocked && allowSlide) {
+    const delta = { x: desired.x - bestPoint.x, z: desired.z - bestPoint.z };
+    const candidates = segments
+      .map((edge) => ({
+        edge,
+        distance: distanceToSegment(bestPoint, edge.a, edge.b),
+      }))
+      .filter((entry) => entry.distance <= safeMargin + 0.18)
+      .sort((a, b) => a.distance - b.distance);
+
+    // Evaluate both adjacent wall tangents near a corner. This allows movement
+    // to slide along the useful face while rejecting the outward component.
+    const selected = candidates.length ? candidates.slice(0, 4) : segments
+      .map((edge) => ({ edge, distance: distanceToSegment(bestPoint, edge.a, edge.b) }))
+      .sort((a, b) => a.distance - b.distance)
+      .slice(0, 1);
+    let bestProgress = 0;
+    for (const { edge } of selected) {
+      const tangent = edge.tangent;
+      const distanceAlong = delta.x * tangent.x + delta.z * tangent.z;
+      if (Math.abs(distanceAlong) < 1e-4) continue;
+      const projected = {
+        x: bestPoint.x + tangent.x * distanceAlong,
+        z: bestPoint.z + tangent.z * distanceAlong,
+      };
+      const slideResult = clipRoomMovementSegment(
+        room,
+        bestPoint,
+        projected,
+        outer,
+        holes,
+        segments,
+        safeMargin,
+        26,
+      );
+      const progress = (slideResult.point.x - bestPoint.x) * delta.x
+        + (slideResult.point.z - bestPoint.z) * delta.z;
+      if (progress > bestProgress + 1e-7) {
+        bestProgress = progress;
+        bestPoint = slideResult.point;
+      }
+    }
+  }
+
+  const floorY = finite(room?.floorY, 0);
+  const ceilingY = finite(room?.recommendedCeilingY, floorY + 2.8);
+  const minY = floorY + 0.45;
+  const maxY = Math.max(minY + 0.25, ceilingY - 0.12);
+  const requestedY = desiredValues[1];
+  const y = clampNumber(requestedY, minY, maxY);
+  return [bestPoint.x, y, bestPoint.z];
 };

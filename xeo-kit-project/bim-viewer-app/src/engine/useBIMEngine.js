@@ -23,16 +23,18 @@ import { rememberNativeEntityRef, setNativeEntityVisibleForEdit as setNativeEnti
 import { calculateGrabPoint, translateMatrixWorld } from './stretch/TranslationController';
 import { CameraManager } from './CameraManager';
 import { applyGLBPlacementTransform, getGLBPlacementTarget, getGLBRotation, getGLBScale, isGLBModel, GLB_TRANSFORM_VERSION } from './assets/GLBAssetTransform';
-import { assetTransformSignature, markAssetTransformApplied } from './assets/assetTransformIdentity';
+import { assetTransformSignature, markAssetTransformApplied, isAssetTransformPending } from './assets/assetTransformIdentity';
 import { beginIFCRotation, updateIFCRotation, commitIFCRotationState, projectWorldToCanvas } from './assets/IFCRotationController';
 import { beginIFCResize, updateIFCResize, commitIFCResize, isIFCModel } from './stretch/IFCResizeController';
-import { applyMaterialDefinitionToSceneTarget, reconcileMaterialDefinitionsToScene, configureNativeIFCMaterialController, disposeNativeIFCMaterialController } from '../utils/materialScene';
+import { applyMaterialDefinitionToSceneTarget, reconcileMaterialDefinitionsToScene, configureNativeIFCMaterialController, configureNativeIFCMaterialControllerForSceneModel, disposeNativeIFCMaterialController } from '../utils/materialScene';
 import { perfFetch, perfLog, perfTimer } from '../utils/perfLogger';
 import { installGLBStudioLighting } from './utils/glbStudioLighting';
 import { createLightFixtureController } from './assets/LightFixtureController';
 import { createRoomCeilingController } from './assets/RoomCeilingController';
 import { createRoomSelectionController } from './assets/RoomSelectionController';
+import { createSketchGeometryController } from './assets/SketchGeometryController';
 import { findCeilingEntities } from './utils/ceilingVisibility';
+import { resolveVisibleNativeIsolationSceneTarget } from './materialTargetIdentity.mjs';
 
 const getNavCubeTheme = (isDarkMode) => ({
   color: isDarkMode ? '#1a2435' : '#eef2f7',
@@ -61,12 +63,30 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
     roomRegistryRef.current = null;
   }, [jobId]);
   const roomSelectionControllerRef = useRef(null);
+  const sketchGeometryControllerRef = useRef(null);
   const selectRoomBoundaryWallsRef = useRef(null);
   const selectPlacedAssetRef = useRef(null);
   const selectNativeElementRef = useRef(null);
   const loadersRef = useRef({});
   const ifcLoaderOwnerRef = useRef(null);
   const ifcAPIRef = useRef(null);
+  const registerNativeIsolationMaterialSource = (ifcBytes, sceneModel) => {
+    if (!viewerRef.current || !ifcAPIRef.current || !ifcBytes || !sceneModel?.id) return null;
+    try {
+      return configureNativeIFCMaterialControllerForSceneModel(
+        viewerRef.current,
+        ifcAPIRef.current,
+        ifcBytes,
+        sceneModel.id,
+      );
+    } catch (error) {
+      console.warn('[BIM Engine] Failed to configure isolated IFC material source:', {
+        sceneModelId: sceneModel.id,
+        error: error?.message || String(error),
+      });
+      return null;
+    }
+  };
   const sectionPlanesRef = useRef(null);
   const currentModelRef = useRef(null);
   // Keep direct references to native IFC entities before isolated/cut IFC models
@@ -493,6 +513,10 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
     const sceneMaterialDefinitions = Object.fromEntries(
       Object.entries(state.materials || {}).filter(([targetId]) => (
         state.structural_edits?.[targetId]?.visible !== false
+        // A hidden original wall can have a visible door/window-cut isolation.
+        // Keep its saved material in reconciliation so the finish is restored
+        // to that live preview instead of being discarded with the source.
+        || Boolean(resolveVisibleNativeIsolationSceneTarget(viewerRef.current?.scene?.models, targetId))
       ))
     );
     reconcileMaterialDefinitionsToScene(viewerRef.current, sceneMaterialDefinitions);
@@ -728,6 +752,13 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
 
       const desiredItem = furnitureById.get(instanceId);
       if (desiredItem) {
+        // Live placement inserts the SceneModel into scene.models before its GLB
+        // meshes/AABB are ready. Do not apply the semantic target using an
+        // origin fallback here: that moves the model before AssetManager captures
+        // its runtime bounds, causing only the first (not reloaded) hosted window
+        // to inherit a bad pivot. AssetManager applies the initial transform and
+        // the next committed project-state pass handles any subsequent edits.
+        if (isAssetTransformPending(model)) return;
         applyFurnitureStateToExistingModel(model, desiredItem);
         applyPersistedMaterialToModel(model, desiredItem, state);
         return;
@@ -796,6 +827,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
             nativeReplacement: item.nativeReplacement || null,
             nativeSourceId: item.nativeSourceId || item.id || null,
             isNativeIsolation,
+            onIFCLoaded: isNativeIsolation ? registerNativeIsolationMaterialSource : undefined,
             doorHostWallId: item.doorHostWallId || null,
             windowHostWallId: item.windowHostWallId || null,
             windowDimensions: item.windowDimensions || null,
@@ -897,6 +929,12 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       roomCeilingControllerRef.current?.sync(ceilingsNow, roomRegistryRef.current).catch((error) => {
         console.error('[BIM Engine] Could not sync room ceilings before furniture restore:', error);
       });
+      // Sketch geometry is a separate authored scene layer; reconcile it immediately
+      // on document edits instead of waiting for catalogue furniture restoration.
+      const sketchResult = sketchGeometryControllerRef.current?.sync(projectState?.sketchDocument);
+      if (sketchResult?.errors?.length) {
+        console.warn('[BIM Engine] Some manually authored sketch rooms could not be generated:', sketchResult.errors);
+      }
       restoreProjectStateToScene(projectState).then(() => {
         const latestState = projectStateRef.current || projectState;
         roomCeilingControllerRef.current?.sync(latestState?.ceilingDesigns || latestState?.ceilings || [], roomRegistryRef.current).catch((error) => {
@@ -1423,6 +1461,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
     lightFixtureControllerRef.current = createLightFixtureController(viewer);
     roomCeilingControllerRef.current = createRoomCeilingController(viewer);
     roomSelectionControllerRef.current = createRoomSelectionController(viewer);
+    sketchGeometryControllerRef.current = createSketchGeometryController(viewer);
     initializeIFCEngine();
 
     // GLTF/GLB picks are not guaranteed to have the same entity shape: depending
@@ -1496,16 +1535,25 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
 
         const furnitureItem = (projectStateRef.current.furniture || [])
           .find(item => item.instanceId === assetId);
+        const modelMeta = model?._assetMeta || {};
+        const isNativeIsolation = modelMeta.isNativeIsolation === true || furnitureItem?.isNativeIsolation === true;
+        const nativeSourceId = isNativeIsolation
+          ? String(modelMeta.nativeSourceId || furnitureItem?.nativeSourceId || furnitureItem?.id || '').trim() || null
+          : null;
+        const nativeSourceMeta = nativeSourceId ? viewer.metaScene.metaObjects[nativeSourceId] : null;
+        const nativeSourceType = nativeSourceMeta?.type || furnitureItem?.nativeSourceType || modelMeta.nativeSourceType || null;
+        const resolvedType = nativeSourceType || metaObject?.type || (furnitureItem?.fileType === 'glb' || furnitureItem?.file_type === 'glb' ? 'GLB Furniture' : '3D Asset');
 
         const groupedProperties = {};
         groupedProperties['General Details'] = [
-          { name: 'Element Name', value: metaObject?.name || furnitureItem?.name || 'Unnamed Asset' },
-          { name: 'IFC Class', value: metaObject?.type || 'GLB Asset' },
-          { name: 'Global ID', value: metaObject?.id || assetId },
+          { name: 'Element Name', value: nativeSourceMeta?.name || metaObject?.name || furnitureItem?.name || 'Unnamed Asset' },
+          { name: 'IFC Class', value: resolvedType },
+          { name: 'Global ID', value: nativeSourceMeta?.id || nativeSourceId || metaObject?.id || assetId },
         ];
 
-        if (metaObject?.propertySets) {
-          metaObject.propertySets.forEach((propSet) => {
+        const propertySets = nativeSourceMeta?.propertySets || metaObject?.propertySets;
+        if (propertySets) {
+          propertySets.forEach((propSet) => {
             const groupName = propSet?.name || 'Other Properties';
             if (!groupedProperties[groupName]) groupedProperties[groupName] = [];
             (propSet.properties || []).forEach((prop) => {
@@ -1519,15 +1567,26 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
 
         return {
           id: assetId,
-          name: metaObject?.name || furnitureItem?.name || model?._assetMeta?.fileType?.toUpperCase() || '3D Asset',
-          type: metaObject?.type || (furnitureItem?.fileType === 'glb' || furnitureItem?.file_type === 'glb' ? 'GLB Furniture' : '3D Asset'),
+          sceneModelId: assetId,
+          nativeSourceId,
+          nativeSourceType,
+          isNativeIsolation,
+          name: nativeSourceMeta?.name || metaObject?.name || furnitureItem?.name || modelMeta.fileType?.toUpperCase() || '3D Asset',
+          type: resolvedType,
           groupedProperties,
           isAsset: true,
-          isWall: false,
+          isWall: /ifcwall|ifccurtainwall/i.test(String(resolvedType || '')),
         };
       }
 
-      const type = metaObject?.type || entity.type || 'Generic Component';
+      const pickedModel = resolvePickedAssetModel(entity);
+      const pickedModelMeta = pickedModel?._assetMeta || {};
+      const isNativeIsolation = pickedModelMeta.isNativeIsolation === true;
+      const nativeSourceId = isNativeIsolation
+        ? String(pickedModelMeta.nativeSourceId || '').trim() || null
+        : null;
+      const nativeSourceMeta = nativeSourceId ? viewer.metaScene.metaObjects[nativeSourceId] : null;
+      const type = nativeSourceMeta?.type || metaObject?.type || entity.type || 'Generic Component';
       const groupedProperties = {};
       groupedProperties['General Details'] = [
         { name: 'Element Name', value: metaObject?.name || 'Unnamed Object' },
@@ -1549,12 +1608,16 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       }
 
       return {
-        id: entity.id,
-        name: metaObject?.name || 'Unnamed Object',
+        id: isNativeIsolation && nativeSourceId ? nativeSourceId : entity.id,
+        sceneModelId: pickedModel?.id || entity?.sceneModelId || entity?.modelId || null,
+        nativeSourceId,
+        nativeSourceType: nativeSourceMeta?.type || pickedModelMeta.nativeSourceType || null,
+        isNativeIsolation,
+        name: nativeSourceMeta?.name || metaObject?.name || 'Unnamed Object',
         type,
         groupedProperties,
         isAsset: false,
-        isWall: String(type).toLowerCase().includes('ifcwall'),
+        isWall: /ifcwall|ifccurtainwall/i.test(String(type || '')),
       };
     };
 
@@ -2513,10 +2576,15 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
     // preventDefault() and stop the browser from scrolling the page.
     // We then drive a smooth pointer-targeted zoom through CameraManager.
     const onCanvasWheel = (e) => {
+      const cameraManager = cameraManagerRef.current;
+      if (!cameraManager) return;
+      // Xeokit's native CameraControl wheel dolly is configured to a slower
+      // indoor walking speed while a room is active. Do not run the custom
+      // pointer-targeted orbit zoom in first-person mode.
+      if (cameraManager.isRoomInteriorNavigating?.()) return;
       e.preventDefault();
-      if (!cameraManagerRef.current) return;
       const rect = canvas.getBoundingClientRect();
-      cameraManagerRef.current.zoomToPointer(
+      cameraManager.zoomToPointer(
         e.deltaY,
         [e.clientX - rect.left, e.clientY - rect.top],
       );
@@ -2582,6 +2650,8 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       roomCeilingControllerRef.current = null;
       try { roomSelectionControllerRef.current?.destroy(); } catch (_) {}
       roomSelectionControllerRef.current = null;
+      try { sketchGeometryControllerRef.current?.destroy(); } catch (_) {}
+      sketchGeometryControllerRef.current = null;
       selectRoomBoundaryWallsRef.current = null;
       selectPlacedAssetRef.current = null;
       selectNativeElementRef.current = null;
@@ -2815,6 +2885,10 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
           roomCeilingControllerRef.current?.sync(projectStateRef.current?.ceilingDesigns || projectStateRef.current?.ceilings || [], roomRegistryRef.current).catch((error) => {
             console.error('[BIM Engine] Could not sync restored room ceilings:', error);
           });
+          const sketchResult = sketchGeometryControllerRef.current?.sync(projectStateRef.current?.sketchDocument);
+          if (sketchResult?.errors?.length) {
+            console.warn('[BIM Engine] Some manually authored sketch rooms could not be generated:', sketchResult.errors);
+          }
           if (!isCurrentLoad()) return;
 
           mainLoadEnd({
@@ -2927,6 +3001,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
     globalScaleFactorRef,
     loadingModelsRef,
     rememberNativeEntity,
+    onIFCLoaded: registerNativeIsolationMaterialSource,
     setSelectedAssetId: setSelectedAssetIdSafe,
     setSelectedObject,
   };
@@ -3014,6 +3089,8 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
           setNavMode('firstPerson');
           return cameraManagerRef.current?.enterRoom(room, options);
         },
+        setRoomBoundaryLock: (enabled, room = null) => cameraManagerRef.current?.setRoomBoundaryLock(enabled, room),
+        isRoomBoundaryLocked: () => cameraManagerRef.current?.isRoomBoundaryLocked?.() || false,
         exitRoom: (duration) => {
           setNavMode('orbit');
           return cameraManagerRef.current?.exitRoom(duration);
@@ -3032,7 +3109,10 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       loadIFCAssetIntoScene: async (i, s, t, r, options) => {
         loadingModelsRef.current.add(i);
         try {
-          const model = await loadIFCAssetIntoScene(loadersRef, globalScaleFactorRef, i, s, t, r, options);
+          const loadOptions = options?.isNativeIsolation === true
+            ? { ...options, onIFCLoaded: registerNativeIsolationMaterialSource }
+            : options;
+          const model = await loadIFCAssetIntoScene(loadersRef, globalScaleFactorRef, i, s, t, loadOptions);
           loadingModelsRef.current.delete(i);
           return model;
         } catch (err) {
@@ -3061,6 +3141,8 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       },
       previewRoomCeiling: (design) => roomCeilingControllerRef.current?.preview(design) ?? false,
       clearRoomCeilingPreview: () => roomCeilingControllerRef.current?.clearPreview(),
+      syncSketchGeometry: (document) => sketchGeometryControllerRef.current?.sync(document)
+        || { generatedRooms: 0, wallSegments: 0, errors: [] },
       syncRoomCeilings: (ceilings, roomRegistry) => {
         const controller = roomCeilingControllerRef.current;
         if (roomRegistry !== undefined) roomRegistryRef.current = roomRegistry;

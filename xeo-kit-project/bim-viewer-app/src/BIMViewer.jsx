@@ -7,6 +7,7 @@ import { RightPanel } from './components/RightPanel';
 import { CeilingDesignerModal } from './components/CeilingDesignerModal';
 import { CeilingPlanModal } from './components/CeilingPlanModal';
 import { RoomBrowserPanel } from './components/RoomBrowserPanel';
+import { ParametricFloorPlanEditor } from './components/ParametricFloorPlanEditor';
 import { getCeilingLightingCatalog } from './utils/ceilingLightingCatalog';
 import { BottomDock } from './components/BottomDock';
 import { RenderStudioModal } from './components/RenderStudioModal';
@@ -18,7 +19,7 @@ import { MousePointerClick, X, Ruler, Hexagon, Loader2, RotateCcw, PanelLeftOpen
 import { ViewportToolbar } from './components/ViewportToolbar';
 import { TransformModesHelp } from './components/TransformModesHelp';
 import { useMaterialLibrary } from './hooks/useMaterialLibrary';
-import { clearNativeIFCMaterialOverride } from './utils/materialScene';
+import { applyMaterialDefinitionToSceneTarget, clearNativeIFCMaterialOverride } from './utils/materialScene';
 import { useCatalog } from './hooks/useCatalog';
 import { API_BASE_URL } from './engine/utils/constants';
 import * as THREE from 'three';
@@ -27,6 +28,12 @@ import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.j
 import { getFurnitureInRoom, isPositionInsideRoom } from './utils/roomFurniture';
 import { filterRenderableCeilingDesigns } from './engine/assets/ceilingRegistryValidation.mjs';
 import { classifyNativeIfcReplacement, normalizeNativeReplacementInfo } from './engine/assets/ifcReplacement.mjs';
+import { isRoomDiagnosticHelper } from './engine/RoomVisibilityController.js';
+import { getEditorChromeInsets } from './components/editorChromeLayout.mjs';
+import { getGLBPlacementTarget, getGLBRotation, getGLBScale, isGLBModel } from './engine/assets/GLBAssetTransform.js';
+import { buildBatchAlignment, buildBatchDistribution, buildBatchRotationY, buildBatchTranslation, buildBatchUniformScale } from './engine/assets/batchTransformOperations.mjs';
+import { normalizeSketchDocument } from './utils/sketchDocument.mjs';
+import { buildRoomNavigationModel } from './utils/roomNavigationModel.mjs';
 
 const doorIntrinsicBoundsCache = new Map();
 
@@ -192,6 +199,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   const { file, jobId, fileName } = activeProject || {};
   const containerRef = useRef(null);
   const tooltipRef = useRef(null);
+  const sketchIfcHiddenWallIdsRef = useRef(new Set());
   const doorInsertionInFlightRef = useRef(false);
   const windowInsertionInFlightRef = useRef(false);
   const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(true);
@@ -199,6 +207,14 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   const [leftTab, setLeftTab] = useState('explorer');
   const [catalogSearchTerm, setCatalogSearchTerm] = useState('');
   const [isMaxView, setIsMaxView] = useState(false);
+  const editorChromeInsets = useMemo(() => getEditorChromeInsets({
+    leftPanelOpen: isLeftPanelOpen,
+    rightPanelOpen: isRightPanelOpen,
+    maxView: isMaxView,
+    leftPanelWidth: 320,
+    rightPanelWidth: 340,
+    gutter: 16,
+  }), [isLeftPanelOpen, isRightPanelOpen, isMaxView]);
   const [rightTab, setRightTab] = useState('properties');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showRenderStudio, setShowRenderStudio] = useState(false);
@@ -213,7 +229,11 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   const [lastClickPos, setLastClickPos] = useState({ x: 0, y: 0 });
   const [cameraProjection, setCameraProjection] = useState('perspective');
   const [showRoomBrowser, setShowRoomBrowser] = useState(false);
+  const [showSketchEditor, setShowSketchEditor] = useState(false);
   const [activeRoomContext, setActiveRoomContext] = useState(null);
+  const [isRoomFocusEditing, setIsRoomFocusEditing] = useState(false);
+  const [roomVisibilityMode, setRoomVisibilityMode] = useState('room-only');
+  const [roomCameraMode, setRoomCameraMode] = useState('free');
   const activeRoomContextRef = useRef(null);
   const attachActiveRoomMetadata = (asset, position) => {
     const room = activeRoomContextRef.current;
@@ -254,11 +274,11 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     projectState, projectStateRef, projectStateHydratedRef, saveStatus, lastSavedTime,
     availableAssets, availableLayouts, layoutsLoading, layoutsError, homeTemplates,
     savedLayouts, savedLayoutsLoading, savedLayoutsError, saveRenderedLayout, updateSavedLayout, updateSavedLayoutSnapshot, deleteSavedLayout,
-    toastMessage, customColor, applyMaterial, applyMaterialToAllWalls, applyMaterialDefinition, applyMaterialDefinitionToAllWalls, updateAsset,
+    toastMessage, customColor, applyMaterial, applyMaterialToAllWalls, applyMaterialDefinition, applyMaterialDefinitionToAllWalls, updateAsset, setFurnitureGroup,
     deleteAsset, replaceAsset, spawnAsset, applyTemplate, setCustomColor, adoptIsolatedAsset,
     updateStructuralEdit, setAssetLightEnabled, setAssetLightIntensity, setRoomCeilingDesigns, setCeilingHiddenEntityIds,
     transformFurnitureForCalibration, repairLegacyCalibrationState, setToastMessage,
-    undo, redo, canUndo, canRedo, beginHistoryTransaction, endHistoryTransaction, cancelHistoryTransaction, setRoomProperties
+    undo, redo, canUndo, canRedo, beginHistoryTransaction, endHistoryTransaction, cancelHistoryTransaction, setRoomProperties, setSketchDocument, saveNow
   } = useProjectSync(activeProject);
   const ceilingLightingAssets = useMemo(() => getCeilingLightingCatalog(), []);
 
@@ -319,6 +339,43 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     if (!projectStateHydratedRef.current) return;
     void loadRoomAnalysis();
   }, [file, jobId, projectState, roomAnalysisState.status, loadRoomAnalysis, projectStateHydratedRef]);
+
+  const roomNavigationModel = useMemo(() => buildRoomNavigationModel({
+    detectedRooms: roomAnalysisState.rooms,
+    sketchDocument: projectState.sketchDocument,
+    levels: roomAnalysisState.levels,
+    roomProperties: projectState.roomProperties || {},
+  }), [roomAnalysisState.rooms, roomAnalysisState.levels, projectState.sketchDocument, projectState.roomProperties]);
+
+  const applySavedWallFinishToPreview = async (sourceWallGlobalId, previewModelId) => {
+    const existingWallMaterial = projectStateRef.current?.materials?.[sourceWallGlobalId];
+    if (!existingWallMaterial) return;
+
+    // Native IFC materials are editor overlays. When a door/window operation
+    // swaps the source wall for an isolated wall-with-openings model, transfer
+    // that finish to the visible preview without changing its authoritative
+    // persistence key (the original wall GlobalId).
+    const previewWallMaterial = { ...existingWallMaterial, surfaceScope: null };
+    delete previewWallMaterial.surfaces;
+    let applied = await applyMaterialDefinitionToSceneTarget(
+      refs.viewerRef.current,
+      previewModelId,
+      previewWallMaterial,
+    );
+    if (!applied) {
+      const previewEntity = refs.viewerRef.current?.scene?.objects?.[sourceWallGlobalId];
+      if (previewEntity?.model?.id === previewModelId) {
+        applied = await applyMaterialDefinitionToSceneTarget(
+          refs.viewerRef.current,
+          sourceWallGlobalId,
+          previewWallMaterial,
+        );
+      }
+    }
+    if (!applied) {
+      console.warn('[BIMViewer] Existing wall finish could not be transferred to the cut-wall preview:', sourceWallGlobalId);
+    }
+  };
 
   const insertDoor = async (asset, wallSnapData) => {
     if (!file || !jobId || doorInsertionInFlightRef.current) return;
@@ -409,6 +466,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
         null,
         { fileType: 'ifc', isNativeIsolation: true, nativeSourceId: wallGlobalId, sourceJobId: jobId }
       );
+      await applySavedWallFinishToPreview(wallGlobalId, modifiedWallId);
       adoptIsolatedAsset(wallGlobalId, modifiedWallId, data.previewFileUrl, 'Wall with Void', [0, 0, 0], [0, 0, 0], [1, 1, 1], {
         nativeSourceId: wallGlobalId,
         isNativeIsolation: true,
@@ -541,6 +599,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
         null,
         { fileType: 'ifc', isNativeIsolation: true, nativeSourceId: wallGlobalId, sourceJobId: jobId }
       );
+      await applySavedWallFinishToPreview(wallGlobalId, modifiedWallId);
       adoptIsolatedAsset(wallGlobalId, modifiedWallId, data.previewFileUrl, 'Wall with Openings', [0, 0, 0], [0, 0, 0], [1, 1, 1], {
         nativeSourceId: wallGlobalId,
         isNativeIsolation: true,
@@ -625,6 +684,70 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     projectStateHydratedRef
   );
 
+  // Keep source IFC wall visibility and authored parametric replacements in one
+  // project-history transaction. Undo therefore restores both the native wall
+  // and the sketch document instead of leaving two coincident wall meshes.
+  useEffect(() => {
+    const normalized = normalizeSketchDocument(projectState?.sketchDocument);
+    sketchIfcHiddenWallIdsRef.current = new Set(normalized.walls
+      .filter((wall) => wall.source === 'ifc' && wall.adopted === true && (wall.geometryEdited === true || wall.deleted === true || wall.visible === false) && wall.sourceGlobalId)
+      .map((wall) => String(wall.sourceGlobalId)));
+  }, [projectState?.sketchDocument]);
+
+  const handleSketchDocumentChange = useCallback((document, options = {}) => {
+    const normalized = normalizeSketchDocument(document);
+    const desiredHiddenIds = new Set(normalized.walls
+      .filter((wall) => wall.source === 'ifc' && wall.adopted === true && (wall.geometryEdited === true || wall.deleted === true || wall.visible === false) && wall.sourceGlobalId)
+      .map((wall) => String(wall.sourceGlobalId)));
+    const previousHiddenIds = sketchIfcHiddenWallIdsRef.current;
+    const toHide = [...desiredHiddenIds].filter((id) => !previousHiddenIds.has(id));
+    const toRestore = [...previousHiddenIds].filter((id) => !desiredHiddenIds.has(id));
+
+    if (!toHide.length && !toRestore.length) {
+      setSketchDocument(normalized, options);
+      return true;
+    }
+
+    const changedNativeIds = [];
+    beginHistoryTransaction('Edit imported IFC wall');
+    try {
+      for (const entityId of toHide) {
+        const remembered = engineActions.rememberNativeEntity?.(entityId);
+        if (!remembered || remembered.originalVisible === false) {
+          throw new Error(`The original IFC wall ${entityId} is unavailable or already hidden. Its parametric replacement was not applied.`);
+        }
+        const hidden = engineActions.setNativeEntityVisibleForEdit?.(entityId, false) === true;
+        if (!hidden) throw new Error(`Could not hide original IFC wall ${entityId}; the duplicate-safe replacement was cancelled.`);
+        changedNativeIds.push(entityId);
+        updateStructuralEdit(entityId, 'visible', false, false);
+      }
+      for (const entityId of toRestore) {
+        if (!engineActions.restoreNativeEntityVisibility?.(entityId)) {
+          throw new Error(`Could not restore original IFC wall ${entityId}.`);
+        }
+        updateStructuralEdit(entityId, 'visible', null, false);
+        changedNativeIds.push(entityId);
+      }
+      setSketchDocument(normalized, options);
+      endHistoryTransaction();
+      sketchIfcHiddenWallIdsRef.current = desiredHiddenIds;
+      return true;
+    } catch (error) {
+      for (const entityId of changedNativeIds) {
+        if (previousHiddenIds.has(entityId)) {
+          engineActions.setNativeEntityVisibleForEdit?.(entityId, false);
+          updateStructuralEdit(entityId, 'visible', false, false);
+        } else {
+          engineActions.restoreNativeEntityVisibility?.(entityId);
+          updateStructuralEdit(entityId, 'visible', null, false);
+        }
+      }
+      cancelHistoryTransaction();
+      setToastMessage(`IFC wall edit cancelled: ${error.message}`);
+      return false;
+    }
+  }, [setSketchDocument, engineActions, updateStructuralEdit, beginHistoryTransaction, endHistoryTransaction, cancelHistoryTransaction, setToastMessage]);
+
   useEffect(() => {
     const handlePlacementWarning = (event) => {
       const message = String(event?.detail?.message || 'This surface cannot host the selected asset.');
@@ -673,8 +796,8 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
 
   useEffect(() => {
     if (roomAnalysisState.status !== 'ready' || engineState.isLoading) return;
-    syncRoomsActionRef.current?.(roomAnalysisState.rooms);
-  }, [roomAnalysisState.status, roomAnalysisState.rooms, engineState.isLoading]);
+    syncRoomsActionRef.current?.(roomNavigationModel.rooms);
+  }, [roomAnalysisState.status, roomNavigationModel.rooms, engineState.isLoading]);
 
   useEffect(() => {
     if (roomAnalysisState.status !== 'ready' || engineState.isLoading || !roomAnalysisState.analysis) return;
@@ -684,45 +807,148 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     });
   }, [roomAnalysisState.status, roomAnalysisState.analysis, engineState.isLoading, projectState.ceilingDesigns, projectState.ceilings]);
 
-  const selectRoomInEditor = useCallback((room, { focus = true, viewPreset = 'auto', eyeHeight = 1.55 } = {}) => {
+  const selectRoomInEditor = useCallback((room, { focus = true, viewPreset = 'auto', eyeHeight = 1.55, cameraMode = 'focus' } = {}) => {
     if (!room) return;
     setShowRoomBrowser(false);
     activeRoomContextRef.current = room;
     setActiveRoomContext(room);
+    setRoomVisibilityMode('room-only');
     engineActions.selectRoom?.(room);
     setIsRightPanelOpen(true);
     setRightTab('properties');
-    if (focus) {
-      const entered = engineActions.camera.enterRoom?.(room, { duration: 1.05, eyeHeight, viewPreset });
+    if (!focus) return;
+
+    if (cameraMode === 'room-lock') {
+      const entered = engineActions.camera.enterRoom?.(room, {
+        duration: 0.95,
+        eyeHeight,
+        viewPreset,
+        lockBoundary: true,
+      });
+      setIsRoomFocusEditing(false);
+      setRoomCameraMode(entered ? 'locked' : 'free');
       if (!entered) {
-        // Keep the room selectable even when a footprint is too small or malformed
-        // for a safe first-person camera placement. Fall back to an exterior fit.
-        engineActions.camera.focusRoom?.(room, 'perspective', 0.65);
+        const focused = engineActions.camera.focusRoomForEditing?.(room, { duration: 0.75 });
+        setIsRoomFocusEditing(Boolean(focused));
       }
       setCameraProjection('perspective');
+      return;
     }
+
+    // Non-map room selection keeps the stable room-orbit editing mode.
+    const focused = engineActions.camera.focusRoomForEditing?.(room, { duration: 0.95 });
+    setIsRoomFocusEditing(Boolean(focused));
+    setRoomCameraMode('free');
+    if (!focused) engineActions.camera.focusRoom?.(room, 'perspective', 0.65);
+    setCameraProjection('perspective');
   }, [engineActions]);
+
+  const changeRoomCameraMode = useCallback((mode) => {
+    const room = activeRoomContext || engineState.selectedRoom;
+    if (mode === 'locked') {
+      if (!room) return false;
+      // Re-lock in place when the user is already in first-person mode. When
+      // coming from orbit/overview, fly into the room first and install the
+      // clamp after the camera flight completes.
+      if (engineState.navMode === 'firstPerson') {
+        setRoomVisibilityMode('room-only');
+        const lockedInPlace = engineActions.camera.setRoomBoundaryLock?.(true, room) === true;
+        if (lockedInPlace) {
+          setRoomCameraMode('locked');
+          return true;
+        }
+      }
+      selectRoomInEditor(room, { cameraMode: 'room-lock', focus: true });
+      return true;
+    }
+
+    // Free view keeps the current camera pose and selected room, releases the
+    // room boundary clamp, and restores the complete building so navigation
+    // outside the room remains useful. It does not force a camera trip to the
+    // building overview.
+    engineActions.camera.setRoomBoundaryLock?.(false);
+    setRoomCameraMode('free');
+    setRoomVisibilityMode('full-building');
+    return true;
+  }, [activeRoomContext, engineState.selectedRoom, engineActions, selectRoomInEditor]);
 
   useEffect(() => {
     // Room selection from the viewport is handled inside useBIMEngine. Keep a
     // separate room workspace context when that selection is made. Asset picks
     // clear engineState.selectedRoom, but must not close this room workspace.
     if (engineState.selectedRoom?.id) {
+      const wasSelectedFromRoomNavigator = String(activeRoomContextRef.current?.id || '')
+        === String(engineState.selectedRoom.id);
       activeRoomContextRef.current = engineState.selectedRoom;
       setActiveRoomContext(engineState.selectedRoom);
+      setIsRoomFocusEditing(true);
+      // Room-map selection sets the requested camera mode before the engine's
+      // selectedRoom state updates. Do not overwrite Room lock with Free view
+      // during that same selection cycle. Viewport selections still default to
+      // free/orbit mode.
+      if (!wasSelectedFromRoomNavigator) {
+        setRoomCameraMode('free');
+        setRoomVisibilityMode('room-only');
+      }
     }
   }, [engineState.selectedRoom]);
+
+  // Keep the selected 3D room, room-only visibility filter and boundary lock in
+  // sync with the latest 2D sketch document. This matters when a user redraws a
+  // room boundary while its 3D interior is open.
+  useEffect(() => {
+    const activeId = String(activeRoomContextRef.current?.id || engineState.selectedRoom?.id || '');
+    if (!activeId) return;
+    const updatedRoom = roomNavigationModel.rooms.find((room) => String(room.id) === activeId);
+    if (!updatedRoom) return;
+    if (activeRoomContextRef.current !== updatedRoom) {
+      activeRoomContextRef.current = updatedRoom;
+      setActiveRoomContext(updatedRoom);
+      if (String(engineState.selectedRoom?.id || '') === activeId) engineActions.selectRoom?.(updatedRoom);
+      if (roomCameraMode === 'locked') engineActions.camera.setRoomBoundaryLock?.(true, updatedRoom);
+      // The activeRoomContext update below drives the existing reversible
+      // RoomVisibilityController effect with this latest boundary.
+    }
+  }, [roomNavigationModel.rooms, engineState.selectedRoom, engineActions, roomCameraMode, roomVisibilityMode]);
+
+  useEffect(() => {
+    if (roomCameraMode === 'locked' && engineState.navMode !== 'firstPerson') {
+      setRoomCameraMode('free');
+    }
+  }, [roomCameraMode, engineState.navMode]);
 
   const roomFurniture = useMemo(
     () => getFurnitureInRoom(activeRoomContext, projectState.furniture || []),
     [activeRoomContext, projectState.furniture]
   );
   const nativeRoomElements = useMemo(
-    () => Array.isArray(activeRoomContext?.elements) ? activeRoomContext.elements : [],
+    () => (Array.isArray(activeRoomContext?.elements) ? activeRoomContext.elements : [])
+      .filter((element) => !isRoomDiagnosticHelper({
+        id: element?.globalId || element?.id,
+        name: element?.name,
+        type: element?.ifcType || element?.type,
+      }, element)),
     [activeRoomContext]
   );
+  const roomAssetVisibilityIds = useMemo(
+    () => roomFurniture.map((item) => String(item?.instanceId || '')).filter(Boolean),
+    [roomFurniture]
+  );
+  const roomNativeVisibilityIds = useMemo(
+    () => nativeRoomElements.map((element) => String(element?.globalId || '')).filter(Boolean),
+    [nativeRoomElements]
+  );
+  const setRoomVisibilityActionRef = useRef(engineActions.setRoomVisibilityMode);
+  setRoomVisibilityActionRef.current = engineActions.setRoomVisibilityMode;
+  useEffect(() => {
+    if (!activeRoomContext?.id) return;
+    setRoomVisibilityActionRef.current?.(activeRoomContext, roomVisibilityMode, {
+      assetIds: roomAssetVisibilityIds,
+      nativeIds: roomNativeVisibilityIds,
+    });
+  }, [activeRoomContext, roomVisibilityMode, roomAssetVisibilityIds, roomNativeVisibilityIds]);
   const activeRoomLabel = activeRoomContext
-    ? projectState.roomProperties?.[activeRoomContext.id]?.name || activeRoomContext.label || activeRoomContext.semanticSpace?.name || 'Selected room'
+    ? activeRoomContext.label || projectState.roomProperties?.[activeRoomContext.id]?.name || activeRoomContext.semanticSpace?.name || 'Selected room'
     : '';
   const roomContextForPanel = useMemo(() => activeRoomContext
     ? { ...activeRoomContext, label: activeRoomLabel }
@@ -731,15 +957,33 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   const returnToRoomOverview = useCallback(() => {
     if (!activeRoomContext) return;
     engineActions.selectRoom?.(activeRoomContext);
-    const entered = engineActions.camera.enterRoom?.(activeRoomContext, { duration: 0.75, eyeHeight: 1.55 });
-    if (!entered) engineActions.camera.focusRoom?.(activeRoomContext, 'perspective', 0.6);
+    const focused = engineActions.camera.focusRoomForEditing?.(activeRoomContext, { duration: 0.75, eyeHeight: 1.55 });
+    setIsRoomFocusEditing(Boolean(focused));
+    setRoomCameraMode('free');
+    if (!focused) engineActions.camera.focusRoom?.(activeRoomContext, 'perspective', 0.6);
     setCameraProjection('perspective');
     setIsRightPanelOpen(true);
     setRightTab('properties');
   }, [activeRoomContext, engineActions]);
 
+  const walkSelectedRoom = useCallback(() => {
+    const room = activeRoomContext || engineState.selectedRoom;
+    if (!room) return false;
+    engineActions.selectRoom?.(room);
+    setRoomVisibilityMode('room-only');
+    const entered = engineActions.camera.enterRoom?.(room, { duration: 0.9, eyeHeight: 1.55, lockBoundary: true });
+    setIsRoomFocusEditing(false);
+    setRoomCameraMode(entered ? 'locked' : 'free');
+    setCameraProjection('perspective');
+    return Boolean(entered);
+  }, [activeRoomContext, engineState.selectedRoom, engineActions]);
+
   const exitRoomCamera = useCallback(() => {
+    engineActions.camera.setRoomBoundaryLock?.(false);
     engineActions.camera.exitRoom?.(0.85);
+    setRoomCameraMode('free');
+    setIsRoomFocusEditing(false);
+    setRoomVisibilityMode('full-building');
     setCameraProjection('perspective');
     // Keep activeRoomContext so the navigator remains anchored to the last room.
   }, [engineActions]);
@@ -750,8 +994,29 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     setActiveRoomContext(room);
     engineActions.selectRoom?.(room);
     engineActions.camera.focusRoom?.(room, 'plan', 0.7);
+    setIsRoomFocusEditing(false);
+    setRoomCameraMode('free');
     setCameraProjection('ortho');
   }, [engineActions]);
+
+  const handleEditorViewChange = (mode) => {
+    if (mode === '2d') {
+      setShowSketchEditor(true);
+      // Revalidate the room-analysis fingerprint against the canonical IFC on
+      // every 2D entry. Calibration can replace jobs/:jobId/input.ifc while the
+      // original browser File object remains unchanged.
+      if (projectStateHydratedRef.current) void loadRoomAnalysis();
+      return;
+    }
+
+    setShowSketchEditor(false);
+    setIsRoomFocusEditing(false);
+    setRoomCameraMode('free');
+    setRoomVisibilityMode('full-building');
+    engineActions.camera.overview?.(0.65);
+    engineActions.camera.setProjection?.('perspective');
+    setCameraProjection('perspective');
+  };
 
   const handleSelectRoomAsset = useCallback((item) => {
     if (!item?.instanceId) return false;
@@ -771,6 +1036,28 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     }
     return true;
   }, [engineActions, refs.canvasRef, setToastMessage]);
+
+  const toggleRoomItemSelection = useCallback((descriptor) => {
+    const selected = engineActions.toggleRoomItemSelection?.(descriptor);
+    if (!selected) {
+      setToastMessage('This room item is not available in the loaded scene. Check that the active IFC matches the room-analysis source, then reload the room.');
+      window.setTimeout(() => setToastMessage(null), 3200);
+    }
+    return Boolean(selected);
+  }, [engineActions, setToastMessage]);
+
+  const selectRoomItems = useCallback((descriptors) => {
+    const requested = Array.isArray(descriptors) ? descriptors : [];
+    const selectedCount = engineActions.setRoomItemsSelection?.(requested) || 0;
+    if (!selectedCount) {
+      setToastMessage('None of the visible room items could be selected in the loaded scene.');
+      window.setTimeout(() => setToastMessage(null), 3200);
+    } else if (selectedCount < requested.length) {
+      setToastMessage(`Selected ${selectedCount} of ${requested.length} visible room items. Some source elements were not loaded.`);
+      window.setTimeout(() => setToastMessage(null), 3200);
+    }
+    return selectedCount;
+  }, [engineActions, setToastMessage]);
 
   const openReplaceRoomAsset = useCallback((item) => {
     if (!item?.instanceId || item.doorHostWallId || item.windowHostWallId || item.isNativeIsolation || item.nativeSourceId) return;
@@ -1069,6 +1356,157 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   const selectedFurnitureItem = engineState.selectedAssetId
     ? (projectState.furniture || []).find((item) => item?.instanceId === engineState.selectedAssetId) || null
     : null;
+
+  const selectedAssetTransform = useMemo(() => {
+    if (!activeAsset) return null;
+    const isGLB = isGLBModel(activeAsset);
+    const position = isGLB ? getGLBPlacementTarget(activeAsset) : [...(activeAsset.position || [0, 0, 0])];
+    const rotation = isGLB ? getGLBRotation(activeAsset) : [...(activeAsset.rotation || [0, 0, 0])];
+    const scale = isGLB ? getGLBScale(activeAsset) : [...(activeAsset.scale || [1, 1, 1])];
+    const localDimensions = Array.isArray(activeAsset?._assetMeta?.assetDimensions)
+      ? activeAsset._assetMeta.assetDimensions.map(Number)
+      : activeAsset?._ifcResizeMeta?.localHalf
+        ? activeAsset._ifcResizeMeta.localHalf.map((value) => Number(value) * 2)
+        : null;
+    const baseDimensions = localDimensions?.length === 3 && localDimensions.every((value) => Number.isFinite(value) && value > 0)
+      ? localDimensions
+      : null;
+    const dimensions = baseDimensions
+      ? baseDimensions.map((value, axis) => value * (Number(scale[axis]) || 1))
+      : null;
+    return { position, rotation, scale, baseDimensions: baseDimensions || [0, 0, 0], dimensions: dimensions || [0, 0, 0] };
+  }, [activeAsset, selectedFurnitureItem, engineState.selectedAssetId]);
+
+  const selectedAssetTransformBlockReason = (() => {
+    if (!activeAsset) return 'Select a movable catalogue asset to edit its exact transform.';
+    const meta = activeAsset._assetMeta || {};
+    const sourceType = String(meta.nativeSourceType || meta.nativeSourceClass || selectedFurnitureItem?.assetCategory || selectedFurnitureItem?.category || '').toLowerCase();
+    if (meta.isNativeIsolation) return 'Unlocking creates an isolated IFC copy. Use the 3D gizmo for this element; exact TRS editing is reserved for catalogue assets.';
+    if (meta.windowHostWallId || meta.doorHostWallId || meta.wallHostWallId || meta.wallPlacementKind || selectedFurnitureItem?.windowHostWallId || selectedFurnitureItem?.doorHostWallId || selectedFurnitureItem?.wallHostWallId || selectedFurnitureItem?.wallPlacementKind) return 'This asset is attached to a structural host. Its transform is locked to preserve the physical wall opening or mounting relationship.';
+    if (/(ifcwall|ifcslab|ifcwindow|ifcdoor|ifcopening|structural|wall|opening)/i.test(sourceType)) return 'Structural elements and hosted openings are protected from generic transform edits.';
+    return '';
+  })();
+  const canEditSelectedTransform = Boolean(activeAsset && selectedFurnitureItem && !selectedAssetTransformBlockReason);
+
+  const batchTransformSelection = useMemo(() => {
+    const records = (engineState.selectedElements || []).filter((record) => record?.id && record.id !== '__multi_selection__');
+    if (records.length < 2) return { assets: [], canEdit: false, reason: 'Select at least two movable items in this room.' };
+    const roomAssetIds = activeRoomContext ? new Set((roomFurniture || []).map((item) => String(item.instanceId))) : null;
+    const assets = [];
+    let reason = '';
+    records.forEach((record) => {
+      if (!record.isAsset) {
+        reason = 'Batch transforms currently support movable catalogue assets only. Native IFC structural elements must be unlocked and edited individually.';
+        return;
+      }
+      const id = String(record.id);
+      const item = (projectState.furniture || []).find((entry) => String(entry?.instanceId) === id);
+      const model = refs.viewerRef.current?.scene?.models?.[id];
+      if (!item || !model || (!Array.isArray(model.aabb) && !ArrayBuffer.isView(model.aabb)) || model.aabb.length < 6) {
+        reason = 'One or more selected assets are not fully loaded. Wait for loading to finish and try again.';
+        return;
+      }
+      if (roomAssetIds && !roomAssetIds.has(id)) {
+        reason = 'Batch transforms are limited to assets belonging to the active room. Return to the room list and select its contents.';
+        return;
+      }
+      const meta = model._assetMeta || {};
+      const sourceType = String(meta.nativeSourceType || meta.nativeSourceClass || item.assetCategory || item.category || '').toLowerCase();
+      if (meta.isNativeIsolation || meta.windowHostWallId || meta.doorHostWallId || meta.wallHostWallId || meta.wallPlacementKind || item.windowHostWallId || item.doorHostWallId || item.wallHostWallId || item.wallPlacementKind || /(ifcwall|ifcslab|ifcwindow|ifcdoor|ifcopening|structural|wall|opening)/i.test(sourceType)) {
+        reason = 'Hosted openings, structural objects and isolated IFC elements are protected from batch transforms.';
+        return;
+      }
+      const isGLB = isGLBModel(model);
+      assets.push({
+        id,
+        item,
+        model,
+        position: isGLB ? getGLBPlacementTarget(model) : [...(model.position || [0, 0, 0])],
+        rotation: isGLB ? getGLBRotation(model) : [...(model.rotation || [0, 0, 0])],
+        scale: isGLB ? getGLBScale(model) : [...(model.scale || [1, 1, 1])],
+        aabb: Array.from(model.aabb, Number).slice(0, 6),
+      });
+    });
+    return { assets, canEdit: !reason && assets.length === records.length, reason };
+  }, [engineState.selectedElements, projectState.furniture, activeRoomContext?.id, roomFurniture, refs.viewerRef]);
+
+  const commitAssetTransforms = (transforms, label = 'Transform assets') => {
+    const safeTransforms = Array.isArray(transforms) ? transforms.filter((item) => item?.id) : [];
+    if (!safeTransforms.length) return false;
+    beginHistoryTransaction(label);
+    try {
+      safeTransforms.forEach((transform) => {
+        const id = String(transform.id);
+        if (Array.isArray(transform.position)) {
+          transform.position.forEach((value, axis) => updateAsset(refs.viewerRef, id, axis, value, false, false));
+        }
+        if (Array.isArray(transform.rotation)) {
+          transform.rotation.forEach((value, axis) => updateAsset(refs.viewerRef, id, axis, value, true, false));
+        }
+        if (Array.isArray(transform.scale)) {
+          transform.scale.forEach((value, axis) => updateAsset(refs.viewerRef, id, axis, value, false, true));
+        }
+      });
+      endHistoryTransaction();
+      return true;
+    } catch (error) {
+      cancelHistoryTransaction();
+      console.error('[BIMViewer] Transform transaction failed:', error);
+      setToastMessage(error?.message || 'Could not apply the transform.');
+      window.setTimeout(() => setToastMessage(null), 2600);
+      return false;
+    }
+  };
+
+  const commitSelectedAssetTransform = (nextTransform) => {
+    if (!canEditSelectedTransform || !engineState.selectedAssetId || !nextTransform) return false;
+    return commitAssetTransforms([{ id: engineState.selectedAssetId, ...nextTransform }], 'Edit exact asset transform');
+  };
+
+  const runBatchTransform = (builder, label) => {
+    if (!batchTransformSelection.canEdit) {
+      setToastMessage(batchTransformSelection.reason || 'The current selection cannot be transformed together.');
+      window.setTimeout(() => setToastMessage(null), 2600);
+      return false;
+    }
+    const transforms = builder(batchTransformSelection.assets);
+    if (!transforms.length) return false;
+    return commitAssetTransforms(transforms, label);
+  };
+
+  const handleGroupSelection = () => {
+    if (!batchTransformSelection.canEdit) return;
+    const groupId = `hci-group-${Date.now().toString(36)}`;
+    beginHistoryTransaction('Group selected assets');
+    try {
+      setFurnitureGroup(batchTransformSelection.assets.map((asset) => asset.id), groupId);
+      endHistoryTransaction();
+      setToastMessage(`${batchTransformSelection.assets.length} assets grouped.`);
+    } catch (error) {
+      cancelHistoryTransaction();
+      setToastMessage(error?.message || 'Could not group the selected assets.');
+    }
+    window.setTimeout(() => setToastMessage(null), 2200);
+  };
+
+  const handleUngroupSelection = () => {
+    if (!batchTransformSelection.canEdit) return;
+    beginHistoryTransaction('Ungroup selected assets');
+    try {
+      setFurnitureGroup(batchTransformSelection.assets.map((asset) => asset.id), null);
+      endHistoryTransaction();
+      setToastMessage('Selection ungrouped.');
+    } catch (error) {
+      cancelHistoryTransaction();
+      setToastMessage(error?.message || 'Could not ungroup the selected assets.');
+    }
+    window.setTimeout(() => setToastMessage(null), 2200);
+  };
+
+  const batchGroupId = (() => {
+    const ids = [...new Set(batchTransformSelection.assets.map((asset) => asset.item?.groupId).filter(Boolean).map(String))];
+    return ids.length === 1 && batchTransformSelection.assets.every((asset) => String(asset.item?.groupId || '') === ids[0]) ? ids[0] : null;
+  })();
   const selectedIsLightFixture = selectedFurnitureItem?.isLightFixture === true || selectedFurnitureItem?.assetCategory === 'lighting';
   const designedCeilings = projectState.ceilingDesigns || projectState.ceilings || [];
   const currentRoomRegistry = roomAnalysisState.status === 'ready' ? roomAnalysisState.analysis : null;
@@ -1619,6 +2057,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     setRoomAnalysisState({ status: 'idle', rooms: [], levels: [], warnings: [], error: '' });
     activeRoomContextRef.current = null;
     setActiveRoomContext(null);
+    setIsRoomFocusEditing(false);
     setShowRoomBrowser(false);
     if (file && jobId) {
       engineActions.clearSelection?.();
@@ -1685,7 +2124,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
               onOpenModel={() => openLeftPanelTab('explorer')}
               onOpenItems={() => openLeftPanelTab('assets')}
               onOpenDesigns={() => openLeftPanelTab('templates')}
-              onShowOverview={() => { engineActions.camera.overview?.(0.85); setCameraProjection('perspective'); }}
+              onShowOverview={() => { engineActions.camera.overview?.(0.85); setIsRoomFocusEditing(false); setRoomCameraMode('free'); setRoomVisibilityMode('full-building'); setCameraProjection('perspective'); }}
               onOpenRender={handleOpen360Walkthrough}
               hasSelection={!!(engineState.selectedAssetId || engineState.selectedObject || engineState.selectedRoom)}
               selectedName={activeAsset?.name || (projectState?.furniture || []).find((item) => item.instanceId === engineState.selectedAssetId)?.name || engineState.selectedRoom?.label || engineState.selectedObject?.name || activeRoomLabel || 'Selected element'}
@@ -1695,6 +2134,8 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           </div>
 
           <ViewportToolbar
+          leftOffset={editorChromeInsets.left}
+          rightOffset={editorChromeInsets.right}
           isMeasuring={engineState.isMeasuring}
           isClipping={engineState.isClipping}
           onOpenRooms={() => setShowRoomBrowser((open) => !open)}
@@ -1712,13 +2153,23 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           }}
           onNavMode={(next) => {
             if (next === 'planView') {
-              engineActions.camera.preset('top');
-              setCameraProjection('ortho');
+              const room = activeRoomContext || engineState.selectedRoom;
+              if (room) showRoomPlan(room);
+              else {
+                engineActions.camera.preset('top');
+                setIsRoomFocusEditing(false);
+                setRoomCameraMode('free');
+                setRoomVisibilityMode('full-building');
+                setCameraProjection('ortho');
+              }
             } else if (next === 'orbit') {
               if (engineState.navMode === 'firstPerson') {
-                exitRoomCamera();
+                if (activeRoomContext) returnToRoomOverview();
+                else exitRoomCamera();
               } else if (engineState.navMode === 'planView') {
                 engineActions.camera.overview(0.65);
+                setRoomCameraMode('free');
+                setRoomVisibilityMode('full-building');
                 setCameraProjection('perspective');
               } else {
                 engineActions.setNavMode('orbit');
@@ -1727,7 +2178,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
               }
             } else if (next === 'firstPerson') {
               const room = activeRoomContext || engineState.selectedRoom;
-              if (room) selectRoomInEditor(room);
+              if (room) walkSelectedRoom();
               else setToastMessage('Choose a room from the Floor map before entering interior view.');
             }
           }}
@@ -1739,19 +2190,24 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           projection={cameraProjection}
           onFocus={() => engineActions.camera.focusSelected()}
           onCameraPreset={(preset) => {
-            engineActions.camera.preset(preset);
-            setCameraProjection(preset === 'top' ? 'ortho' : 'perspective');
+            const room = activeRoomContext || engineState.selectedRoom;
+            if (preset === 'top' && room) showRoomPlan(room);
+            else {
+              engineActions.camera.preset(preset);
+              if (preset === 'top') { setIsRoomFocusEditing(false); setRoomCameraMode('free'); setRoomVisibilityMode('full-building'); }
+              setCameraProjection(preset === 'top' ? 'ortho' : 'perspective');
+            }
           }}
           onProjection={(projection) => {
             engineActions.camera.setProjection(projection);
             setCameraProjection(projection);
           }}
-          onFit={() => engineActions.camera.fitScene()}
+          onFit={() => { engineActions.camera.fitScene(); setIsRoomFocusEditing(false); setRoomCameraMode('free'); setRoomVisibilityMode('full-building'); setCameraProjection('perspective'); }}
           savedViews={savedCameraViews}
           onSaveView={saveCameraView}
           onRestoreView={restoreCameraView}
           onDeleteView={deleteCameraView}
-          onResetCamera={() => { engineActions.camera.reset(); setCameraProjection('perspective'); }}
+          onResetCamera={() => { engineActions.camera.reset(); setIsRoomFocusEditing(false); setRoomCameraMode('free'); setRoomVisibilityMode('full-building'); setCameraProjection('perspective'); }}
           canUndo={canUndo}
           canRedo={canRedo}
           onUndo={undo}
@@ -1761,7 +2217,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           <RoomBrowserPanel
             open={showRoomBrowser}
             onClose={() => setShowRoomBrowser(false)}
-            rooms={roomAnalysisState.rooms}
+            rooms={roomNavigationModel.rooms}
             analysis={roomAnalysisState.analysis}
             onRefresh={() => loadRoomAnalysis({ forceRebuild: true })}
             levels={roomAnalysisState.levels}
@@ -1769,7 +2225,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             error={roomAnalysisState.error}
             selectedRoomId={engineState.selectedRoom?.id || null}
             roomProperties={projectState.roomProperties || {}}
-            onSelectRoom={(room) => selectRoomInEditor(room)}
+            onSelectRoom={(room) => selectRoomInEditor(room, { cameraMode: 'room-lock', focus: true })}
             onRetry={() => loadRoomAnalysis({ forceRebuild: true })}
             isDarkMode={isDarkMode}
             leftOffset={isLeftPanelOpen ? 352 : 16}
@@ -1838,6 +2294,9 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           onFocusSelection={() => engineActions.camera.focusSelected()}
           onOpen360Walkthrough={handleOpen360Walkthrough}
           isDarkMode={isDarkMode}
+          leftOffset={editorChromeInsets.left}
+          rightOffset={editorChromeInsets.right}
+          onClearSelection={engineActions.clearSelection}
           onIsolate={async () => {
             if (!engineState.selectedObject || activeAsset) return;
 
@@ -1903,12 +2362,28 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           onDrop={handleDrop}
           style={{ width: '100%', height: '100%', display: 'block', outline: 'none', touchAction: 'none' }}
         />
+        {activeRoomContext && engineState.navMode === 'firstPerson' && (
+          <div className="absolute top-[76px] left-1/2 z-30 -translate-x-1/2 pointer-events-none">
+            <div className={`rounded-xl border px-3 py-2 shadow-xl backdrop-blur-xl ${isDarkMode ? 'border-cyan-500/25 bg-slate-950/85 text-slate-100' : 'border-sky-200 bg-white/95 text-slate-800'}`}>
+              <div className="flex items-center justify-center gap-2 text-[10px] font-extrabold tracking-wide">
+                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                ROOM EDIT MODE · {activeRoomLabel || 'SELECTED ROOM'}
+                <span className={`rounded px-1.5 py-0.5 text-[8px] ${roomCameraMode === 'locked' ? 'bg-emerald-500/15 text-emerald-500' : 'bg-slate-500/15 text-slate-500'}`}>
+                  {roomCameraMode === 'locked' ? 'ROOM LOCK' : 'FREE VIEW'}
+                </span>
+              </div>
+              <p className={`mt-1 text-center text-[9px] ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                Drag to look · W A S D to move · Scroll to walk · Select objects to edit
+              </p>
+            </div>
+          </div>
+        )}
         <div
-          className={`absolute bottom-[88px] z-20 w-[176px] h-[176px] rounded-full border backdrop-blur-xl shadow-2xl flex items-center justify-center transition-all duration-200 ${isRightPanelOpen ? 'right-[294px]' : 'right-5'} ${isDarkMode ? 'bg-[#07111d]/72 border-slate-700/70 shadow-black/35' : 'bg-white/76 border-slate-200 shadow-slate-900/10'}`}
+          className={`absolute bottom-[88px] z-20 w-[152px] h-[152px] rounded-full border backdrop-blur-xl shadow-2xl flex items-center justify-center transition-all duration-200 ${isRightPanelOpen ? 'right-[356px]' : 'right-4'} ${isDarkMode ? 'bg-[#07111d]/72 border-slate-700/70 shadow-black/35' : 'bg-white/76 border-slate-200 shadow-slate-900/10'}`}
           aria-label="View orientation"
         >
           <div className={`absolute inset-[8px] rounded-full border ${isDarkMode ? 'border-slate-800/80' : 'border-slate-200/80'}`} />
-          <canvas id="myNavCubeCanvas" ref={refs.navCubeCanvasRef} className="relative z-10 w-[150px] h-[150px]" />
+          <canvas id="myNavCubeCanvas" ref={refs.navCubeCanvasRef} className="relative z-10 w-[128px] h-[128px]" />
         </div>
       </div>
 
@@ -2021,6 +2496,8 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             onToggleCeiling={handleToggleCeiling}
             onOpenCeilingDesigner={() => setShowCeilingDesigner(true)}
             hasDesignedCeilings={renderableDesignedCeilings.length > 0}
+            designedCeilingCount={renderableDesignedCeilings.length}
+            detectedAreaCount={roomAnalysisState.rooms.length}
             areDesignedCeilingsHidden={renderableDesignedCeilings.length > 0 && renderableDesignedCeilings.every((ceiling) => ceiling.visible === false)}
             onToggleDesignedCeilings={handleToggleDesignedCeilings}
           />
@@ -2038,14 +2515,18 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             selectedRoom={engineState.selectedRoom}
             roomContext={roomContextForPanel}
             onReturnToRoom={returnToRoomOverview}
-            roomMapRooms={roomAnalysisState.rooms}
-            roomMapLevels={roomAnalysisState.levels}
+            roomMapRooms={roomNavigationModel.rooms}
+            roomMapLevels={roomNavigationModel.levels}
             roomMapAnalysis={roomAnalysisState.analysis}
             roomMapStatus={roomAnalysisState.status}
             roomMapError={roomAnalysisState.error}
+            roomMapJobId={jobId}
+            roomMapSourceSha256={roomAnalysisState.analysis?.sourceIfcSha256 || null}
             onRetryRoomMap={() => loadRoomAnalysis({ forceRebuild: true })}
             activeRoomId={activeRoomContext?.id || engineState.selectedRoom?.id || null}
             roomNavMode={engineState.navMode}
+            roomCameraMode={roomCameraMode}
+            onRoomCameraModeChange={changeRoomCameraMode}
             onSelectMapRoom={selectRoomInEditor}
             onExitRoomMode={exitRoomCamera}
             onPlanMapRoom={showRoomPlan}
@@ -2062,8 +2543,23 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             roomProperties={projectState.roomProperties || {}}
             onUpdateRoom={setRoomProperties}
             onFocusRoom={() => { const room = activeRoomContext || engineState.selectedRoom; if (room) selectRoomInEditor(room); }}
+            onWalkRoom={walkSelectedRoom}
+            isRoomFocusEditing={isRoomFocusEditing}
+            isRoomWalking={engineState.navMode === 'firstPerson' && Boolean(activeRoomContext || engineState.selectedRoom)}
+            roomVisibilityMode={roomVisibilityMode}
+            onRoomVisibilityModeChange={setRoomVisibilityMode}
             onPlanRoom={() => showRoomPlan(activeRoomContext || engineState.selectedRoom)}
-            onPlanCamera={() => { engineActions.camera.preset('top'); setCameraProjection('ortho'); }}
+            onPlanCamera={() => {
+              const room = activeRoomContext || engineState.selectedRoom;
+              if (room) showRoomPlan(room);
+              else {
+                engineActions.camera.preset('top');
+                setIsRoomFocusEditing(false);
+                setRoomCameraMode('free');
+                setRoomVisibilityMode('full-building');
+                setCameraProjection('ortho');
+              }
+            }}
             onOpenRoomCeilingDesigner={() => setShowCeilingDesigner(true)}
             onSelectRoomBoundaryWalls={() => {
               const count = engineActions.selectRoomBoundaryWalls?.(activeRoomContext || engineState.selectedRoom) || 0;
@@ -2074,7 +2570,24 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             selectedElements={engineState.selectedElements}
             multiSelectMode={engineState.multiSelectMode}
             onToggleMultiSelect={engineActions.toggleMultiSelectMode}
+            onToggleRoomItemSelection={toggleRoomItemSelection}
+            onSelectRoomItems={selectRoomItems}
+            onOpenSelectionAppearance={openSelectionAppearance}
             onClearSelection={engineActions.clearSelection}
+            selectedAssetTransform={selectedAssetTransform}
+            canEditSelectedTransform={canEditSelectedTransform}
+            selectedTransformEditReason={selectedAssetTransformBlockReason}
+            onApplyAssetTransform={commitSelectedAssetTransform}
+            batchTransformCanEdit={batchTransformSelection.canEdit}
+            batchTransformEditReason={batchTransformSelection.reason}
+            batchGroupId={batchGroupId}
+            onBatchTranslate={(delta) => runBatchTransform((assets) => buildBatchTranslation(assets, delta), 'Move selected assets together')}
+            onBatchRotate={(degrees) => runBatchTransform((assets) => buildBatchRotationY(assets, degrees), 'Rotate selected assets together')}
+            onBatchScale={(factor) => runBatchTransform((assets) => buildBatchUniformScale(assets, factor), 'Scale selected assets together')}
+            onBatchAlign={(axis, alignment) => runBatchTransform((assets) => buildBatchAlignment(assets, axis, alignment), 'Align selected assets')}
+            onBatchDistribute={(axis) => runBatchTransform((assets) => buildBatchDistribution(assets, axis), 'Distribute selected assets')}
+            onGroupSelection={handleGroupSelection}
+            onUngroupSelection={handleUngroupSelection}
             activeAsset={activeAsset}
             selectedAssetId={engineState.selectedAssetId}
             customColor={customColor}
@@ -2124,11 +2637,16 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
       )}
 
       {file && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-4 z-40 flex justify-center px-3">
+        <div
+          className="pointer-events-none absolute bottom-4 z-40 flex justify-center px-2"
+          style={{ left: `${editorChromeInsets.left}px`, right: `${editorChromeInsets.right}px` }}
+        >
           <BottomDock
             onAdd={onAdd}
             onDelete={onDelete}
             onRenderClick={() => setShowRenderStudio(!showRenderStudio)}
+            viewMode={showSketchEditor ? '2d' : '3d'}
+            onViewModeChange={handleEditorViewChange}
             toggleMaxView={toggleMaxView}
             isMaxView={isMaxView}
             isFullscreen={isFullscreen}
@@ -2143,6 +2661,26 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           {toastMessage}
         </div>
       )}
+
+      <ParametricFloorPlanEditor
+        open={showSketchEditor}
+        onClose={() => handleEditorViewChange('3d')}
+        onSwitchTo3D={() => handleEditorViewChange('3d')}
+        detectedRooms={roomAnalysisState.rooms}
+        levels={roomAnalysisState.levels}
+        sketchDocument={projectState.sketchDocument}
+        roomProperties={projectState.roomProperties || {}}
+        onDocumentChange={handleSketchDocumentChange}
+        saveStatus={saveStatus}
+        onSave={saveNow}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        onUndo={undo}
+        onRedo={redo}
+        isDarkMode={isDarkMode}
+        jobId={jobId}
+        expectedSourceSha256={roomAnalysisState.analysis?.sourceIfcSha256 || null}
+      />
 
       <CeilingDesignerModal
         open={showCeilingDesigner}

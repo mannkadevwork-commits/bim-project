@@ -41,17 +41,25 @@ const POPUP_WIDTH = 360;
 const POPUP_MAX_HEIGHT = 560;
 const VIEWPORT_GUTTER = 12;
 
-function getPopupPosition(anchor) {
-  if (!anchor || typeof window === 'undefined') {
+function getPopupPosition(anchor, leftOffset = 12, rightOffset = 12) {
+  if (typeof window === 'undefined') {
     return { top: VIEWPORT_GUTTER, left: VIEWPORT_GUTTER, width: POPUP_WIDTH };
+  }
+  if (!anchor) {
+    const safeLeft = Math.max(VIEWPORT_GUTTER, Number(leftOffset) || VIEWPORT_GUTTER);
+    const available = Math.max(180, window.innerWidth - safeLeft - Math.max(VIEWPORT_GUTTER, Number(rightOffset) || VIEWPORT_GUTTER));
+    return { top: VIEWPORT_GUTTER, left: safeLeft, width: Math.min(POPUP_WIDTH, available) };
   }
 
   const rect = anchor.getBoundingClientRect();
-  const width = Math.min(POPUP_WIDTH, Math.max(280, window.innerWidth - VIEWPORT_GUTTER * 2));
+  const usableLeft = Math.max(VIEWPORT_GUTTER, Number(leftOffset) || VIEWPORT_GUTTER);
+  const usableRight = Math.min(window.innerWidth - VIEWPORT_GUTTER, window.innerWidth - (Number(rightOffset) || VIEWPORT_GUTTER));
+  const availableWidth = Math.max(180, usableRight - usableLeft);
+  const width = Math.min(POPUP_WIDTH, availableWidth);
   const maxHeight = Math.max(260, Math.min(POPUP_MAX_HEIGHT, window.innerHeight - VIEWPORT_GUTTER * 2));
   const left = Math.min(
-    Math.max(VIEWPORT_GUTTER, rect.left + rect.width / 2 - width / 2),
-    Math.max(VIEWPORT_GUTTER, window.innerWidth - width - VIEWPORT_GUTTER),
+    Math.max(usableLeft, rect.left + rect.width / 2 - width / 2),
+    Math.max(usableLeft, usableRight - width),
   );
   const belowTop = rect.bottom + 10;
   const top = belowTop + maxHeight <= window.innerHeight - VIEWPORT_GUTTER
@@ -89,6 +97,8 @@ export const ViewportToolbar = ({
   onUndo,
   onRedo,
   isDarkMode = true,
+  leftOffset = 12,
+  rightOffset = 12,
 }) => {
   const [cameraOpen, setCameraOpen] = useState(false);
   const [showSavedViews, setShowSavedViews] = useState(false);
@@ -109,7 +119,7 @@ export const ViewportToolbar = ({
       closeCamera();
       return;
     }
-    setPopupPosition(getPopupPosition(cameraButtonRef.current));
+    setPopupPosition(getPopupPosition(cameraButtonRef.current, leftOffset, rightOffset));
     setCameraOpen(true);
   };
 
@@ -125,7 +135,7 @@ export const ViewportToolbar = ({
       if (event.key === 'Escape') closeCamera();
     };
     const updatePosition = () => {
-      setPopupPosition(getPopupPosition(cameraButtonRef.current));
+      setPopupPosition(getPopupPosition(cameraButtonRef.current, leftOffset, rightOffset));
     };
 
     document.addEventListener('pointerdown', handlePointerDown);
@@ -140,7 +150,7 @@ export const ViewportToolbar = ({
       window.removeEventListener('resize', updatePosition);
       window.removeEventListener('scroll', updatePosition, true);
     };
-  }, [cameraOpen, closeCamera]);
+  }, [cameraOpen, closeCamera, leftOffset, rightOffset]);
 
   const handleSaveView = () => {
     const trimmed = viewName.trim();
@@ -326,8 +336,11 @@ export const ViewportToolbar = ({
 
   return (
     <>
-      <div className="absolute top-3 left-1/2 -translate-x-1/2 z-[60] pointer-events-none">
-        <div className={`flex max-w-[calc(100vw-1.5rem)] flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain rounded-2xl border px-2 py-2 backdrop-blur-2xl pointer-events-auto ${shell}`}>
+      <div
+        className="absolute top-3 z-[60] pointer-events-none min-w-0"
+        style={{ left: `${leftOffset}px`, right: `${rightOffset}px` }}
+      >
+        <div className={`mx-auto flex w-max max-w-full min-w-0 flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain rounded-2xl border px-2 py-1.5 backdrop-blur-2xl pointer-events-auto ${shell}`}>
           <button type="button" className={item(transformMode === 'select')} onClick={onSelect} title="Select an object to inspect or edit it" aria-label="Select an object">
             <MousePointer2 className="h-4.5 w-4.5" />
             <span className="hidden xl:inline text-[11px] font-semibold">Select</span>
@@ -346,11 +359,11 @@ export const ViewportToolbar = ({
           <button
             className={item(navMode === 'firstPerson')}
             onClick={() => onNavMode?.(navMode === 'firstPerson' ? 'orbit' : (navMode === 'planView' ? 'orbit' : 'firstPerson'))}
-            title={navMode === 'firstPerson' ? 'Switch to orbit controls to inspect the model from outside' : 'Walk through the rooms at eye level'}
-            aria-label={navMode === 'firstPerson' ? 'Switch to orbit controls' : 'Walk through the model'}
+            title={navMode === 'firstPerson' ? 'Return to the room overview camera' : 'Enter the selected room at eye level and edit from inside'}
+            aria-label={navMode === 'firstPerson' ? 'Return to room overview' : 'Enter room editing view'}
           >
             {navMode === 'firstPerson' ? <Orbit className="h-4.5 w-4.5" /> : navMode === 'planView' ? <Orbit className="h-4.5 w-4.5" /> : <Footprints className="h-4.5 w-4.5" />}
-            <span className="hidden xl:inline text-[11px] font-semibold">{navMode === 'firstPerson' || navMode === 'planView' ? '3D view' : 'Walk'}</span>
+            <span className="hidden xl:inline text-[11px] font-semibold">{navMode === 'firstPerson' ? 'Room edit' : navMode === 'planView' ? '3D view' : 'Walk'}</span>
           </button>
 
           <div ref={cameraRef} className="relative flex items-center">

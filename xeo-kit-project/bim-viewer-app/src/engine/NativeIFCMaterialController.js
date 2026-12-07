@@ -1,4 +1,5 @@
 import { Mesh } from '@xeokit/xeokit-sdk/src/viewer/scene/mesh/Mesh';
+import { isIFCWallType } from './materialTargetIdentity.mjs';
 import { ReadableGeometry } from '@xeokit/xeokit-sdk/src/viewer/scene/geometry/ReadableGeometry';
 import { PhongMaterial } from '@xeokit/xeokit-sdk/src/viewer/scene/materials/PhongMaterial';
 import { Texture } from '@xeokit/xeokit-sdk/src/viewer/scene/materials/Texture';
@@ -97,7 +98,13 @@ export class NativeIFCMaterialController {
 
   isNativeTarget(targetId) {
     const entity = this.viewer?.scene?.objects?.[targetId];
-    return !!(entity && entity.model?.id === this.sourceModelID);
+    if (entity && entity.model?.id === this.sourceModelID) return true;
+    // Isolated IFC previews can share the source wall GlobalId with the hidden
+    // original model. Xeokit's scene.objects index may still point at the main
+    // model, so the preview model's explicit nativeSourceId is also authoritative.
+    const sourceModel = this.viewer?.scene?.models?.[this.sourceModelID];
+    return sourceModel?._assetMeta?.isNativeIsolation === true
+      && String(sourceModel?._assetMeta?.nativeSourceId || '') === String(targetId);
   }
 
   async loadImage(src) {
@@ -404,10 +411,17 @@ export class NativeIFCMaterialController {
       ? definition.surfaceScope
       : null;
     const isScopedState = definition?.surfaceScope === 'scoped' && definition?.surfaces;
+    const nativeMetaType = String(
+      this.viewer?.metaScene?.metaObjects?.[targetId]?.type || ''
+    ).toLowerCase();
+    const isWallTarget = isIFCWallType(nativeMetaType);
+    const shouldUseWallSurfaceScope = isWallTarget && (scope || isScopedState);
 
-    // Scoped wall material path: create a separate, slightly offset overlay for
-    // each selected wall side. This works for colors as well as fabric/texture.
-    if (scope || isScopedState) {
+    // Only vertical IFC walls have meaningful interior/exterior sides. Floors,
+    // slabs and other horizontal/structural products must receive one complete
+    // element finish; interpreting "both" as wall sides would omit the slab's
+    // top and bottom faces.
+    if (shouldUseWallSurfaceScope) {
       this.destroyOverlay(targetId);
       const requested = isScopedState
         ? ['interior', 'exterior'].filter((side) => definition.surfaces?.[side])
@@ -450,12 +464,10 @@ export class NativeIFCMaterialController {
       return { handled: true, applied: true };
     }
 
-    const kind = definition?.kind;
-    if (!['fabric', 'texture'].includes(kind)) {
-      this.destroyOverlay(targetId);
-      return { handled: true, applied: false };
-    }
-
+    // Unscoped native IFC finishes use the complete streamed product geometry.
+    // This includes color-only finishes on IfcSlab / floor geometry, where direct
+    // Entity.colorize is inconsistent across Xeokit IFC loader representations.
+    // The same path also keeps whole-element fabrics/textures on non-wall IFCs.
     const entry = await this._createOverlay(targetId, definition, null);
     if (!entry) return { handled: true, applied: false };
     if (!isCurrent()) {

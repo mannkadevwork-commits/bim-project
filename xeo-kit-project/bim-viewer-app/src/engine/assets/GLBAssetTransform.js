@@ -160,13 +160,20 @@ export const transformPointByMatrix = (point, matrix) => {
  * placement, while the GLB's internal node/root matrices have already been
  * resolved inside the loaded model.
  */
-export const computeGLBLocalPivot = (model, pivotMode = GLB_DEFAULT_PIVOT_MODE, customPivot = null) => {
-  const aabb = Array.isArray(model?.aabb) && model.aabb.length >= 6
-    ? Array.from(model.aabb, Number)
+export const computeGLBLocalPivot = (model, pivotMode = GLB_DEFAULT_PIVOT_MODE, customPivot = null, runtimeAabbSnapshot = null) => {
+  // Xeokit exposes SceneModel.aabb as a typed array in supported releases.
+  // Accept both plain arrays and typed arrays. Hosted-window placement passes
+  // an immutable snapshot captured synchronously in the model's `loaded` event,
+  // before any asynchronous descriptor work or scene reconciliation can move
+  // the model. This prevents a world-space AABB from absorbing a premature
+  // placement translation and shifting the first live placement vertically.
+  const sourceAabb = runtimeAabbSnapshot || model?.aabb;
+  const aabb = (Array.isArray(sourceAabb) || ArrayBuffer.isView(sourceAabb)) && sourceAabb.length >= 6
+    ? Array.from(sourceAabb, Number).slice(0, 6)
     : null;
 
   if (!aabb || !aabb.every(Number.isFinite)) {
-    return { pivotLocal: [0, 0, 0], dimensions: [0, 0, 0], pivotMode };
+    return { pivotLocal: [0, 0, 0], dimensions: [0, 0, 0], pivotMode, pivotSource: 'origin-fallback' };
   }
 
   if (pivotMode === 'custom' && (Array.isArray(customPivot) || ArrayBuffer.isView(customPivot)) && customPivot.length === 3) {
@@ -178,6 +185,7 @@ export const computeGLBLocalPivot = (model, pivotMode = GLB_DEFAULT_PIVOT_MODE, 
         Math.max(0, aabb[5] - aabb[2]),
       ],
       pivotMode,
+      pivotSource: 'custom-local-pivot',
     };
   }
 
@@ -204,6 +212,7 @@ export const computeGLBLocalPivot = (model, pivotMode = GLB_DEFAULT_PIVOT_MODE, 
       Math.max(0, aabb[5] - aabb[2]),
     ],
     pivotMode: safePivotMode,
+    pivotSource: 'xeokit-runtime-aabb',
   };
 };
 
@@ -220,19 +229,36 @@ export const buildGLBNormalization = (model, options = {}) => {
       ? descriptor?.pivotModes?.topCenter
       : descriptor?.pivotModes?.bottomCenter;
 
-  const result = descriptor?.coordinateSpace === 'gltf-scene' && Array.isArray(descriptorPivot)
-    ? {
-        pivotLocal: vector3(options.pivotLocal || descriptorPivot, [0, 0, 0]),
-        dimensions: vector3(descriptor.dimensions, [0, 0, 0]),
-        pivotMode: safePivotMode,
-      }
-    : computeGLBLocalPivot(model, safePivotMode, options.pivotLocal);
+  const runtimeResult = options.preferRuntimeBounds === true
+    ? computeGLBLocalPivot(model, safePivotMode, options.pivotLocal, options.runtimeAabb)
+    : null;
+  const hasUsableRuntimeBounds = Boolean(
+    runtimeResult &&
+    runtimeResult.pivotSource === 'xeokit-runtime-aabb' &&
+    runtimeResult.dimensions.every((value) => Number.isFinite(value) && value > EPSILON)
+  );
+
+  // Hosted windows must align to the geometry as Xeokit has imported it. Its
+  // runtime AABB is captured before model.position/rotation/scale are applied.
+  // Generic catalog assets continue to use the source GLTF descriptor, keeping
+  // the existing furniture placement contract unchanged.
+  const result = hasUsableRuntimeBounds
+    ? runtimeResult
+    : descriptor?.coordinateSpace === 'gltf-scene' && Array.isArray(descriptorPivot)
+      ? {
+          pivotLocal: vector3(options.pivotLocal || descriptorPivot, [0, 0, 0]),
+          dimensions: vector3(descriptor.dimensions, [0, 0, 0]),
+          pivotMode: safePivotMode,
+          pivotSource: 'gltf-scene-descriptor',
+        }
+      : computeGLBLocalPivot(model, safePivotMode, options.pivotLocal);
 
   return {
     version: GLB_TRANSFORM_VERSION,
     pivotMode: result.pivotMode,
     pivotLocal: [...result.pivotLocal],
     dimensions: [...result.dimensions],
+    pivotSource: result.pivotSource || (descriptor ? 'gltf-scene-descriptor' : 'origin-fallback'),
     coordinateSystem: {
       upAxis: descriptor?.upAxis || 'Y',
       forwardAxis: '-Z',
@@ -258,6 +284,19 @@ export const getGLBNormalization = (model) => {
   if (!Array.isArray(normalization.pivotLocal) || normalization.pivotLocal.length !== 3) return null;
   return normalization;
 };
+
+/**
+ * Whether persisted normalization can be reused for a particular load path.
+ * Hosted windows require a pivot measured from Xeokit's imported AABB; older
+ * records created from the source GLTF descriptor must be recomputed in-editor.
+ */
+export const isGLBNormalizationCompatible = (normalization, options = {}) => (
+  normalization?.version === GLB_TRANSFORM_VERSION &&
+  Array.isArray(normalization.pivotLocal) &&
+  normalization.pivotLocal.length === 3 &&
+  normalization.pivotLocal.every(Number.isFinite) &&
+  (options.requireRuntimeBounds !== true || normalization.pivotSource === 'xeokit-runtime-aabb')
+);
 
 export const getGLBLocalPivot = (model, fallbackMode = GLB_DEFAULT_PIVOT_MODE) => {
   const existing = getGLBNormalization(model);

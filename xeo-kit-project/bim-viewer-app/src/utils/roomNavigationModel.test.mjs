@@ -1,0 +1,171 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { buildRoomNavigationModel, getRoomBoundaryArea, getRoomPolygonArea } from './roomNavigationModel.mjs';
+
+const square = [{ x: 0, z: 0 }, { x: 4, z: 0 }, { x: 4, z: 3 }, { x: 0, z: 3 }];
+
+test('uses the saved 2D room boundary/name while retaining IFC element metadata', () => {
+  const result = buildRoomNavigationModel({
+    detectedRooms: [{ id: 'det-1', levelId: 'L1', label: 'Old label', boundary: { outer: square }, areaM2: 12, floorY: 0.2, elements: [{ globalId: 'wall-gid' }], boundaryWallGlobalIds: ['wall-gid'] }],
+    sketchDocument: { levels: [{ id: 'L1', label: 'Level 1', elevationY: 0.2 }], walls: [], rooms: [{ id: 'sketch-1', sourceRoomId: 'det-1', levelId: 'L1', source: 'ifc-detected', name: 'Kitchen', boundary: { outer: [{ x: 0, z: 0 }, { x: 5, z: 0 }, { x: 5, z: 3 }, { x: 0, z: 3 }] } }] },
+  });
+  assert.equal(result.rooms.length, 1);
+  assert.equal(result.rooms[0].id, 'sketch-1');
+  assert.equal(result.rooms[0].label, 'Kitchen');
+  assert.equal(result.rooms[0].areaM2, 12);
+  assert.equal(result.rooms[0].elements[0].globalId, 'wall-gid');
+  assert.deepEqual(result.rooms[0].boundaryWallGlobalIds, ['wall-gid']);
+});
+
+test('adds manual and wall-derived 2D rooms to IFC room navigation', () => {
+  const result = buildRoomNavigationModel({
+    detectedRooms: [{ id: 'det-1', levelId: 'L1', label: 'Bedroom', boundary: { outer: square } }],
+    sketchDocument: {
+      levels: [{ id: 'L1', label: 'Level 1', elevationY: 0 }],
+      walls: [{ id: 'w1', source: 'ifc', sourceGlobalId: 'gid-1' }],
+      rooms: [
+        { id: 'sketch-1', sourceRoomId: 'det-1', levelId: 'L1', source: 'ifc-detected', name: 'Bedroom Edited', boundary: { outer: square } },
+        { id: 'manual-1', levelId: 'L1', source: 'manual', name: 'Study', boundary: { outer: square }, metadata: { generatedFromWalls: true, wallIds: ['w1'] } },
+      ],
+    },
+  });
+  assert.equal(result.rooms.length, 2);
+  const study = result.rooms.find((room) => room.id === 'manual-1');
+  assert.equal(study.label, 'Study');
+  assert.deepEqual(study.boundaryWallIds, ['w1']);
+  assert.deepEqual(study.boundaryWallGlobalIds, ['gid-1']);
+});
+
+test('keeps unrepresented detected rooms as a fallback before the sketch editor has been opened', () => {
+  const result = buildRoomNavigationModel({
+    detectedRooms: [
+      { id: 'a', levelId: 'L1', label: 'Room A', boundary: { outer: square } },
+      { id: 'b', levelId: 'L1', label: 'Room B', boundary: { outer: square } },
+    ],
+    sketchDocument: { rooms: [{ id: 's-a', sourceRoomId: 'a', levelId: 'L1', name: 'New A', source: 'ifc-detected', boundary: { outer: square } }] },
+  });
+  assert.equal(result.rooms.length, 2);
+  assert.equal(result.rooms.find((room) => room.sourceRoomId === 'a').label, 'New A');
+  assert.equal(result.rooms.find((room) => room.id === 'b').label, 'Room B');
+});
+
+test('derives a stable area from a manually authored 2D region when analysis has no area', () => {
+  assert.equal(getRoomPolygonArea(square), 12);
+  const result = buildRoomNavigationModel({ sketchDocument: { rooms: [{ id: 'manual', levelId: 'L1', source: 'manual', name: 'Office', boundary: { outer: square } }] } });
+  assert.equal(result.rooms[0].areaM2, 12);
+});
+
+
+test('redrawn room override updates its floor-map room area instead of retaining stale IFC detector area', () => {
+  const expanded = [{ x: 0, z: 0 }, { x: 5, z: 0 }, { x: 5, z: 4 }, { x: 0, z: 4 }];
+  const result = buildRoomNavigationModel({
+    detectedRooms: [{ id: 'det-1', levelId: 'L1', label: 'Kitchen', boundary: { outer: square }, areaM2: 12 }],
+    sketchDocument: { rooms: [{ id: 'sketch-1', sourceRoomId: 'det-1', levelId: 'L1', source: 'ifc-detected', isBoundaryOverride: true, name: 'Kitchen', boundary: { outer: expanded, holes: [] } }] },
+  });
+  assert.equal(result.rooms[0].areaM2, 20);
+});
+
+test('room area subtracts enclosed holes from the authored boundary', () => {
+  const boundary = {
+    outer: square,
+    holes: [[{ x: 1, z: 1 }, { x: 3, z: 1 }, { x: 3, z: 2 }, { x: 1, z: 2 }]],
+  };
+  assert.equal(getRoomBoundaryArea(boundary), 10);
+});
+
+test('keeps the original IFC room selectable alongside two logical regions created by Split Area', () => {
+  const physical = {
+    id: 'ifc-living-room',
+    navigationRoomId: 'ifc-nav-living',
+    levelId: 'L1',
+    label: 'Original Living Room',
+    boundary: { outer: square, holes: [] },
+    boundaryWallGlobalIds: ['west-wall', 'east-wall', 'north-wall', 'south-wall'],
+    areaM2: 12,
+    floorY: 0,
+    recommendedCeilingY: 2.8,
+    elements: [{ globalId: 'sofa-1' }],
+  };
+  const leftRegion = [{ x: 0, z: 0 }, { x: 2, z: 0 }, { x: 2, z: 3 }, { x: 0, z: 3 }];
+  const rightRegion = [{ x: 2, z: 0 }, { x: 4, z: 0 }, { x: 4, z: 3 }, { x: 2, z: 3 }];
+  const result = buildRoomNavigationModel({
+    detectedRooms: [physical],
+    sketchDocument: {
+      rooms: [
+        {
+          id: 'living-left', sourceRoomId: 'ifc-living-room', levelId: 'L1',
+          source: 'ifc-detected', name: 'Living Area', boundary: { outer: leftRegion, holes: [] },
+          metadata: { authoringMode: 'split-area', parentRoomId: 'living-left', physicalRoomBoundary: physical.boundary, physicalRoomId: physical.id, physicalRoomBoundaryWallGlobalIds: physical.boundaryWallGlobalIds },
+        },
+        {
+          id: 'living-right', levelId: 'L1', source: 'manual', name: 'Dining Area', boundary: { outer: rightRegion, holes: [] },
+          metadata: { authoringMode: 'split-area', parentRoomId: 'living-left', physicalRoomBoundary: physical.boundary, physicalRoomId: physical.id, physicalRoomBoundaryWallGlobalIds: physical.boundaryWallGlobalIds },
+        },
+      ],
+    },
+  });
+
+  assert.equal(result.rooms.length, 3);
+  const imported = result.rooms.find((room) => room.id === 'ifc-living-room');
+  const first = result.rooms.find((room) => room.id === 'living-left');
+  const second = result.rooms.find((room) => room.id === 'living-right');
+  assert.ok(imported, 'the original IFC room remains a selectable target');
+  assert.equal(first.navigationSource, '2d-authored');
+  assert.equal(second.navigationSource, '2d-authored');
+  assert.equal(first.boundary.outer.length, 4, 'the selected 2D region keeps its logical boundary');
+  assert.deepEqual(first.physicalRoomContext.boundary, physical.boundary, 'the camera uses the full physical IFC room');
+  assert.deepEqual(second.physicalRoomContext.boundary, physical.boundary, 'the sibling region shares the same physical enclosure');
+});
+
+test('maps an IFC navigationRoomId alias to the edited stable sketch room without losing other imported rooms', () => {
+  const result = buildRoomNavigationModel({
+    detectedRooms: [
+      { id: 'stable-kitchen', navigationRoomId: 'legacy-kitchen', levelId: 'L1', label: 'Kitchen', boundary: { outer: square } },
+      { id: 'stable-bedroom', navigationRoomId: 'legacy-bedroom', levelId: 'L1', label: 'Bedroom', boundary: { outer: square } },
+    ],
+    sketchDocument: {
+      rooms: [{ id: 'edited-kitchen', sourceRoomId: 'legacy-kitchen', levelId: 'L1', source: 'ifc-detected', name: 'Edited Kitchen', boundary: { outer: square } }],
+    },
+  });
+  assert.equal(result.rooms.length, 2);
+  assert.ok(result.rooms.some((room) => room.id === 'edited-kitchen' && room.label === 'Edited Kitchen'));
+  assert.ok(result.rooms.some((room) => room.id === 'stable-bedroom'));
+});
+
+test('recognizes older saved split-room documents without an authoringMode marker', () => {
+  const original = { id: 'ifc-living', navigationRoomId: 'legacy-living', levelId: 'L1', label: 'Living Room', boundary: { outer: square } };
+  const result = buildRoomNavigationModel({
+    detectedRooms: [original],
+    sketchDocument: { rooms: [
+      {
+        id: 'sketch-living', sourceRoomId: 'ifc-living', levelId: 'L1', source: 'ifc-detected',
+        isBoundaryOverride: true, name: 'Living Room A', boundary: { outer: square },
+        metadata: { parentRoomId: 'sketch-living' },
+      },
+      {
+        id: 'sketch-dining', levelId: 'L1', source: 'manual', name: 'Living Room B', boundary: { outer: square },
+        metadata: { parentRoomId: 'sketch-living' },
+      },
+    ] },
+  });
+  assert.equal(result.rooms.length, 3);
+  assert.ok(result.rooms.some((room) => room.id === 'ifc-living' && room.navigationSource === 'ifc-detected'));
+  assert.ok(result.rooms.some((room) => room.id === 'sketch-living' && room.navigationSource === '2d-authored'));
+});
+
+
+test('prefers the current 2D sketch room name over stale roomProperties aliases', () => {
+  const result = buildRoomNavigationModel({
+    detectedRooms: [{ id: 'ifc-room-1', levelId: 'L1', label: 'Master Bedroom', boundary: { outer: square }, areaM2: 12 }],
+    sketchDocument: { rooms: [{
+      id: 'sketch-room-1', sourceRoomId: 'ifc-room-1', levelId: 'L1', source: 'ifc-detected',
+      name: 'Kids Bedroom', type: 'bedroom', boundary: { outer: square },
+    }] },
+    roomProperties: {
+      'sketch-room-1': { name: 'Master Bedroom' },
+      'ifc-room-1': { name: 'Master Bedroom' },
+    },
+  });
+  assert.equal(result.rooms[0].label, 'Kids Bedroom');
+  assert.equal(result.rooms[0].name, 'Kids Bedroom');
+});

@@ -5,8 +5,13 @@ import { MetallicMaterial } from '@xeokit/xeokit-sdk/src/viewer/scene/materials/
 import { sRGBEncoding } from '@xeokit/xeokit-sdk/src/viewer/scene/constants/constants.js';
 import { NativeIFCMaterialController } from '../engine/NativeIFCMaterialController';
 import { applyGLBSceneModelMaterial, clearGLBSceneModelMaterial } from '../engine/assets/GLBMaterialPreview';
+import { resolveVisibleNativeIsolationSceneTarget, shouldUsePBRMaterialTarget } from '../engine/materialTargetIdentity.mjs';
 
 const nativeControllers = new WeakMap();
+// Each isolated/cut IFC preview is its own IFC source. A dedicated controller
+// streams the preview's already-cut geometry, so finishes do not bridge across
+// door/window openings by reusing the original uncut wall geometry.
+const nativeIsolationControllers = new WeakMap();
 const rgbFallback = [1, 1, 1];
 
 // Material applications can be asynchronous (especially native IFC wall
@@ -119,6 +124,16 @@ export const invalidateMaterialMutations = (viewer, targetIds = null) => {
   [...map.keys()].forEach((targetId) => beginMaterialMutation(viewer, targetId));
 };
 
+const getNativeIsolationControllerMap = (viewer, create = false) => {
+  if (!viewer) return null;
+  let controllers = nativeIsolationControllers.get(viewer);
+  if (!controllers && create) {
+    controllers = new Map();
+    nativeIsolationControllers.set(viewer, controllers);
+  }
+  return controllers || null;
+};
+
 export const configureNativeIFCMaterialController = (viewer, ifcAPI, ifcData, modelId = 'main_structure') => {
   if (!viewer) return null;
   let controller = nativeControllers.get(viewer);
@@ -130,11 +145,65 @@ export const configureNativeIFCMaterialController = (viewer, ifcAPI, ifcData, mo
   return controller;
 };
 
-export const disposeNativeIFCMaterialController = (viewer) => {
-  const controller = nativeControllers.get(viewer);
+/** Configure a dedicated WebIFC source for an isolated native IFC SceneModel. */
+export const configureNativeIFCMaterialControllerForSceneModel = (viewer, ifcAPI, ifcData, sceneModelId) => {
+  if (!viewer || !ifcAPI || !ifcData || !sceneModelId) return null;
+  const controllers = getNativeIsolationControllerMap(viewer, true);
+  let controller = controllers.get(sceneModelId);
+  if (!controller) {
+    controller = new NativeIFCMaterialController(viewer);
+    controllers.set(sceneModelId, controller);
+  }
+  controller.setSource(ifcAPI, ifcData, sceneModelId);
+  const sceneModel = viewer.scene?.models?.[sceneModelId];
+  if (sceneModel && !sceneModel._hciNativeMaterialDisposeBound && typeof sceneModel.on === 'function') {
+    sceneModel._hciNativeMaterialDisposeBound = true;
+    sceneModel.on('destroyed', () => disposeNativeIFCMaterialControllerForSceneModel(viewer, sceneModelId));
+  }
+  console.info('[Material] Configured native IFC material source for isolated SceneModel.', { sceneModelId });
+  return controller;
+};
+
+export const disposeNativeIFCMaterialControllerForSceneModel = (viewer, sceneModelId) => {
+  const controllers = getNativeIsolationControllerMap(viewer);
+  const controller = controllers?.get(sceneModelId);
   if (!controller) return;
   controller.clearSource();
-  nativeControllers.delete(viewer);
+  controllers.delete(sceneModelId);
+  if (!controllers.size) nativeIsolationControllers.delete(viewer);
+};
+
+const resolveNativeMaterialController = (viewer, targetId) => {
+  const model = viewer?.scene?.models?.[targetId]
+    || viewer?.scene?.objects?.[targetId]?.model
+    || null;
+  const isolationControllers = getNativeIsolationControllerMap(viewer);
+  const isolationId = model?._assetMeta?.isNativeIsolation === true
+    ? model.id
+    : (isolationControllers?.has(model?.id) ? model.id : null);
+  if (isolationId && isolationControllers?.has(isolationId)) {
+    return {
+      controller: isolationControllers.get(isolationId),
+      targetId: model?._assetMeta?.nativeSourceId || targetId,
+      isolationId,
+    };
+  }
+  return { controller: nativeControllers.get(viewer) || null, targetId, isolationId: null };
+};
+
+export const disposeNativeIFCMaterialController = (viewer) => {
+  const controller = nativeControllers.get(viewer);
+  if (controller) {
+    controller.clearSource();
+    nativeControllers.delete(viewer);
+  }
+  const isolationControllers = getNativeIsolationControllerMap(viewer);
+  if (isolationControllers) {
+    [...isolationControllers.values()].forEach((isolationController) => {
+      try { isolationController.clearSource(); } catch (_) {}
+    });
+    nativeIsolationControllers.delete(viewer);
+  }
 };
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000';
@@ -306,8 +375,10 @@ const isPBRAssetTarget = (viewer, targetId, targets) => {
     || targets.find((object) => object?.model)?.model
     || null;
   const meta = model?._assetMeta || {};
-  const format = String(meta.assetFormat || meta.fileType || meta.file_type || '').toLowerCase();
-  if (format === 'glb' || format === 'gltf' || meta.instanceId) return true;
+  // Native IFC isolation models can carry instanceId because they are persisted
+  // in furniture state; that must not route them through the GLB overlay path.
+  if (shouldUsePBRMaterialTarget(meta)) return true;
+  if (meta.isNativeIsolation === true || String(meta.fileType || meta.file_type || meta.assetFormat || '').toLowerCase() === 'ifc') return false;
 
   // A main-model GLB may not have _assetMeta because it is loaded via the main
   // project path. Its GLTFLoaderPlugin-created child materials still identify
@@ -611,24 +682,52 @@ export const applyMaterialDefinitionToSceneTarget = async (viewer, targetId, def
   const glbSceneModelResult = await applyGLBSceneModelMaterial(viewer, targetId, materialDef, isCurrent);
   if (glbSceneModelResult.handled) return glbSceneModelResult.applied;
 
-  const nativeController = nativeControllers.get(viewer);
+  const nativeContext = resolveNativeMaterialController(viewer, targetId);
+  const nativeController = nativeContext.controller;
   if (nativeController) {
-    const nativeResult = await nativeController.apply(targetId, materialDef, { ...options, isCurrent });
+    const nativeResult = await nativeController.apply(nativeContext.targetId, materialDef, { ...options, isCurrent });
     if (nativeResult.handled) {
       if (nativeResult.applied) return true;
       if (!isCurrent()) return false;
-      // A scoped native IFC finish must never fall through to colorize, because
-      // colorize paints the whole element and would violate Interior/Exterior.
-      // Only unscoped native-element colors may use the legacy fallback.
-      if (materialDef.kind !== 'color' || materialDef.surfaceScope === 'scoped' ||
-          ['interior', 'exterior', 'both'].includes(materialDef.surfaceScope)) return false;
+      // A scoped native wall finish must never fall through to whole-element
+      // colorize, because that would violate Interior/Exterior. Non-wall native
+      // elements (notably IfcSlab/floors) use complete-element color and may use
+      // this fallback if streamed overlay geometry is unavailable.
+      const nativeType = viewer?.metaScene?.metaObjects?.[nativeContext.targetId]?.type;
+      const isNativeWall = /ifcwall|ifccurtainwall/i.test(String(nativeType || ''));
+      if (materialDef.kind !== 'color' || (isNativeWall && (
+        materialDef.surfaceScope === 'scoped' ||
+        ['interior', 'exterior', 'both'].includes(materialDef.surfaceScope)
+      ))) return false;
     }
   }
 
   if (!isCurrent()) return false;
   const targets = resolveTargets(viewer, targetId);
   if (!targets.length) {
-    console.warn('[Material] No renderable scene objects found for material target.', { targetId });
+    const isolatedModel = viewer?.scene?.models?.[targetId] || null;
+    if (isolatedModel?._assetMeta?.isNativeIsolation === true && materialDef.kind === 'color') {
+      // WebIFCLoaderPlugin builds some isolated IFC previews as batched
+      // SceneModels with no public child Mesh components. Solid colorize is a
+      // supported SceneModel fallback; the persistent finish still remains
+      // keyed by the source GlobalId for the compiler. Textures require actual
+      // geometry meshes and are never silently downgraded to a flat color.
+      captureMaterialBaseline(viewer, isolatedModel);
+      if (isCurrent()) {
+        try {
+          isolatedModel.colorize = [...materialDef.rgb];
+          console.info('[Material] Applied solid-color fallback to isolated IFC SceneModel.', { targetId });
+          return true;
+        } catch (error) {
+          console.warn('[Material] Isolated IFC SceneModel colorize fallback failed.', { targetId, error: error?.message || String(error) });
+        }
+      }
+    }
+    console.warn('[Material] No renderable scene objects found for material target.', {
+      targetId,
+      nativeIsolation: isolatedModel?._assetMeta?.isNativeIsolation === true,
+      kind: materialDef.kind,
+    });
     return false;
   }
 
@@ -793,6 +892,16 @@ export const clearMaterialDefinitionFromSceneTarget = (viewer, targetId) => {
   const baselines = getBaselineMap(viewer);
   const targets = resolveTargets(viewer, targetId);
   const disposedMaterials = new Set();
+  // Isolated IFC SceneModels may expose only a model-level colorize channel.
+  // Restore that baseline explicitly when undo removes the material state.
+  const directModel = viewer.scene?.models?.[targetId];
+  if (directModel) {
+    const modelBaseline = baselines.get(directModel.id);
+    if (modelBaseline?.object === directModel) {
+      try { directModel.colorize = cloneColorize(modelBaseline.colorize) ?? [1, 1, 1]; } catch (_) {}
+      baselines.delete(directModel.id);
+    }
+  }
   targets.forEach((object) => {
     const baseline = baselines.get(object?.id);
     if (!baseline || baseline.object !== object) return;
@@ -826,51 +935,62 @@ export const clearMaterialDefinitionFromSceneTarget = (viewer, targetId) => {
  */
 export const reconcileMaterialDefinitionsToScene = (viewer, definitions = {}) => {
   if (!viewer) return;
-  const entries = Object.entries(definitions || {}).filter(([targetId, definition]) => targetId && definition);
-  const desiredIds = new Set(entries.map(([targetId]) => targetId));
+  // Project state uses the original wall GlobalId. When that wall has been
+  // replaced by a door/window-cut isolation, the viewport must paint the live
+  // isolated SceneModel instead of the now-hidden source IFC entity.
+  const entries = Object.entries(definitions || {}).filter(([targetId, definition]) => targetId && definition)
+    .map(([stateTargetId, definition]) => ({
+      stateTargetId,
+      sceneTargetId: resolveVisibleNativeIsolationSceneTarget(viewer.scene?.models, stateTargetId) || stateTargetId,
+      definition,
+    }));
+  const desiredIds = new Set(entries.map((entry) => entry.sceneTargetId));
   const knownTargets = getKnownTargetSet(viewer);
 
   [...knownTargets].forEach((targetId) => {
     if (!desiredIds.has(targetId)) clearMaterialDefinitionFromSceneTarget(viewer, targetId);
   });
 
-  entries.forEach(([targetId, definition]) => {
-    void applyMaterialDefinitionToSceneTarget(viewer, targetId, definition).catch((error) => {
-      console.warn('[Material] Failed to reconcile material from project state:', targetId, error);
+  entries.forEach(({ sceneTargetId, definition }) => {
+    void applyMaterialDefinitionToSceneTarget(viewer, sceneTargetId, definition).catch((error) => {
+      console.warn('[Material] Failed to reconcile material from project state:', sceneTargetId, error);
     });
   });
 };
 
 export const clearNativeIFCMaterialOverride = (viewer, targetId) => {
   if (!viewer || !targetId) return;
-
-  // Invalidate any in-flight native material operation for this target first.
-  // This prevents a late async color/texture job from recreating the overlay
-  // immediately after the user deletes the wall.
   invalidateMaterialMutations(viewer, [targetId]);
 
-  const controller = nativeControllers.get(viewer);
-  if (!controller) return;
-
-  try {
-    controller.destroyOverlay(targetId);
-  } catch (error) {
-    console.warn('[Material] Failed to clear native IFC material overlay:', targetId, error);
+  const mainController = nativeControllers.get(viewer);
+  try { mainController?.destroyOverlay(targetId); } catch (error) {
+    console.warn('[Material] Failed to clear main IFC material overlay:', targetId, error);
   }
+
+  // A source wall GlobalId may have a cut preview controller whose overlay is
+  // keyed by the same GlobalId. Clear those too when replacing a preview.
+  const isolationControllers = getNativeIsolationControllerMap(viewer);
+  isolationControllers?.forEach((controller, sceneModelId) => {
+    const model = viewer.scene?.models?.[sceneModelId];
+    const sourceId = model?._assetMeta?.nativeSourceId;
+    if (sceneModelId === targetId || String(sourceId || '') === String(targetId)) {
+      try { controller.destroyOverlay(sourceId || targetId); } catch (error) {
+        console.warn('[Material] Failed to clear isolated IFC material overlay:', { targetId, sceneModelId, error });
+      }
+    }
+  });
 };
 
 export const clearNativeIFCMaterialOverrides = (viewer) => {
   if (!viewer) return;
-  // Cancel outstanding async native/generic material work before the scene
-  // baseline is restored. Without this, a late texture/geometry promise can
-  // repaint a wall immediately after Ctrl+Z.
   invalidateMaterialMutations(viewer);
-
-  const controller = nativeControllers.get(viewer);
-  if (!controller) return;
-  try {
-    controller.clearAll();
-  } catch (error) {
+  try { nativeControllers.get(viewer)?.clearAll(); } catch (error) {
     console.warn('[Material] Failed to clear native IFC material overrides.', error);
   }
+  const isolationControllers = getNativeIsolationControllerMap(viewer);
+  isolationControllers?.forEach((isolationController) => {
+    try { isolationController.clearAll(); } catch (error) {
+      console.warn('[Material] Failed to clear isolated IFC material overrides.', error);
+    }
+  });
 };

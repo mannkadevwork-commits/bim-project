@@ -6,11 +6,18 @@ import {
 } from 'lucide-react';
 import { LayoutMetadataForm } from './LayoutMetadataForm';
 import { RoomPropertiesPanel } from './RoomPropertiesPanel';
+import { RoomVisibilityControls } from './RoomVisibilityControls.jsx';
 import { RoomMapNavigator } from './RoomMapNavigator';
+import { resolveRoomPanelView } from './roomPanelState.mjs';
+import { TransformInspector } from './TransformInspector';
 
 const POSITION_RADIUS = 8;   
 const ELEVATION_RANGE = [-2, 6]; 
-const SCALE_RANGE = [0.1, 5]; // Range for resizing
+const AXES = [
+    { key: 'x', label: 'X', helper: 'Left / right' },
+    { key: 'y', label: 'Y', helper: 'Up / down' },
+    { key: 'z', label: 'Z', helper: 'Front / back' },
+];
 
 // Modern Color Categories
 const PREDEFINED_COLORS = {
@@ -34,8 +41,8 @@ const formatElementType = (value) => {
 
 export const RightPanel = ({
   isOpen, onClose, rightTab, setRightTab,
-  selectedObject, selectedRoom = null, roomContext = null, onReturnToRoom, onSetTransformMode, roomFurniture = [], nativeRoomElements = [], onSelectNativeRoomElement, onSelectRoomAsset, onReplaceRoomAsset, onDeleteRoomAsset, roomProperties = {}, onUpdateRoom, onFocusRoom, onPlanRoom, onOpenRoomCeilingDesigner, onSelectRoomBoundaryWalls, hasDesignedCeiling = false, selectedElements = [], multiSelectMode = false, onToggleMultiSelect, onClearSelection, onDeleteSelected, activeAsset, selectedAssetId,
-  roomMapRooms = [], roomMapLevels = [], roomMapAnalysis = null, roomMapStatus = 'idle', roomMapError = '', activeRoomId = null, roomNavMode = 'orbit', onSelectMapRoom, onExitRoomMode, onPlanMapRoom, onRetryRoomMap,
+  selectedObject, selectedRoom = null, roomContext = null, onReturnToRoom, onSetTransformMode, roomFurniture = [], nativeRoomElements = [], onSelectNativeRoomElement, onSelectRoomAsset, onReplaceRoomAsset, onDeleteRoomAsset, roomProperties = {}, onUpdateRoom, onFocusRoom, onWalkRoom, isRoomFocusEditing = false, isRoomWalking = false, roomVisibilityMode = 'room-only', onRoomVisibilityModeChange, onPlanRoom, onOpenRoomCeilingDesigner, onSelectRoomBoundaryWalls, hasDesignedCeiling = false, selectedElements = [], multiSelectMode = false, onToggleMultiSelect, onToggleRoomItemSelection, onSelectRoomItems, onOpenSelectionAppearance, onClearSelection, onDeleteSelected, activeAsset, selectedAssetId,
+  roomMapRooms = [], roomMapLevels = [], roomMapAnalysis = null, roomMapStatus = 'idle', roomMapError = '', roomMapJobId = null, roomMapSourceSha256 = null, activeRoomId = null, roomNavMode = 'orbit', roomCameraMode = 'free', onRoomCameraModeChange, onSelectMapRoom, onExitRoomMode, onPlanMapRoom, onRetryRoomMap,
   customColor, handleCustomColorChange,
   updateSelectedAsset, deleteSelectedAsset, projectState,
   engineState, engineActions, adoptIsolatedAsset, updateStructuralEdit,
@@ -43,7 +50,11 @@ export const RightPanel = ({
   fileNameForLayoutMetadata = '', existingSavedLayouts = [], saveStatus, onApplyToAllWalls,
   materialLibrary = [], materialLibraryLoading = false, materialLibraryError = '', selectedMaterial = null, onApplyMaterial, onApplyMaterialToAllWalls,
   wallSurfaceScope = 'both', onWallSurfaceScopeChange = () => {}, onBrowseItems = null, onPlanCamera = () => {},
-  isSelectedLightFixture = false, selectedLightEnabled = false, selectedLightIntensity = 0.30, selectedLightTemperature = 4000, onToggleSelectedLight = null, onSetSelectedLightIntensity = null
+  isSelectedLightFixture = false, selectedLightEnabled = false, selectedLightIntensity = 0.30, selectedLightTemperature = 4000, onToggleSelectedLight = null, onSetSelectedLightIntensity = null,
+  selectedAssetTransform = null, canEditSelectedTransform = false, selectedTransformEditReason = '', onApplyAssetTransform = null,
+  batchTransformCanEdit = false, batchTransformEditReason = '', batchGroupId = null,
+  onBatchTranslate = null, onBatchRotate = null, onBatchScale = null, onBatchAlign = null, onBatchDistribute = null,
+  onGroupSelection = null, onUngroupSelection = null
 }) => {
   const [propertySubTab, setPropertySubTab] = useState('design');
   const [materialMode, setMaterialMode] = useState('color');
@@ -51,6 +62,31 @@ export const RightPanel = ({
   const [paletteSearch, setPaletteSearch] = useState('');
   const [paletteBrandFilter, setPaletteBrandFilter] = useState('all');
   const [showSaveLayoutForm, setShowSaveLayoutForm] = useState(false);
+  const [roomPanelView, setRoomPanelView] = useState('room');
+  const [isRoomMapExpanded, setIsRoomMapExpanded] = useState(false);
+
+  useEffect(() => {
+    setRoomPanelView('room');
+    setIsRoomMapExpanded(false);
+  }, [roomContext?.id]);
+
+  useEffect(() => {
+    // Keep the room list as the default workspace, but move directly into the
+    // contextual inspector whenever an object is selected from the canvas or
+    // Room Contents. This prevents its main editing controls from being buried
+    // below the inventory list.
+    const nextView = resolveRoomPanelView({
+      multiSelectMode,
+      selectedObject,
+      activeAsset,
+      selectedElementsLength: selectedElements.length,
+    });
+    setRoomPanelView(nextView);
+    if (nextView === 'selection') setRightTab('properties');
+  }, [selectedObject?.id, activeAsset?.id, selectedElements.length, multiSelectMode, roomContext?.id]);
+
+  const hasActiveRoomContext = Boolean(roomContext || selectedRoom);
+  const showRoomWorkspace = Boolean((selectedRoom || roomContext) && (!roomContext || roomPanelView === 'room'));
   const isMultiSelection = selectedElements.length > 1;
   const selectedWallCount = selectedElements.filter(item => item?.isWall).length;
   const selectedAssetCount = selectedElements.length - selectedWallCount;
@@ -223,16 +259,6 @@ export const RightPanel = ({
               )}
             </div>
 
-            {(multiSelectMode || isMultiSelection) && (
-              <div className="flex items-center gap-2 rounded-lg border border-cyan-400/20 bg-cyan-500/10 px-2 py-1">
-                <span className="text-[10px] font-semibold text-cyan-300">{selectedElements.length} items selected</span>
-                {multiSelectMode && (
-                  <button type="button" onClick={() => onToggleMultiSelect?.()} className="text-[10px] font-semibold text-cyan-300 hover:text-white">Done</button>
-                )}
-                <button type="button" onClick={onClearSelection} className="text-[10px] font-semibold text-slate-400 hover:text-white">Clear selection</button>
-              </div>
-            )}
-
             <div className="flex bg-slate-200 dark:bg-slate-800 rounded-md p-0.5">
                 <button onClick={() => setRightTab('properties')} className={`px-3 py-1.5 text-[11px] font-semibold rounded-lg shadow-sm transition-all ${rightTab === 'properties' ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-white' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'}`}>Properties</button>
                 <button onClick={() => setRightTab('settings')} className={`px-3 py-1.5 text-[11px] font-semibold rounded-lg shadow-sm transition-all ${rightTab === 'settings' ? 'bg-white dark:bg-slate-700 text-indigo-600 dark:text-white' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'}`}>Settings</button>
@@ -241,21 +267,68 @@ export const RightPanel = ({
       </div>
 
       {rightTab === 'properties' && (roomMapRooms.length > 0 || roomMapStatus === 'loading' || roomMapStatus === 'error') && (
-        <RoomMapNavigator
-          rooms={roomMapRooms}
-          levels={roomMapLevels}
-          analysis={roomMapAnalysis}
-          status={roomMapStatus}
-          error={roomMapError}
-          onRetry={onRetryRoomMap}
-          activeRoomId={activeRoomId || roomContext?.id || selectedRoom?.id || null}
-          roomProperties={roomProperties}
-          onSelectRoom={onSelectMapRoom}
-          onExitRoom={onExitRoomMode}
-          onPlanRoom={onPlanMapRoom}
-          navMode={roomNavMode}
-          isDarkMode={isDarkMode}
-        />
+        hasActiveRoomContext ? (
+          <div className="shrink-0 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+            <button
+              type="button"
+              onClick={() => setIsRoomMapExpanded((value) => !value)}
+              aria-expanded={isRoomMapExpanded}
+              className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-2 text-left transition hover:bg-slate-100 dark:hover:bg-slate-800/70"
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <Grid2X2 className="h-4 w-4 shrink-0 text-[#ff914d]" />
+                <span className="min-w-0">
+                  <span className="block text-[10px] font-bold text-slate-800 dark:text-slate-100">Room navigation</span>
+                  <span className="mt-0.5 block truncate text-[9px] text-slate-500 dark:text-slate-400">
+                    {roomMapRooms.length} rooms · {roomContext?.label || selectedRoom?.label || 'Choose another room'}
+                  </span>
+                </span>
+              </span>
+              <ChevronDown className={`h-4 w-4 shrink-0 text-slate-400 transition-transform ${isRoomMapExpanded ? 'rotate-180' : ''}`} />
+            </button>
+            {isRoomMapExpanded && (
+              <div className="mt-1 max-h-[34vh] overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700">
+                <RoomMapNavigator
+                  rooms={roomMapRooms}
+                  levels={roomMapLevels}
+                  jobId={roomMapJobId}
+                  expectedSourceSha256={roomMapSourceSha256}
+                  analysis={roomMapAnalysis}
+                  status={roomMapStatus}
+                  error={roomMapError}
+                  onRetry={onRetryRoomMap}
+                  activeRoomId={activeRoomId || roomContext?.id || selectedRoom?.id || null}
+                  roomProperties={roomProperties}
+                  onSelectRoom={onSelectMapRoom}
+                  onExitRoom={onExitRoomMode}
+                  onPlanRoom={onPlanMapRoom}
+                  roomCameraMode={roomCameraMode}
+                  onRoomCameraModeChange={onRoomCameraModeChange}
+                  isDarkMode={isDarkMode}
+                />
+              </div>
+            )}
+          </div>
+        ) : (
+          <RoomMapNavigator
+            rooms={roomMapRooms}
+            levels={roomMapLevels}
+            jobId={roomMapJobId}
+            expectedSourceSha256={roomMapSourceSha256}
+            analysis={roomMapAnalysis}
+            status={roomMapStatus}
+            error={roomMapError}
+            onRetry={onRetryRoomMap}
+            activeRoomId={activeRoomId || roomContext?.id || selectedRoom?.id || null}
+            roomProperties={roomProperties}
+            onSelectRoom={onSelectMapRoom}
+            onExitRoom={onExitRoomMode}
+            onPlanRoom={onPlanMapRoom}
+            roomCameraMode={roomCameraMode}
+            onRoomCameraModeChange={onRoomCameraModeChange}
+            isDarkMode={isDarkMode}
+          />
+        )
       )}
 
       {showSaveLayoutForm && !activeSavedLayout?.id && (
@@ -289,12 +362,22 @@ export const RightPanel = ({
       {/* ── Properties Tab ── */}
       {rightTab === 'properties' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-            {selectedRoom || (roomContext && !(selectedObject || activeAsset)) ? (
+            {roomContext && (selectedObject || activeAsset) && !showRoomWorkspace && (
+              <div className="shrink-0 px-3 pt-3">
+                <RoomVisibilityControls mode={roomVisibilityMode} onChange={onRoomVisibilityModeChange} compact isDarkMode={isDarkMode} />
+              </div>
+            )}
+            {showRoomWorkspace ? (
                 <RoomPropertiesPanel
                   room={selectedRoom || roomContext}
                   roomProperties={roomProperties}
                   onUpdateRoom={onUpdateRoom}
                   onFocusRoom={onFocusRoom}
+                  onWalkRoom={onWalkRoom}
+                  isRoomFocusEditing={isRoomFocusEditing}
+                  isRoomWalking={isRoomWalking}
+                  roomVisibilityMode={roomVisibilityMode}
+                  onRoomVisibilityModeChange={onRoomVisibilityModeChange}
                   onPlanRoom={onPlanRoom}
                   onOpenCeilingDesigner={onOpenRoomCeilingDesigner}
                   onSelectBoundaryWalls={onSelectRoomBoundaryWalls}
@@ -307,6 +390,18 @@ export const RightPanel = ({
                   onBrowseItems={onBrowseItems}
                   hasDesignedCeiling={hasDesignedCeiling}
                   isDarkMode={isDarkMode}
+                  selectedElements={selectedElements}
+                  multiSelectMode={multiSelectMode}
+                  onToggleMultiSelect={onToggleMultiSelect}
+                  onToggleRoomItemSelection={onToggleRoomItemSelection}
+                  onSelectRoomItems={onSelectRoomItems}
+                  onOpenSelectionProperties={() => setRoomPanelView('selection')}
+                  onOpenSelectionAppearance={() => {
+                    setRoomPanelView('selection');
+                    window.setTimeout(() => onOpenSelectionAppearance?.(), 160);
+                  }}
+                  onDeleteSelected={onDeleteSelected}
+                  onClearSelection={onClearSelection}
                 />
             ) : !(selectedObject || activeAsset) ? (
                 <div className="flex-1 overflow-y-auto px-4 py-6 text-slate-500 dark:text-slate-400">
@@ -348,7 +443,7 @@ export const RightPanel = ({
                             <p className="text-[9px] font-bold uppercase tracking-[0.14em] text-[#e97831]">Room workspace</p>
                             <p className="mt-0.5 truncate text-[11px] font-bold text-slate-800 dark:text-slate-100">{roomContext.label || roomContext.semanticSpace?.name || 'Selected room'}</p>
                           </div>
-                          <button type="button" onClick={onReturnToRoom} className="shrink-0 rounded-lg border border-[#ff914d]/30 px-2.5 py-1.5 text-[9px] font-bold text-[#e97831] transition hover:bg-[#ff914d]/10">Back to room</button>
+                          <button type="button" onClick={() => { setRoomPanelView('room'); onReturnToRoom?.(); }} className="shrink-0 rounded-lg border border-[#ff914d]/30 px-2.5 py-1.5 text-[9px] font-bold text-[#e97831] transition hover:bg-[#ff914d]/10">Back to room</button>
                         </div>
                         {activeAsset && (
                           <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -417,6 +512,31 @@ export const RightPanel = ({
                                     <span className="w-2 h-2 rounded-full bg-indigo-500 inline-block"></span>
                                     Stretching — release mouse to apply
                                   </div>
+                                )}
+                                {isMultiSelection && (
+                                  <TransformInspector
+                                    mode="batch"
+                                    batchCount={selectedElements.length}
+                                    batchCanEdit={batchTransformCanEdit}
+                                    batchEditReason={batchTransformEditReason}
+                                    onBatchTranslate={onBatchTranslate}
+                                    onBatchRotate={onBatchRotate}
+                                    onBatchScale={onBatchScale}
+                                    onBatchAlign={onBatchAlign}
+                                    onBatchDistribute={onBatchDistribute}
+                                    groupId={batchGroupId}
+                                    onGroup={onGroupSelection}
+                                    onUngroup={onUngroupSelection}
+                                  />
+                                )}
+                                {!isMultiSelection && activeAsset && (
+                                  <TransformInspector
+                                    mode="single"
+                                    transform={selectedAssetTransform}
+                                    canEdit={canEditSelectedTransform}
+                                    editReason={selectedTransformEditReason}
+                                    onApplySingle={onApplyAssetTransform}
+                                  />
                                 )}
                                 {isSelectedLightFixture && (
                                   <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 dark:border-amber-500/25 dark:bg-amber-500/5">
@@ -528,53 +648,37 @@ export const RightPanel = ({
                                   )}
                                 </div>
 
-                                {!isMultiSelection && (
-                                  <>
-                                {/* Position */}
-                                <div>
-                                    <h4 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center gap-1.5">
-                                        <Move className="w-3.5 h-3.5"/> {activeAsset ? 'Position' : 'Position adjustment'}
+                                {!isMultiSelection && !activeAsset && selectedObject && (
+                                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                                    <h4 className="mb-3 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                                      <Move className="h-3.5 w-3.5"/> Native element offset
                                     </h4>
-                                    <div className="space-y-4">
-                                        <div>
-                                            <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 flex justify-between mb-1">
-                                                Side to side (X) <span className="font-mono text-indigo-500">{liveTransform.x.toFixed(2)}</span>
-                                            </label>
-                                            <input type="range" min={boundsRef.current.xMin} max={boundsRef.current.xMax} step="0.05" value={liveTransform.x} onChange={(e) => handleSlider(0, e.target.value, 'position')} className="w-full accent-indigo-500" />
-                                        </div>
-                                        <div>
-                                            <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 flex justify-between mb-1">
-                                                Height (Y) <span className="font-mono text-indigo-500">{liveTransform.y.toFixed(2)}</span>
-                                            </label>
-                                            <input type="range" min={ELEVATION_RANGE[0]} max={ELEVATION_RANGE[1]} step="0.02" value={liveTransform.y} onChange={(e) => handleSlider(1, e.target.value, 'position')} className="w-full accent-indigo-500" />
-                                        </div>
-                                        <div>
-                                            <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 flex justify-between mb-1">
-                                                Front to back (Z) <span className="font-mono text-indigo-500">{liveTransform.z.toFixed(2)}</span>
-                                            </label>
-                                            <input type="range" min={boundsRef.current.zMin} max={boundsRef.current.zMax} step="0.05" value={liveTransform.z} onChange={(e) => handleSlider(2, e.target.value, 'position')} className="w-full accent-indigo-500" />
-                                        </div>
-                                    </div>
-                                </div>
-
-                                {!activeAsset && selectedObject && (
-                                  <button 
-  className="w-full mt-4 py-2 bg-[#ff914d] text-white rounded-lg hover:bg-indigo-700 transition text-xs font-semibold"
-  onClick={() => engineActions.isolateAndMakeMoveable(selectedObject.id, adoptIsolatedAsset, updateStructuralEdit)}
-  title="Make this building element movable so you can adjust its position."
->
-  Enable editing
-</button>
-                                )}
-
-                                {/* Rotation ONLY for Dynamically Dropped Assets */}
-                                {activeAsset && (
-                                    <div className="pt-3 border-t border-slate-100 dark:border-slate-800">
-                                        <label className="text-[11px] font-semibold text-slate-500 dark:text-slate-400 flex justify-between mb-1">
-                                            Rotation (Y-Axis) <span className="font-mono text-emerald-500">{liveTransform.rotY.toFixed(0)}°</span>
+                                    <div className="space-y-3">
+                                      {AXES.map((axis, index) => (
+                                        <label key={axis.key} className="block">
+                                          <span className="mb-1 flex justify-between text-[10px] font-semibold text-slate-500 dark:text-slate-400">
+                                            <span>{axis.helper} ({axis.key.toUpperCase()})</span>
+                                            <span className="font-mono text-indigo-500">{[liveTransform.x, liveTransform.y, liveTransform.z][index].toFixed(2)} m</span>
+                                          </span>
+                                          <input
+                                            type="range"
+                                            min={index === 1 ? ELEVATION_RANGE[0] : index === 0 ? boundsRef.current.xMin : boundsRef.current.zMin}
+                                            max={index === 1 ? ELEVATION_RANGE[1] : index === 0 ? boundsRef.current.xMax : boundsRef.current.zMax}
+                                            step="0.02"
+                                            value={[liveTransform.x, liveTransform.y, liveTransform.z][index]}
+                                            onChange={(event) => handleSlider(index, event.target.value, 'position')}
+                                            className="w-full accent-indigo-500"
+                                          />
                                         </label>
-                                        <input type="range" min="0" max="360" step="1" value={liveTransform.rotY} onChange={(e) => handleSlider(1, e.target.value, 'rotation')} className="w-full accent-emerald-500" />
+                                      ))}
                                     </div>
+                                    <button
+                                      type="button"
+                                      className="mt-3 w-full rounded-lg bg-[#ff914d] py-2 text-xs font-semibold text-white transition hover:bg-[#f17d35]"
+                                      onClick={() => engineActions.isolateAndMakeMoveable(selectedObject.id, adoptIsolatedAsset, updateStructuralEdit)}
+                                      title="Create an editable isolated copy of this native IFC element."
+                                    >Enable editing</button>
+                                  </div>
                                 )}
 
                                 {/* Resize section: parametric BIM edit for native elements */}
@@ -708,8 +812,6 @@ export const RightPanel = ({
                                     </button>
                                 )}
 
-                                  </>
-                                )}
 
                                 {isMultiSelection ? (
                                     <div className="mt-4 rounded-xl border border-cyan-400/15 bg-cyan-500/5 p-3 text-[10px] text-slate-400 leading-relaxed">

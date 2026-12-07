@@ -35,3 +35,14 @@ export function markAssetTransformApplied(model, item) {
   };
   return signature;
 }
+
+/**
+ * A GLB SceneModel is registered before Xeokit finishes importing its meshes.
+ * Its AABB/pivot is not authoritative until AssetManager has normalized and
+ * placed it. Skip project-state transform reconciliation during that interval.
+ */
+export function isAssetTransformPending(model) {
+  return model?._assetMeta?.assetFormat === 'glb'
+    && Boolean(model?._hciAssetReadyPromise)
+    && model?._hciAssetReady !== true;
+}
