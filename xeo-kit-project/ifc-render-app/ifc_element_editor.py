@@ -856,50 +856,84 @@ def _ifc_horizontal_to_frontend_yaw(axis):
     return math.degrees(math.atan2(float(axis[1]), float(axis[0])))
 
 
-def _write_isolated_wall_preview(source, wall, opening, output_path):
-    """Write the wall and ALL opening relationships currently hosted by it.
+def _write_isolated_wall_preview(preview_model, wall, output_path):
+    """Write a wall-only preview without copying IFC entities between files.
 
-    Preview IFCs are wall-only for Xeokit picking, but they must be cumulative: if
-    the source IFC already contains earlier doors on this wall, the new preview
-    must keep every existing IfcRelVoidsElement instead of showing one competing
-    wall copy with only the most recent opening.
+    The old implementation created a new IFC file and recursively copied the
+    project, wall, openings and owner-history entities via ``file.add``. On
+    IFC schema addenda and some generated IFC graphs that can raise
+    ``RuntimeError: Unable to map instance to file``. The caller now reopens
+    the already-written output IFC and this function prunes that independent
+    in-memory file in place. That keeps every retained reference, placement,
+    unit, context and representation in the same IfcOpenShell file.
+
+    All voids hosted by the wall are retained, not just the door inserted in
+    the current request. Any semantic IfcDoor / IfcWindow filling associated
+    with those voids is retained as well.
     """
-    target = ifcopenshell.file(schema=source.schema)
+    wall_global_id = str(getattr(wall, "GlobalId", "") or "")
+    if not wall_global_id:
+        raise ValueError("Cannot create a wall preview without a host wall GlobalId.")
 
-    for project in source.by_type("IfcProject"):
-        target.add(project)
+    preview_wall = find_element(preview_model, wall_global_id)
+    if not any(preview_wall.is_a(ifc_class) for ifc_class in ("IfcWall", "IfcWallStandardCase", "IfcCurtainWall")):
+        raise ValueError(f"Preview host {wall_global_id} is not a supported IFC wall.")
 
-    target_wall = target.add(wall)
-    source_relations = [
-        rel for rel in source.by_type("IfcRelVoidsElement")
-        if rel.RelatingBuildingElement == wall
+    source_void_relations = [
+        relation for relation in preview_model.by_type("IfcRelVoidsElement")
+        if relation.RelatingBuildingElement == preview_wall
     ]
 
-    # The current opening should normally already have a relationship, but keep
-    # it as a fallback for IFC files produced by older IfcOpenShell versions.
-    relation_openings = {rel.RelatedOpeningElement.id() for rel in source_relations}
-    if opening is not None and opening.id() not in relation_openings:
-        source_relations = source_relations + [None]
-
-    copied_opening_ids = set()
-    for relation in source_relations:
-        source_opening = relation.RelatedOpeningElement if relation is not None else opening
-        if source_opening is None or source_opening.id() in copied_opening_ids:
+    keep_product_ids = {preview_wall.id()}
+    expected_opening_ids = set()
+    expected_filling_ids = set()
+    for void_relation in source_void_relations:
+        opening = void_relation.RelatedOpeningElement
+        if opening is None:
             continue
-        target_opening = target.add(source_opening)
-        copied_opening_ids.add(source_opening.id())
-        owner_history = target.add(relation.OwnerHistory) if relation is not None and relation.OwnerHistory else None
-        kwargs = {"GlobalId": relation.GlobalId} if relation is not None else {}
-        if owner_history is not None:
-            kwargs["OwnerHistory"] = owner_history
-        target.create_entity(
-            "IfcRelVoidsElement",
-            **kwargs,
-            RelatingBuildingElement=target_wall,
-            RelatedOpeningElement=target_opening,
-        )
+        expected_opening_ids.add(opening.id())
+        keep_product_ids.add(opening.id())
+        for fill_relation in preview_model.by_type("IfcRelFillsElement"):
+            if fill_relation.RelatingOpeningElement == opening and fill_relation.RelatedBuildingElement:
+                filling = fill_relation.RelatedBuildingElement
+                expected_filling_ids.add(filling.id())
+                keep_product_ids.add(filling.id())
 
-    target.write(output_path)
+    # Keep the spatial placement hierarchy, but strip its optional geometry so
+    # the isolated preview displays only the selected wall and its openings.
+    for product in list(preview_model.by_type("IfcProduct")):
+        if product.id() in keep_product_ids:
+            continue
+        if product.is_a("IfcSpatialStructureElement"):
+            if getattr(product, "Representation", None) is not None:
+                product.Representation = None
+            continue
+        ifcopenshell.api.root.remove_product(preview_model, product=product)
+
+    remaining_wall = find_element(preview_model, wall_global_id)
+    remaining_opening_relations = [
+        relation for relation in preview_model.by_type("IfcRelVoidsElement")
+        if relation.RelatingBuildingElement == remaining_wall
+    ]
+    remaining_opening_ids = {
+        relation.RelatedOpeningElement.id()
+        for relation in remaining_opening_relations
+        if relation.RelatedOpeningElement is not None
+    }
+    if len(remaining_opening_relations) != len(source_void_relations) or remaining_opening_ids != expected_opening_ids:
+        raise RuntimeError("Wall preview pruning did not preserve every hosted opening relationship.")
+
+    remaining_filling_ids = {
+        relation.RelatedBuildingElement.id()
+        for relation in preview_model.by_type("IfcRelFillsElement")
+        if relation.RelatingOpeningElement is not None
+        and relation.RelatingOpeningElement.id() in expected_opening_ids
+        and relation.RelatedBuildingElement is not None
+    }
+    if remaining_filling_ids != expected_filling_ids:
+        raise RuntimeError("Wall preview pruning did not preserve every semantic door/window filling.")
+
+    preview_model.write(output_path)
     return output_path
 
 
@@ -1121,7 +1155,12 @@ def cmd_insert_door(args):
     logger.info(f"[DoorHost] Door void written to: {args.output}")
 
     preview_path = str(Path(args.output).with_name(Path(args.output).stem + "_preview.ifc"))
-    _write_isolated_wall_preview(source, wall, source.by_guid(result["openingGlobalId"]), preview_path)
+    # Re-open the just-written IFC and prune it in place. Do not copy entities
+    # from `source` into a second file with file.add(); this is unsafe for some
+    # IFC schema addenda and nested project graphs.
+    preview_model = ifcopenshell.open(args.output)
+    preview_wall = find_element(preview_model, args.global_id)
+    _write_isolated_wall_preview(preview_model, preview_wall, preview_path)
     logger.info(f"[DoorHost] Wall-only preview written to: {preview_path}")
 
     result["outputPath"] = args.output

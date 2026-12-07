@@ -23,6 +23,7 @@ export const LeftPanel = ({
   activeTab = null, onActiveTabChange = null,
   isCeilingHidden = false, hasIfcCeilings = false, onToggleCeiling = null, onOpenCeilingDesigner = null,
   hasDesignedCeilings = false, areDesignedCeilingsHidden = false, onToggleDesignedCeilings = null,
+  designedCeilingCount = 0, detectedAreaCount = 0,
   catalogSearchTerm = '', onCatalogSearchTermChange = () => {}, activeRoomLabel = '',
 }) => {
   const [internalLeftTab, setInternalLeftTab] = useState('explorer');
@@ -202,6 +203,11 @@ export const LeftPanel = ({
                   <p className="mt-0.5 text-[10px] leading-4 text-slate-600 dark:text-slate-400">Temporarily hide a ceiling to work on the room below. Your design is not deleted.</p>
                 </div>
               </div>
+              {(designedCeilingCount > 0 || detectedAreaCount > 0) && (
+                <p className="mt-2 text-[9px] leading-4 text-slate-500 dark:text-slate-400">
+                  {designedCeilingCount} saved ceiling surface{designedCeilingCount === 1 ? '' : 's'} · {detectedAreaCount} detected area{detectedAreaCount === 1 ? '' : 's'} on this analysis. Create ceiling opens with the entire selected floor as the default scope.
+                </p>
+              )}
               <div className="mt-3 grid grid-cols-1 gap-2">
                 {hasDesignedCeilings && (
                   <button type="button" onClick={onToggleDesignedCeilings} className="flex w-full items-center justify-between gap-2 rounded-xl border border-orange-300/80 bg-white px-3 py-2.5 text-left text-[11px] font-bold text-slate-800 shadow-sm transition hover:border-orange-400 hover:bg-orange-50 dark:border-orange-500/30 dark:bg-slate-800/90 dark:text-slate-100 dark:hover:bg-orange-500/10" aria-label={areDesignedCeilingsHidden ? 'Show created ceiling' : 'Hide created ceiling'}>

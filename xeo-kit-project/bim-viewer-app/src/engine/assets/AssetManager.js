@@ -5,6 +5,7 @@ import {
   buildGLBNormalization,
   GLB_TRANSFORM_VERSION,
   getGLBPlacementTarget,
+  isGLBNormalizationCompatible,
   isValidMatrix16,
   migrateLegacyGLBTransform,
   sanitizeRotation,
@@ -139,6 +140,7 @@ export const loadIFCAssetIntoScene = async (
         colorTextureEnabled: true,
       });
       const readySignal = createAssetReadySignal(instanceId, 'glb');
+      assetModel._hciAssetReady = false;
       assetModel._hciAssetReadyPromise = readySignal.promise;
 
       // Register IMMEDIATELY after loader.load(). The model can still be loading;
@@ -173,21 +175,40 @@ export const loadIFCAssetIntoScene = async (
 
       const applyLoadedTransform = async () => {
         try {
+          const isHostedWindow = Boolean(options.windowHostWallId);
+          // Capture the actual imported bounds synchronously at `loaded` time.
+          // Do this BEFORE awaiting inspectGLBSource(): the project-state
+          // reconciler can run during that await, and Xeokit SceneModel.aabb is
+          // world-space. A premature transform would otherwise be baked into
+          // the local pivot used for a newly inserted window (the saved/reloaded
+          // window then appears correct, while the first placement is too high).
+          const loadedAabb = assetModel.aabb;
+          const runtimeAabb = isHostedWindow && loadedAabb && loadedAabb.length >= 6
+            ? Array.from(loadedAabb).slice(0, 6).map(Number)
+            : null;
           const sourceDescriptor = await descriptorPromise;
           const existingNormalization = options.glbNormalization;
-          const normalization = existingNormalization?.version === GLB_TRANSFORM_VERSION
+          // Older hosted-window records persisted a pivot derived from the
+          // source GLTF descriptor. Reuse it only after the editor has recorded
+          // that the pivot came from Xeokit's own imported SceneModel AABB.
+          // This migration is frontend-only; compiler normalization is not
+          // changed and continues to render the known-correct final result.
+          const hasCompatibleNormalization = isGLBNormalizationCompatible(existingNormalization, {
+            requireRuntimeBounds: isHostedWindow,
+          });
+          const normalization = hasCompatibleNormalization
             ? {
                 ...existingNormalization,
                 version: GLB_TRANSFORM_VERSION,
-                pivotLocal: Array.isArray(existingNormalization.pivotLocal)
-                  ? [...existingNormalization.pivotLocal]
-                  : buildGLBNormalization(assetModel).pivotLocal,
+                pivotLocal: [...existingNormalization.pivotLocal],
               }
             : buildGLBNormalization(assetModel, {
                 pivotMode: options.pivotMode,
                 pivotLocal: options.pivotLocal,
                 unitScale: options.unitScale,
                 descriptor: sourceDescriptor,
+                preferRuntimeBounds: isHostedWindow,
+                runtimeAabb,
               });
 
           assetModel._assetMeta.glbNormalization = normalization;
@@ -226,10 +247,15 @@ export const loadIFCAssetIntoScene = async (
             userScale
           );
 
+          // The canonical normalization and initial transform are now applied.
+          // Mark ready before onLoaded so a restore callback can safely reconcile
+          // a newer project-state snapshot without being blocked by the guard.
+          assetModel._hciAssetReady = true;
           if (typeof options.onLoaded === 'function') {
             options.onLoaded(assetModel);
           }
         } catch (error) {
+          assetModel._hciAssetReady = false;
           readySignal.reject(error);
           registry.delete(instanceId);
           assetLoadEnd({ loaded: false, format: 'glb', error: error?.message || String(error) });
@@ -255,6 +281,7 @@ export const loadIFCAssetIntoScene = async (
 
       assetModel.on('loaded', applyLoadedTransform);
       assetModel.on('error', (error) => {
+        assetModel._hciAssetReady = false;
         readySignal.reject(error || new Error(`Failed to load GLB asset "${instanceId}".`));
         registry.delete(instanceId);
         assetLoadEnd({ loaded: false, format: 'glb', error: error?.message || String(error) });
@@ -329,6 +356,20 @@ export const loadIFCAssetIntoScene = async (
         // applied. IFC resize uses these bounds to build a true oriented gizmo and
         // to keep the opposite face anchored during local-axis scaling.
         ensureIFCResizeMetadata(assetModel);
+
+        // Hand the exact bytes loaded by Xeokit to the native material pipeline.
+        // For an isolated cut-wall IFC this creates a material overlay from the
+        // cut geometry itself (including the void), not from the hidden original.
+        if (typeof options.onIFCLoaded === 'function') {
+          try {
+            options.onIFCLoaded(new Uint8Array(buffer), assetModel);
+          } catch (materialSourceError) {
+            console.warn('[BIM Engine] Could not register isolated IFC material source:', {
+              instanceId,
+              error: materialSourceError?.message || String(materialSourceError),
+            });
+          }
+        }
 
         let userScale = Array.isArray(options.scale) && options.scale.length === 3
           ? options.scale.map(Number)
@@ -515,6 +556,7 @@ export const isolateAndMakeMoveable = async (ctx, entityId, onAdoptCallback, upd
       {
         fileType: 'ifc',
         scale: [1, 1, 1],
+        onIFCLoaded: ctx.onIFCLoaded,
         onLoaded: (model) => {
           model._assetMeta = {
             ...(model._assetMeta || {}),

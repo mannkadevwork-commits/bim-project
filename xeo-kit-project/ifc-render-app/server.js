@@ -11,6 +11,7 @@ const sharp = require('sharp');
 const db = require('./db');
 const catalogRoutes = require('./catalog-routes');
 const adminRoutes = require('./admin-routes');
+const { validateSketchDocument } = require('./compiler/sketch/SketchDocumentContract');
 const ifcEditorRoutes = require('./ifc-editor-routes');
 const {
   getMissingSavedLayoutRenderArtifacts,
@@ -1028,6 +1029,11 @@ app.post('/api/projects/:jobId/save', (req, res) => {
         const incomingState = req.body && req.body.projectState ? req.body.projectState : req.body;
         if (!incomingState || typeof incomingState !== 'object' || Array.isArray(incomingState)) {
             return res.status(400).json({ success: false, error: 'Project state must be a JSON object.' });
+        }
+
+        const sketchValidationError = validateSketchDocument(incomingState.sketchDocument);
+        if (sketchValidationError) {
+            return res.status(400).json({ success: false, error: sketchValidationError });
         }
 
         const clientRevision = req.get('X-HCI-Project-Revision');

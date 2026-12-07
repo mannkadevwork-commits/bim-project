@@ -32,6 +32,9 @@ export const TransformModeTooltip = ({
   canReplaceAsset = false,
   onOpen360Walkthrough,
   onFocusSelection,
+  onClearSelection,
+  leftOffset = 12,
+  rightOffset = 12,
 
   isDarkMode = true,
   resizeSubmode = 'face',
@@ -51,14 +54,16 @@ export const TransformModeTooltip = ({
   const toolbarRef = useRef(null);
   const helpRef = useRef(null);
   const helpButtonRef = useRef(null);
-
+  const hasBatchSelection = isMultiSelection || (multiSelectMode && selectionCount > 0);
 
   const getViewportRect = () => {
     const viewport = window.visualViewport;
-    const left = Number.isFinite(viewport?.offsetLeft) ? viewport.offsetLeft : 0;
+    const viewportLeft = Number.isFinite(viewport?.offsetLeft) ? viewport.offsetLeft : 0;
     const top = Number.isFinite(viewport?.offsetTop) ? viewport.offsetTop : 0;
-    const width = Number.isFinite(viewport?.width) ? viewport.width : window.innerWidth;
+    const viewportWidth = Number.isFinite(viewport?.width) ? viewport.width : window.innerWidth;
     const height = Number.isFinite(viewport?.height) ? viewport.height : window.innerHeight;
+    const left = viewportLeft + Math.max(12, Number(leftOffset) || 12);
+    const width = Math.max(180, viewportWidth - (Number(leftOffset) || 12) - (Number(rightOffset) || 12));
     return { left, top, width, height };
   };
 
@@ -119,7 +124,7 @@ export const TransformModeTooltip = ({
     setMaterialSearch('');
     setLastPickedMaterial(null);
     setShowMore(false);
-  }, [assetName, selectionCount, isMultiSelection, selectionKey]);
+  }, [assetName, selectionCount, isMultiSelection, multiSelectMode, selectionKey]);
 
   useEffect(() => {
     if (selectedMaterial) setLastPickedMaterial(selectedMaterial);
@@ -201,22 +206,23 @@ export const TransformModeTooltip = ({
   return (
     <div
       ref={toolbarRef}
-      className="fixed bottom-[108px] left-1/2 z-[120] max-w-[calc(100vw-24px)] -translate-x-1/2 pointer-events-none"
+      className="fixed bottom-[108px] z-[120] min-w-0 pointer-events-none"
+      style={{ left: `${leftOffset}px`, right: `${rightOffset}px` }}
       aria-label="Transform toolbar"
     >
-      <div className={`relative ${placement.above ? 'origin-bottom-left' : 'origin-top-left'}`}>
+      <div className={`relative mx-auto w-fit max-w-full ${placement.above ? 'origin-bottom-left' : 'origin-top-left'}`}>
         <div
-          className="flex max-w-[calc(100vw-24px)] items-center gap-1.5 overflow-x-auto overscroll-x-contain rounded-2xl border border-slate-700/80 bg-[#0b1322]/96 px-2 py-2 shadow-[0_18px_50px_rgba(0,0,0,0.45)] backdrop-blur-2xl pointer-events-auto"
+          className="flex max-w-full min-w-0 items-center gap-1.5 overflow-x-auto overscroll-x-contain rounded-2xl border border-slate-700/80 bg-[#0b1322]/96 px-2 py-1.5 shadow-[0_18px_50px_rgba(0,0,0,0.45)] backdrop-blur-2xl pointer-events-auto"
           onPointerDown={(e) => e.stopPropagation()}
           onMouseDown={(e) => e.stopPropagation()}
         >
           <div className="flex items-center gap-2 px-2.5 min-w-0 max-w-[330px]">
             <div className="min-w-0">
               <div className="text-[11px] font-semibold text-white truncate" title={assetName}>
-                {isMultiSelection ? `${selectionCount} elements selected` : (assetName || 'Selected element')}
+                {hasBatchSelection ? `${selectionCount} ${selectionCount === 1 ? 'element' : 'elements'} selected` : (assetName || 'Selected element')}
               </div>
               <div className="text-[8px] uppercase tracking-[0.17em] text-slate-500 mt-0.5">
-                {isMultiSelection ? 'Multi-selection' : (isNative ? 'Native element' : 'Editable transform')}
+                {hasBatchSelection ? 'Multi-selection' : (isNative ? 'Native element' : 'Editable transform')}
               </div>
               {selectedElements.length > 1 && (
                 <div className="mt-1.5 flex items-center gap-1.5 overflow-hidden">
@@ -231,9 +237,23 @@ export const TransformModeTooltip = ({
                 </div>
               )}
             </div>
-            <span className={`shrink-0 text-[8px] px-1.5 py-0.5 rounded-md font-bold uppercase tracking-wider ${isNative ? 'bg-slate-700 text-slate-100 border border-slate-600' : 'bg-[#ff914d]/12 text-[#ffb07a] border border-[#ff914d]/25'}`}>
-              {isMultiSelection ? `${selectionCount} selected` : (isNative ? 'Native' : 'Editable')}
-            </span>
+            {!hasBatchSelection && (
+              <span className={`shrink-0 text-[8px] px-1.5 py-0.5 rounded-md font-bold uppercase tracking-wider ${isNative ? 'bg-slate-700 text-slate-100 border border-slate-600' : 'bg-[#ff914d]/12 text-[#ffb07a] border border-[#ff914d]/25'}`}>
+                {isNative ? 'Native' : 'Editable'}
+              </span>
+            )}
+            {hasBatchSelection && onClearSelection && (
+              <button
+                type="button"
+                onClick={(event) => { event.stopPropagation(); onClearSelection(); }}
+                className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-slate-700/80 px-2 text-[9px] font-semibold text-slate-300 transition hover:border-rose-400/40 hover:bg-rose-500/10 hover:text-rose-200"
+                title="Clear the current multi-selection"
+                aria-label="Clear selected elements"
+              >
+                <X className="h-3 w-3" />
+                <span>Clear</span>
+              </button>
+            )}
           </div>
 
           <div className="w-px h-7 bg-slate-700/70" />
@@ -241,8 +261,8 @@ export const TransformModeTooltip = ({
           <button
             type="button"
             onClick={(e) => { e.stopPropagation(); handleModeClick('move'); }}
-            disabled={isNative || isMultiSelection}
-            className={`relative flex items-center justify-center hci-transform-action hci-transform-action--move w-10 h-10 rounded-xl border border-transparent ${isNative || isMultiSelection ? 'opacity-30 cursor-not-allowed text-slate-500' : buttonClass(mode === 'move', 'move')}`}
+            disabled={isNative || hasBatchSelection}
+            className={`relative flex items-center justify-center hci-transform-action hci-transform-action--move w-10 h-10 rounded-xl border border-transparent ${isNative || hasBatchSelection ? 'opacity-30 cursor-not-allowed text-slate-500' : buttonClass(mode === 'move', 'move')}`}
             title={isNative ? 'Unlock Element first' : 'Move · W'}
           >
             <Move className="w-5 h-5" />
@@ -252,8 +272,8 @@ export const TransformModeTooltip = ({
           <button
             type="button"
             onClick={(e) => { e.stopPropagation(); handleModeClick('rotate'); }}
-            disabled={isNative || isMultiSelection}
-            className={`relative flex items-center justify-center hci-transform-action hci-transform-action--rotate w-10 h-10 rounded-xl border border-transparent ${isNative || isMultiSelection ? 'opacity-30 cursor-not-allowed text-slate-500' : buttonClass(mode === 'rotate', 'rotate')}`}
+            disabled={isNative || hasBatchSelection}
+            className={`relative flex items-center justify-center hci-transform-action hci-transform-action--rotate w-10 h-10 rounded-xl border border-transparent ${isNative || hasBatchSelection ? 'opacity-30 cursor-not-allowed text-slate-500' : buttonClass(mode === 'rotate', 'rotate')}`}
             title={isNative ? 'Unlock Element first' : 'Rotate · E'}
           >
             <RotateCw className="w-5 h-5" />
@@ -263,8 +283,8 @@ export const TransformModeTooltip = ({
           <button
             type="button"
             onClick={(e) => { e.stopPropagation(); handleModeClick('stretch'); }}
-            disabled={isNative || isMultiSelection}
-            className={`relative flex items-center justify-center hci-transform-action hci-transform-action--resize w-10 h-10 rounded-xl border border-transparent ${isNative || isMultiSelection ? 'opacity-30 cursor-not-allowed text-slate-500' : buttonClass(mode === 'stretch', 'resize')}`}
+            disabled={isNative || hasBatchSelection}
+            className={`relative flex items-center justify-center hci-transform-action hci-transform-action--resize w-10 h-10 rounded-xl border border-transparent ${isNative || hasBatchSelection ? 'opacity-30 cursor-not-allowed text-slate-500' : buttonClass(mode === 'stretch', 'resize')}`}
             title={isNative ? 'Unlock Element first' : 'Resize · R'}
           >
             <Scaling className="w-5 h-5" />
@@ -286,7 +306,7 @@ export const TransformModeTooltip = ({
             </button>
           )}
 
-          {!isMultiSelection && <button
+          {!hasBatchSelection && <button
             type="button"
             onClick={(e) => { e.stopPropagation(); if (isNative && onIsolate) onIsolate(); }}
             disabled={!isNative || !onIsolate}
@@ -315,7 +335,7 @@ export const TransformModeTooltip = ({
 
           {(onOpenAppearance || onReplaceAsset || onFocusSelection || onOpen360Walkthrough) && <div className="w-px h-7 bg-slate-700/70 mx-0.5" />}
 
-          {onReplaceAsset && canReplaceAsset && !isMultiSelection && (
+          {onReplaceAsset && canReplaceAsset && !hasBatchSelection && (
             <button
               type="button"
               onClick={(e) => { e.stopPropagation(); setShowMore(false); onReplaceAsset(); }}
@@ -571,7 +591,7 @@ export const TransformModeTooltip = ({
                     </div>
                   )}
 
-                  {isMultiSelection && currentBulkMaterial && onMaterialSelect && (
+                  {hasBatchSelection && currentBulkMaterial && onMaterialSelect && (
                     <button type="button" onClick={(e) => { e.stopPropagation(); onMaterialSelect(currentBulkMaterial, wallSurfaceScope); }} className="flex w-full items-center justify-between gap-2 rounded-lg border border-emerald-400/25 bg-emerald-500/10 px-3 py-2 text-left text-emerald-100 transition hover:bg-emerald-500/15">
                       <span><span className="block text-[9px] font-bold">Apply to all {selectionCount} selected</span><span className="mt-0.5 block text-[8px] text-emerald-200/60">Current: {currentBulkMaterial.name || currentBulkMaterial.color || 'selected finish'}</span></span>
                       <span className="text-[8px] font-bold uppercase tracking-wider">Apply</span>
@@ -588,7 +608,7 @@ export const TransformModeTooltip = ({
                   {onDelete && (
                     <button type="button" onClick={(e) => { e.stopPropagation(); onDelete(); setShowMore(false); }} className="flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-[10px] font-semibold text-rose-400 transition hover:bg-rose-500/10 hover:text-rose-300">
                       <Trash2 className="h-3.5 w-3.5" />
-                      {isMultiSelection ? `Delete ${selectionCount} elements` : 'Delete element'}
+                      {hasBatchSelection ? `Delete ${selectionCount} selected` : 'Delete element'}
                     </button>
                   )}
                 </div>

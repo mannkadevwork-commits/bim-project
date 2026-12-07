@@ -7,11 +7,14 @@ import {
   Maximize,
   Trash2,
 } from 'lucide-react';
+import { EditorViewSwitcher } from './EditorViewSwitcher';
 
 export const BottomDock = ({
   onAdd,
   onDelete,
   onRenderClick,
+  viewMode = '3d',
+  onViewModeChange,
   toggleMaxView,
   isMaxView,
   isFullscreen,
@@ -30,11 +33,15 @@ export const BottomDock = ({
   const separator = <span aria-hidden="true" className={`mx-0.5 h-6 w-px shrink-0 ${divider}`} />;
 
   return (
-    <div className={`pointer-events-auto flex max-w-[calc(100vw-1.5rem)] flex-nowrap items-center gap-1.5 overflow-x-auto overscroll-x-contain rounded-2xl border px-2 py-2 backdrop-blur-2xl ${shell}`} aria-label="Model actions">
+    <div className={`pointer-events-auto mx-auto flex w-fit min-w-0 max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto overscroll-x-contain rounded-2xl border px-2 py-2 backdrop-blur-2xl ${shell}`} aria-label="Model actions">
       <button type="button" onClick={onAdd} className={`${button} ${idle}`} title="Import or open a building model" aria-label="Import model">
         <Plus className="h-4.5 w-4.5 shrink-0" />
         <span className={label}>Import model</span>
       </button>
+
+      {separator}
+
+      <EditorViewSwitcher mode={viewMode} onChange={onViewModeChange} isDarkMode={isDarkMode} />
 
       {separator}
 

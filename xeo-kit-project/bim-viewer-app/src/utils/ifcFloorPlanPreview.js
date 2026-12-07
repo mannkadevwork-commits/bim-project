@@ -127,19 +127,27 @@ function idsWithType(api, modelId, type) {
 }
 
 /**
- * Builds a non-editable upload-time floor-plan preview directly from IFC data.
- * It intentionally displays extracted wall footprints plus IfcSpace placement
- * labels; it does not invent room polygons when the IFC does not provide them.
+ * Extracts IFC wall/slab footprints for the upload preview and the editable 2D
+ * workspace. Geometry is projected into the same unshifted world X/Z frame as
+ * the Xeokit IFC loader; room regions remain a separate detection/authoring layer.
  */
-export async function buildIfcFloorPlanPreview(file) {
-  if (!file || !(file instanceof Blob)) throw new TypeError('An IFC File or Blob is required.');
+async function extractIfcFloorPlanPreview(file) {
+  if (!file || typeof file.arrayBuffer !== 'function') throw new TypeError('An IFC File or Blob is required.');
   const bytes = new Uint8Array(await file.arrayBuffer());
+  let sourceSha256 = null;
+  try {
+    if (globalThis.crypto?.subtle) {
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+      sourceSha256 = Array.from(new Uint8Array(digest)).map((value) => value.toString(16).padStart(2, '0')).join('');
+    }
+  } catch { /* plan extraction still works without Web Crypto */ }
   const api = new WebIFC.IfcAPI();
   await initializeWebIFCApi(api);
+  // Match the main Xeokit IFC loader: keep source world coordinates intact.
   const modelId = api.OpenModel(bytes, { COORDINATE_TO_ORIGIN: false });
 
   try {
-    const wallTypes = [WebIFC.IFCWALL, WebIFC.IFCWALLSTANDARDCASE].filter(Number.isFinite);
+    const wallTypes = [WebIFC.IFCWALL, WebIFC.IFCWALLSTANDARDCASE, WebIFC.IFCWALLELEMENTEDCASE, WebIFC.IFCCURTAINWALL].filter(Number.isFinite);
     const slabTypes = [WebIFC.IFCSLAB, WebIFC.IFCBASESLAB].filter(Number.isFinite);
     const wallIds = new Set(wallTypes.flatMap((type) => idsWithType(api, modelId, type)));
     const slabIds = new Set(slabTypes.flatMap((type) => idsWithType(api, modelId, type)));
@@ -147,9 +155,8 @@ export async function buildIfcFloorPlanPreview(file) {
       const line = api.GetLine(modelId, expressId);
       const placement = worldPlacement(api, modelId, asId(line?.ObjectPlacement));
       if (!placement) return null;
-      // HCI's current viewer plan plane is X/Z. WebIFC geometry's flat
-      // transformations are already in the viewer world frame; IFC placements
-      // are converted from source Z-up by [x, z, -y].
+      // Space labels are only a preview aid. Wall/slab footprints below use
+      // the same [x, y, z] world frame as RoomDetector and Xeokit.
       return {
         id: String(unwrap(line?.GlobalId) || expressId),
         name: lineText(line, 'LongName') || lineText(line, 'Name') || `Space ${expressId}`,
@@ -165,7 +172,13 @@ export async function buildIfcFloorPlanPreview(file) {
       const expressId = Number(flatMesh?.expressID);
       if (!targetIds.has(expressId)) return;
       const bucket = wallIds.has(expressId) ? wallPoints : slabPoints;
-      const current = bucket.get(expressId) || [];
+      const current = bucket.get(expressId) || {
+        points: new Map(),
+        vertices: [],
+        indices: [],
+        minElevationY: Number.POSITIVE_INFINITY,
+        maxElevationY: Number.NEGATIVE_INFINITY,
+      };
       const geometries = flatMesh.geometries;
       for (let index = 0; index < geometries.size(); index += 1) {
         const placed = geometries.get(index);
@@ -173,9 +186,31 @@ export async function buildIfcFloorPlanPreview(file) {
         try {
           const vertices = api.GetVertexArray(geometry.GetVertexData(), geometry.GetVertexDataSize());
           const matrix = Array.from(placed.flatTransformation || []);
+          const firstVertex = current.vertices.length / 3;
+          const vertexCount = Math.floor(vertices.length / 6);
           for (let vertex = 0; vertex < vertices.length; vertex += 6) {
             const point = applyMatrix(vertices[vertex], vertices[vertex + 1], vertices[vertex + 2], matrix);
-            if (Number.isFinite(point.x) && Number.isFinite(point.z)) current.push({ x: point.x, y: point.z });
+            if (Number.isFinite(point.x) && Number.isFinite(point.y) && Number.isFinite(point.z)) {
+              const pointKey = `${point.x.toFixed(5)}:${point.z.toFixed(5)}`;
+              if (!current.points.has(pointKey)) current.points.set(pointKey, { x: point.x, y: point.z });
+              current.vertices.push(point.x, point.y, point.z);
+              current.minElevationY = Math.min(current.minElevationY, point.y);
+              current.maxElevationY = Math.max(current.maxElevationY, point.y);
+            } else {
+              current.vertices.push(0, 0, 0);
+            }
+          }
+
+          let sourceIndices = [];
+          try {
+            const indexData = geometry.GetIndexData?.();
+            const indexSize = geometry.GetIndexDataSize?.();
+            if (indexData && indexSize > 0) sourceIndices = Array.from(api.GetIndexArray(indexData, indexSize));
+          } catch { /* some IFC geometry is emitted as non-indexed triangles */ }
+          if (sourceIndices.length >= 3) {
+            for (const sourceIndex of sourceIndices) current.indices.push(firstVertex + Number(sourceIndex));
+          } else {
+            for (let vertex = 0; vertex < vertexCount; vertex += 1) current.indices.push(firstVertex + vertex);
           }
         } finally {
           geometry?.delete?.();
@@ -184,13 +219,61 @@ export async function buildIfcFloorPlanPreview(file) {
       bucket.set(expressId, current);
     });
 
-    const wallPolygons = Array.from(wallPoints.values()).map(convexHull).filter((polygon) => polygon.length >= 3);
-    const slabPolygons = Array.from(slabPoints.values()).map(convexHull).filter((polygon) => polygon.length >= 3);
+    const makeFootprints = (bucket) => Array.from(bucket.entries()).map(([expressId, geometryPoints]) => {
+      const points = Array.from(geometryPoints.points.values());
+      if (points.length < 3) return null;
+      const polygon2d = convexHull(points);
+      if (polygon2d.length < 3) return null;
+      const line = api.GetLine(modelId, expressId);
+      const minElevationY = geometryPoints.minElevationY;
+      const maxElevationY = geometryPoints.maxElevationY;
+      const polygon = polygon2d.map((point) => ({ x: point.x, z: point.y }));
+      return {
+        expressId,
+        globalId: String(unwrap(line?.GlobalId) || ''),
+        name: lineText(line, 'Name') || '',
+        ifcType: (() => {
+          try { return String(api.GetNameFromTypeCode(api.GetLineType(modelId, expressId)) || '').toUpperCase(); }
+          catch { return ''; }
+        })(),
+        polygon,
+        minElevationY,
+        maxElevationY,
+        // Backwards-compatible aliases used by the level selector utility.
+        minY: minElevationY,
+        maxY: maxElevationY,
+      };
+    }).filter(Boolean);
+
+    const wallFootprints = makeFootprints(wallPoints);
+    const slabFootprints = makeFootprints(slabPoints);
+    const makeMeshRecords = (bucket) => Array.from(bucket.entries()).map(([expressId, geometryData]) => {
+      if (!geometryData.vertices.length || !geometryData.indices.length) return null;
+      const line = api.GetLine(modelId, expressId);
+      let ifcType = '';
+      try { ifcType = String(api.GetNameFromTypeCode(api.GetLineType(modelId, expressId)) || '').toUpperCase(); } catch { /* optional metadata */ }
+      return {
+        expressId,
+        globalId: String(unwrap(line?.GlobalId) || ''),
+        name: lineText(line, 'Name') || '',
+        ifcType,
+        vertices: new Float32Array(geometryData.vertices),
+        indices: new Uint32Array(geometryData.indices),
+        minY: geometryData.minElevationY,
+        maxY: geometryData.maxElevationY,
+      };
+    }).filter(Boolean);
+    const wallMeshes = makeMeshRecords(wallPoints);
+    const slabMeshes = makeMeshRecords(slabPoints);
+    // Keep the existing upload-preview payload stable while exposing the
+    // elevation-aware world-space polygons to the editable sketch workspace.
+    const wallPolygons = wallFootprints.map((item) => item.polygon.map((point) => ({ x: point.x, y: point.z })));
+    const slabPolygons = slabFootprints.map((item) => item.polygon.map((point) => ({ x: point.x, y: point.z })));
     const allWallPoints = wallPolygons.flat();
     const allSlabPoints = slabPolygons.flat();
     const domainPoints = allWallPoints.length ? allWallPoints : allSlabPoints;
     if (domainPoints.length < 3) {
-      throw new Error('This IFC did not expose enough wall or slab geometry to build a floor-plan preview. You can still create the project and inspect it in the 3D viewer.');
+      throw new Error('This IFC did not expose enough wall or slab geometry to build a floor-plan preview. You can still inspect it in the 3D viewer.');
     }
 
     const xs = domainPoints.map((point) => point.x);
@@ -205,16 +288,95 @@ export async function buildIfcFloorPlanPreview(file) {
       throw new Error('The IFC geometry does not form a horizontal floor-plan extent in the expected X/Z viewer plane.');
     }
     return {
-      source: 'web-ifc-upload-preview',
+      source: 'web-ifc-world-geometry',
+      coordinateSystem: 'hci-y-up-xz-horizontal',
+      sourceSha256,
       bounds,
       wallPolygons,
       slabPolygons,
+      wallFootprints,
+      slabFootprints,
+      wallMeshes,
+      slabMeshes,
       spaces,
-      wallCount: wallPolygons.length,
+      wallCount: wallFootprints.length,
       spaceCount: spaces.length,
       size: { width, height },
     };
   } finally {
     try { api.CloseModel(modelId); } catch { /* best effort */ }
   }
+}
+
+// The upload review and 2D sketch editor share the same File object. Cache the
+// expensive WebIFC parse in-memory so opening the editor does not parse the
+// IFC a second time during the same project session.
+const previewCache = new WeakMap();
+
+export function buildIfcFloorPlanPreview(file) {
+  if (!file || (typeof file !== 'object' && typeof file !== 'function')) {
+    return Promise.reject(new TypeError('An IFC File or Blob is required.'));
+  }
+  const cached = previewCache.get(file);
+  if (cached) return cached;
+
+  const pending = extractIfcFloorPlanPreview(file);
+  previewCache.set(file, pending);
+  pending.catch(() => {
+    if (previewCache.get(file) === pending) previewCache.delete(file);
+  });
+  return pending;
+}
+
+
+// Reuse a canonical server-side IFC revision across the main 2D editor and the
+// compact Floor Map. The ETag/Last-Modified token prevents stale browser-upload
+// files from replacing the calibrated project IFC in either view.
+const canonicalPreviewCache = new Map();
+
+function assertExpectedIfcRevision(plan, expectedSourceSha256) {
+  const expected = String(expectedSourceSha256 || '').replace(/^sha256:/i, '').trim().toLowerCase();
+  const actual = String(plan?.sourceSha256 || '').trim().toLowerCase();
+  if (expected && actual && expected !== actual) {
+    throw new Error('The floor map and room analysis refer to different IFC revisions. Refresh room analysis and reopen the floor map.');
+  }
+  return plan;
+}
+
+export async function loadCanonicalIfcFloorPlanPreview({
+  jobId,
+  apiBaseUrl,
+  expectedSourceSha256 = null,
+  signal,
+} = {}) {
+  if (!jobId) throw new TypeError('A project jobId is required to load the canonical IFC floor plan.');
+  const baseUrl = String(apiBaseUrl || '').replace(/\/$/, '');
+  const url = `${baseUrl}/jobs/${encodeURIComponent(jobId)}/input.ifc?v=${Date.now()}`;
+  const response = await fetch(url, { cache: 'no-store', signal });
+  if (!response.ok) {
+    throw new Error(`Could not load the current project IFC (${response.status}). The floor map will not show reconstructed room geometry as a fallback.`);
+  }
+
+  const revisionToken = response.headers.get('etag') || response.headers.get('last-modified');
+  const expectedHash = String(expectedSourceSha256 || '').replace(/^sha256:/i, '').trim().toLowerCase();
+  const cacheKey = revisionToken ? `${jobId}:${revisionToken}:${expectedHash}` : null;
+  if (cacheKey && canonicalPreviewCache.has(cacheKey)) {
+    try { await response.body?.cancel(); } catch { /* response is no longer needed */ }
+    return assertExpectedIfcRevision(await canonicalPreviewCache.get(cacheKey), expectedSourceSha256);
+  }
+
+  const blob = await response.blob();
+  if (signal?.aborted) throw new DOMException('The IFC floor plan request was aborted.', 'AbortError');
+  const sourceFile = new File([blob], 'input.ifc', { type: 'application/octet-stream' });
+  const pending = buildIfcFloorPlanPreview(sourceFile).then((plan) => assertExpectedIfcRevision(plan, expectedSourceSha256));
+  if (cacheKey) {
+    canonicalPreviewCache.set(cacheKey, pending);
+    while (canonicalPreviewCache.size > 4) {
+      canonicalPreviewCache.delete(canonicalPreviewCache.keys().next().value);
+    }
+    pending.catch(() => {
+      if (canonicalPreviewCache.get(cacheKey) === pending) canonicalPreviewCache.delete(cacheKey);
+    });
+  }
+  return pending;
 }
