@@ -1,0 +1,13 @@
+diff --git a/src/engine/assets/AssetManager.js b/src/engine/assets/AssetManager.js
+--- a/src/engine/assets/AssetManager.js
++++ b/src/engine/assets/AssetManager.js
+@@ -180,6 +180,9 @@
+         backfaces: false,
+         pbrEnabled: true,
+         colorTextureEnabled: true,
++        // Keep untextured glTF PBR materials (for example MatJarro) on the
++        // VBO/PBR path instead of xeokit's flat-colour DTX path.
++        preservePbrMaterials: true,
+       });
+       if (!assetModel) throw new Error(`GLTFLoaderPlugin did not create asset model "${instanceId}".`);
+       const readySignal = createAssetReadySignal(instanceId, 'glb');

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sectionIfcMeshAtY, sectionIfcMeshesAtY, toIfcSectionPath } from './ifcMeshSection.mjs';
+import { sectionIfcMeshAtY, sectionIfcMeshesAtY, toIfcSectionPath, formatIfcPathNumber } from './ifcMeshSection.mjs';
 import { snapPointToIfcWall } from './ifcSketchPlan.mjs';
 
 const boxWall = () => ({
@@ -68,4 +68,16 @@ test('does not snap points outside tolerance', () => {
   const segment = { a: { x: 0, z: 0 }, b: { x: 4, z: 0 } };
   const result = snapPointToIfcWall({ x: 1.75, z: 0.2 }, [segment], 0.1);
   assert.equal(result.snapped, false);
+});
+
+
+test('serializes tiny IFC coordinates without scientific notation in SVG paths', () => {
+  const path = toIfcSectionPath([{ closed: true, points: [
+    { x: -2.14576729717e-8, z: -29.73 },
+    { x: 4.25, z: -29.73 },
+    { x: 4.25, z: 2.14576729717e-8 },
+  ] }]);
+  assert.equal(path, 'M 0 -29.73 L 4.25 -29.73 L 4.25 0 Z');
+  assert.doesNotMatch(path, /e[+-]?\d/i);
+  assert.equal(formatIfcPathNumber(-2.14576729717e-8), '0');
 });

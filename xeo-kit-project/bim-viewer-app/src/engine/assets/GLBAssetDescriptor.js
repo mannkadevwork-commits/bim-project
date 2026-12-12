@@ -168,6 +168,100 @@ const readGLB = (arrayBuffer) => {
   return { gltf, bin };
 };
 
+const parseGLBHeader = (arrayBuffer) => {
+  if (!(arrayBuffer instanceof ArrayBuffer) || arrayBuffer.byteLength < 20) {
+    throw new Error('Invalid GLB header.');
+  }
+  const view = new DataView(arrayBuffer);
+  const magic = view.getUint32(0, true);
+  const version = view.getUint32(4, true);
+  const totalLength = view.getUint32(8, true);
+  const jsonLength = view.getUint32(12, true);
+  const jsonType = view.getUint32(16, true);
+
+  if (magic !== GLB_MAGIC) throw new Error('Not a GLB file.');
+  if (version !== GLB_VERSION) throw new Error(`Unsupported GLB version ${version}.`);
+  if (jsonType !== JSON_CHUNK) throw new Error('GLB JSON chunk missing or out of order.');
+  if (jsonLength < 2 || 20 + jsonLength > totalLength) throw new Error('Invalid GLB JSON chunk length.');
+
+  return { totalLength, jsonLength };
+};
+
+const parseGLBJSONChunk = (jsonBuffer) => {
+  const text = new TextDecoder().decode(new Uint8Array(jsonBuffer)).replace(/\u0000+$/, '').trim();
+  return JSON.parse(text);
+};
+
+const positionAccessorsHaveBounds = (gltf) => {
+  const indices = [];
+  for (const mesh of gltf.meshes || []) {
+    for (const primitive of mesh.primitives || []) {
+      const positionAccessor = primitive?.attributes?.POSITION;
+      if (Number.isInteger(positionAccessor)) indices.push(positionAccessor);
+    }
+  }
+  return indices.length > 0 && indices.every((index) => {
+    const accessor = gltf.accessors?.[index];
+    return accessor?.type === 'VEC3' && Array.isArray(accessor.min) && Array.isArray(accessor.max);
+  });
+};
+
+/**
+ * Fetches only the GLB JSON chunk when the server supports HTTP Range requests
+ * and all POSITION accessors provide min/max bounds. The editor needs these
+ * bounds for the placement descriptor, not the embedded texture/geometry BIN.
+ * Falls back to the original full-file read for unsupported servers or GLBs
+ * whose POSITION accessors omit min/max.
+ */
+const readFullGLBDescriptorPayload = async (url, response = null) => {
+  const fullResponse = response || await fetch(url, { cache: 'force-cache' });
+  if (!fullResponse.ok) throw new Error(`GLB inspection fetch failed (${fullResponse.status}).`);
+  const arrayBuffer = await fullResponse.arrayBuffer();
+  return {
+    ...readGLB(arrayBuffer),
+    byteLength: arrayBuffer.byteLength,
+    usedRangeRequest: false,
+  };
+};
+
+const readGLBDescriptorPayload = async (url) => {
+  const headerResponse = await fetch(url, {
+    cache: 'force-cache',
+    headers: { Range: 'bytes=0-19' },
+  });
+
+  // Some storage/CDN configurations ignore Range and return the complete file
+  // with HTTP 200. Reuse that body rather than downloading the 28 MB asset again.
+  if (headerResponse.status !== 206) {
+    if (headerResponse.ok) return readFullGLBDescriptorPayload(url, headerResponse);
+    return readFullGLBDescriptorPayload(url);
+  }
+
+  const headerBuffer = await headerResponse.arrayBuffer();
+  const { totalLength, jsonLength } = parseGLBHeader(headerBuffer);
+  const jsonResponse = await fetch(url, {
+    cache: 'force-cache',
+    headers: { Range: `bytes=20-${19 + jsonLength}` },
+  });
+
+  if (jsonResponse.status !== 206) {
+    if (jsonResponse.ok) return readFullGLBDescriptorPayload(url, jsonResponse);
+    return readFullGLBDescriptorPayload(url);
+  }
+
+  const jsonBuffer = await jsonResponse.arrayBuffer();
+  if (jsonBuffer.byteLength !== jsonLength) {
+    throw new Error(`Incomplete GLB JSON range: expected ${jsonLength} bytes, received ${jsonBuffer.byteLength}.`);
+  }
+
+  const gltf = parseGLBJSONChunk(jsonBuffer);
+  if (!positionAccessorsHaveBounds(gltf)) {
+    return readFullGLBDescriptorPayload(url);
+  }
+
+  return { gltf, bin: null, byteLength: totalLength, usedRangeRequest: true };
+};
+
 const componentInfo = (componentType) => {
   switch (componentType) {
     case 5120: return { size: 1, reader: 'getInt8' };
@@ -245,10 +339,8 @@ export const inspectGLBSource = async (srcUrl) => {
   if (descriptorCache.has(cacheKey)) return descriptorCache.get(cacheKey);
 
   const promise = (async () => {
-    const response = await fetch(cacheKey, { cache: 'force-cache' });
-    if (!response.ok) throw new Error(`GLB inspection fetch failed (${response.status}).`);
-    const buffer = await response.arrayBuffer();
-    const { gltf, bin } = readGLB(buffer);
+    const descriptorPayload = await readGLBDescriptorPayload(cacheKey);
+    const { gltf, bin } = descriptorPayload;
     const sceneIndex = Number.isInteger(gltf.scene) ? gltf.scene : 0;
     const scene = gltf.scenes?.[sceneIndex];
     if (!scene?.nodes?.length) throw new Error('GLB scene contains no root nodes.');
@@ -315,7 +407,8 @@ export const inspectGLBSource = async (srcUrl) => {
         topCenter: [center[0], bounds.max[1], center[2]],
       },
       dimensions,
-      bytes: buffer.byteLength,
+      bytes: descriptorPayload.byteLength,
+      descriptorReadMode: descriptorPayload.usedRangeRequest ? 'json-range' : 'full-file-fallback',
       nodeCount: Array.isArray(gltf.nodes) ? gltf.nodes.length : 0,
       meshCount: Array.isArray(gltf.meshes) ? gltf.meshes.length : 0,
       materialCount: Array.isArray(gltf.materials) ? gltf.materials.length : 0,

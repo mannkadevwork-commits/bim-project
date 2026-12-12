@@ -14,8 +14,27 @@ import {
 import { inspectGLBSource } from './GLBAssetDescriptor';
 import { ensureIFCResizeMetadata } from '../stretch/IFCResizeController';
 import { computeFitScale } from './ifcReplacement.mjs';
+import { createConcurrencyLimiter } from './glbLoadScheduler.mjs';
+import { isThreeGLBFurnitureRendererEnabled } from './threeGLBRendererConfig.mjs';
+import { restoreHybridGLBProxy, suppressHybridGLBProxy } from './hybridGLBProxyVisibility.mjs';
 
 const nativeIsolationInFlight = new Set();
+
+// Keep heavy GLB decode/texture upload jobs bounded per xeokit loader. Loading
+// several 20–30 MB furniture assets simultaneously can spike decoded image and
+// GPU memory even when their triangle counts are modest. A single in-flight
+// import reduces peak pressure without changing source textures or materials.
+const GLB_LOAD_CONCURRENCY = 1;
+const glbLoadSchedulersByLoader = new WeakMap();
+
+const getGLBLoadScheduler = (loader) => {
+  let scheduler = glbLoadSchedulersByLoader.get(loader);
+  if (!scheduler) {
+    scheduler = createConcurrencyLimiter(GLB_LOAD_CONCURRENCY);
+    glbLoadSchedulersByLoader.set(loader, scheduler);
+  }
+  return scheduler;
+};
 
 const createAssetReadySignal = (instanceId, assetFormat, timeoutMs = 45000) => {
   let resolve;
@@ -127,21 +146,72 @@ export const loadIFCAssetIntoScene = async (
   }
 
   if (assetFormat === 'glb') {
+    const assetLoadEnd = perfTimer('ASSET', `load GLB ${instanceId}`, { instanceId, srcUrl });
+    const scheduler = getGLBLoadScheduler(loader);
+    const queueStartedAt = Date.now();
+    const queueStats = scheduler.getStats();
+    perfLog('ASSET', 'GLB load queued', { instanceId, srcUrl, ...queueStats });
+    const releaseGLBSlot = await scheduler.acquire();
+    const queueWaitMs = Date.now() - queueStartedAt;
+    let slotReleased = false;
+    let slotTimeoutId = null;
+    const releaseGLBSlotOnce = (reason) => {
+      if (slotReleased) return;
+      slotReleased = true;
+      if (slotTimeoutId) clearTimeout(slotTimeoutId);
+      releaseGLBSlot();
+      perfLog('ASSET', 'GLB import slot released', { instanceId, reason, queueWaitMs, ...scheduler.getStats() });
+    };
+
+    // Another caller may have requested this instance while it was queued.
+    // Re-check after acquiring the slot so we never create duplicate SceneModels.
+    const queuedExistingModel = getLiveRegisteredModel(registry, instanceId);
+    if (queuedExistingModel) {
+      releaseGLBSlotOnce('reused-existing-model');
+      assetLoadEnd({ loaded: true, reused: true, format: 'glb', modelId: queuedExistingModel.id, queueWaitMs });
+      return queuedExistingModel._hciAssetReadyPromise || queuedExistingModel;
+    }
+
     try {
-      const assetLoadEnd = perfTimer('ASSET', `load GLB ${instanceId}`, { instanceId, srcUrl });
+      const hybridFurnitureRendering = isThreeGLBFurnitureRendererEnabled();
       const assetModel = loader.load({
         id: instanceId,
         src: srcUrl,
         edges: false,
         // Respect glTF material.doubleSided instead of forcing all backfaces.
-        // This avoids visible interior/back-side triangles on furniture shells.
         backfaces: false,
+        // In hybrid mode xeokit keeps geometry/IDs for BIM interaction and depth,
+        // but does not allocate a second copy of every embedded GLB texture.
+        // DTX is used for the untextured proxy; Three.js owns authored PBR maps.
+        skipTextures: hybridFurnitureRendering,
+        dtxEnabled: hybridFurnitureRendering ? true : undefined,
+        // Keep the Xeokit proxy's PBR/material fallback intact. In hybrid mode,
+        // the patched loader skips only the texture payload; the Three.js pass
+        // supplies the authored maps. If the local skip-textures patch is absent
+        // or the Three pass fails, native GLB rendering is not downgraded.
         pbrEnabled: true,
         colorTextureEnabled: true,
       });
+      if (!assetModel) throw new Error(`GLTFLoaderPlugin did not create asset model "${instanceId}".`);
+
+      // In hybrid mode this Xeokit model is only the temporary BIM interaction
+      // proxy. It has no authored texture maps, so do not expose its white/flat
+      // fallback material while Three.js performs the second GLB decode. The
+      // model remains visible/pickable in Xeokit; only its rendered alpha is
+      // suppressed. ThreeGLBFurnitureRenderer reads model.visible separately.
+      if (hybridFurnitureRendering && !suppressHybridGLBProxy(assetModel)) {
+        console.warn('[BIM Engine] Could not suppress the temporary Xeokit GLB proxy; the fallback may be visible while Three.js loads.', {
+          instanceId,
+          opacity: assetModel.opacity,
+        });
+      }
+
       const readySignal = createAssetReadySignal(instanceId, 'glb');
       assetModel._hciAssetReady = false;
       assetModel._hciAssetReadyPromise = readySignal.promise;
+      // Match the readiness timeout: if the loader never emits loaded/error,
+      // do not permanently block the FIFO import queue.
+      slotTimeoutId = setTimeout(() => releaseGLBSlotOnce('load-timeout'), 45000);
 
       // Register IMMEDIATELY after loader.load(). The model can still be loading;
       // that is exactly the window in which restoreProjectStateToScene may race
@@ -162,6 +232,7 @@ export const loadIFCAssetIntoScene = async (
         fileType: 'glb',
         assetFormat: 'glb',
         srcUrl,
+        hybridThreeRenderer: isThreeGLBFurnitureRendererEnabled(),
         assetCategory: options.assetCategory || null,
         isLightFixture: options.isLightFixture === true || options.assetCategory === 'lighting',
         wallHost: options.wallHost || null,
@@ -251,10 +322,42 @@ export const loadIFCAssetIntoScene = async (
           // Mark ready before onLoaded so a restore callback can safely reconcile
           // a newer project-state snapshot without being blocked by the guard.
           assetModel._hciAssetReady = true;
+          // Register this one placed GLB with the visual renderer after xeokit's
+          // texture-free proxy is imported and its saved transform is final.
+          // The renderer then synchronizes only registered furniture, not every
+          // IFC/model in the viewer on every frame.
+          if (assetModel._assetMeta?.hybridThreeRenderer === true
+            && assetModel._hciGLBTexturesSkipped !== true) {
+            // The custom texture-skip patch is absent/inactive. Xeokit owns the
+            // complete textured GLB in this case, so restore its native opacity.
+            restoreHybridGLBProxy(assetModel);
+            console.warn('[BIM Engine] Hybrid GLB rendering was requested, but the installed Xeokit loader did not confirm a texture-free proxy. The native Xeokit material path will remain visible. Check the local postinstall patch before relying on hybrid rendering.', {
+              instanceId,
+              srcUrl,
+              hciGLBTexturesSkipped: assetModel._hciGLBTexturesSkipped ?? null,
+            });
+          }
+
+          if (assetModel._hciGLBTexturesSkipped === true) {
+            const hybridRenderer = loadersRef.current?.threeGLBFurnitureRenderer;
+            if (!hybridRenderer?.registerModel) {
+              throw new Error('The GLB was imported without xeokit textures, but the Three.js furniture renderer is unavailable. Restart the editor with its hybrid renderer enabled.');
+            }
+            const renderedByThree = await hybridRenderer.registerModel(assetModel);
+            if (!renderedByThree) {
+              assetModel._hciHybridRendererFailed = true;
+              restoreHybridGLBProxy(assetModel);
+              console.error('[BIM Engine] Three.js could not create the visible GLB furniture instance. The xeokit proxy remains available for recovery.', {
+                instanceId,
+                srcUrl,
+              });
+            }
+          }
           if (typeof options.onLoaded === 'function') {
             options.onLoaded(assetModel);
           }
         } catch (error) {
+          restoreHybridGLBProxy(assetModel);
           assetModel._hciAssetReady = false;
           readySignal.reject(error);
           registry.delete(instanceId);
@@ -279,8 +382,34 @@ export const loadIFCAssetIntoScene = async (
         readySignal.resolve(assetModel);
       };
 
-      assetModel.on('loaded', applyLoadedTransform);
+      assetModel.on('loaded', () => {
+        // Re-apply after GLTFLoaderPlugin has finished creating the child
+        // Entities. This closes the window where child meshes can inherit the
+        // default opacity after the model-level suppression was first set.
+        if (hybridFurnitureRendering && assetModel._hciGLBTexturesSkipped === true) {
+          if (!suppressHybridGLBProxy(assetModel)) {
+            console.warn('[BIM Engine] Could not fully suppress the loaded Xeokit GLB proxy; inspect model/entity opacity before enabling hybrid rendering.', {
+              instanceId,
+              modelOpacity: assetModel.opacity,
+            });
+          }
+        }
+
+        // Keep the single-import slot until the xeokit proxy, saved transform and
+        // Three.js visual instance are all ready. This prevents the next large
+        // GLB decode from overlapping the current asset's texture upload.
+        void applyLoadedTransform().finally(() => releaseGLBSlotOnce('fully-ready'));
+      });
+      assetModel.on('destroyed', () => {
+        releaseGLBSlotOnce('destroyed-before-load-complete');
+        registry.delete(instanceId);
+        if (!assetModel._hciAssetReady) {
+          readySignal.reject(new Error(`GLB asset "${instanceId}" was destroyed before loading completed.`));
+        }
+      });
       assetModel.on('error', (error) => {
+        releaseGLBSlotOnce('error');
+        restoreHybridGLBProxy(assetModel);
         assetModel._hciAssetReady = false;
         readySignal.reject(error || new Error(`Failed to load GLB asset "${instanceId}".`));
         registry.delete(instanceId);
@@ -294,7 +423,9 @@ export const loadIFCAssetIntoScene = async (
 
       return assetModel._hciAssetReadyPromise;
     } catch (error) {
+      releaseGLBSlotOnce('synchronous-load-failure');
       registry.delete(instanceId);
+      assetLoadEnd({ loaded: false, format: 'glb', error: error?.message || String(error) });
       console.error('[BIM Engine] GLB placement failure:', {
         instanceId,
         srcUrl,

@@ -9,11 +9,14 @@
     "lint": "eslint .",
     "preview": "vite preview",
     "test:room-utils": "node --test tests/roomFurniture.test.mjs",
-    "test:home-tour": "node --test tests/homeTourPlan.test.mjs"
+    "test:home-tour": "node --test tests/homeTourPlan.test.mjs",
+    "test:glb-native-ibl": "node --test src/engine/assets/glbIblAssets.test.mjs scripts/patch-xeokit-glb-normal-texture.test.mjs src/utils/ifcMeshSection.test.mjs src/utils/ifcSketchPlan.test.mjs",
+    "postinstall": "node scripts/patch-xeokit-glb-fidelity.mjs",
+    "test:xeokit-glb-fidelity": "node --test scripts/patch-xeokit-glb-fidelity.test.mjs"
   },
   "dependencies": {
     "@tailwindcss/postcss": "^4.2.2",
-    "@xeokit/xeokit-sdk": "^2.6.108",
+    "@xeokit/xeokit-sdk": "2.6.114",
     "lucide-react": "^1.8.0",
     "react": "^19.2.4",
     "react-dom": "^19.2.4",

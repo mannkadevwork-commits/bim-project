@@ -1,58 +1,118 @@
 import { LightMap } from '@xeokit/xeokit-sdk/src/viewer/scene/lights/LightMap';
 import { ReflectionMap } from '@xeokit/xeokit-sdk/src/viewer/scene/lights/ReflectionMap';
+import { LinearEncoding } from '@xeokit/xeokit-sdk/src/viewer/scene/constants/constants';
 
 const FACE_ORDER = ['px', 'nx', 'py', 'ny', 'pz', 'nz'];
-const LIGHT_MAP_ID = 'hci-glb-studio-irradiance';
-const REFLECTION_MAP_ID = 'hci-glb-studio-radiance';
+const lightingByScene = new WeakMap();
+
+const getPublicAssetUrl = (relativePath) => {
+  const base = String(import.meta.env?.BASE_URL || '/');
+  const normalizedBase = base.endsWith('/') ? base : `${base}/`;
+  return `${normalizedBase}${relativePath.replace(/^\//, '')}`;
+};
+
+const getCubeFaces = (prefix) => FACE_ORDER.map((face) => (
+  getPublicAssetUrl(`assets/hci-glb-ibl/${prefix}_${face}.png`)
+));
+
+const observeCubeLoad = (component, label, timeoutMs = 15000) => {
+  let settled = false;
+  let timeoutId = null;
+  let resolvePromise;
+  const promise = new Promise((resolve) => { resolvePromise = resolve; });
+
+  const finish = (loaded, cancelled = false) => {
+    if (settled) return;
+    settled = true;
+    if (timeoutId) clearTimeout(timeoutId);
+    if (cancelled) {
+      resolvePromise({ label, loaded: false, cancelled: true });
+      return;
+    }
+    if (loaded) {
+      console.info(`[BIM Engine][Lighting] ${label} loaded (LinearEncoding).`);
+    } else {
+      console.error(`[BIM Engine][Lighting] ${label} did not finish loading. Check all six local cubemap requests in Network.`);
+    }
+    resolvePromise({ label, loaded });
+  };
+
+  timeoutId = setTimeout(() => finish(false), timeoutMs);
+  component.once('loaded', () => finish(true));
+  component.once('destroyed', () => finish(false, true));
+
+  return {
+    promise,
+    cancel: () => finish(false, true),
+  };
+};
 
 /**
- * Installs a small, local studio image-based-lighting (IBL) setup for Xeokit's
- * PBR materials. The cube maps are served from the Vite public directory, so
- * the editor has no dependency on a third-party HDRI host or network request.
+ * Installs xeokit's documented Uffizi Gallery diffuse irradiance and radiance
+ * cubemaps once per Scene. Both maps are linear lighting data, not display
+ * colour images; do not use sRGBEncoding for either map.
  *
- * This only adds scene lighting; it does not rewrite or replace the source GLB's
- * materials/textures. Non-PBR IFC materials continue using their current path.
+ * The maps are shared by all native PBR GLBs in this Viewer. They do not create
+ * per-asset textures or additional renderers. Scene defaults and IFC lights
+ * are intentionally left unchanged in this first calibrated comparison.
  */
 export function installGLBStudioLighting(viewer) {
   const scene = viewer?.scene;
-  if (!scene) return null;
+  if (!scene) throw new TypeError('A live xeokit Viewer is required for studio lighting.');
 
-  const existingLightMap = scene.components?.[LIGHT_MAP_ID];
-  const existingReflectionMap = scene.components?.[REFLECTION_MAP_ID];
-  if (existingLightMap && existingReflectionMap) {
-    return { lightMap: existingLightMap, reflectionMap: existingReflectionMap };
+  const existing = lightingByScene.get(scene);
+  if (existing) return existing;
+
+  if (import.meta.env?.VITE_HCI_XEOKIT_STUDIO_IBL === 'false') {
+    const disabled = {
+      enabled: false,
+      ready: Promise.resolve({ loaded: false, disabled: true }),
+      destroy() {},
+    };
+    lightingByScene.set(scene, disabled);
+    return disabled;
   }
 
-  const baseUrl = String(import.meta.env?.BASE_URL || '/');
-  const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
-  const root = `${normalizedBase}assets/hci-glb-ibl`;
-  const faceUrls = (prefix) => FACE_ORDER.map((face) => `${root}/${prefix}_${face}.png`);
+  // xeokit CubeTexture defaults to LinearEncoding. We set it explicitly because
+  // irradiance/radiance maps represent linear light data, not sRGB albedo.
+  const lightMap = new LightMap(scene, {
+    id: 'hci.glb.studio.lightMap',
+    src: getCubeFaces('light'),
+    encoding: LinearEncoding,
+    flipY: false,
+  });
 
-  try {
-    // CubeTexture defaults to LinearEncoding. The bundled pixels are authored
-    // as linear intensity values, which is appropriate for lighting data.
-    const lightMap = existingLightMap || new LightMap(scene, {
-      id: LIGHT_MAP_ID,
-      src: faceUrls('light'),
-    });
-    const reflectionMap = existingReflectionMap || new ReflectionMap(scene, {
-      id: REFLECTION_MAP_ID,
-      src: faceUrls('reflection'),
-    });
+  const reflectionMap = new ReflectionMap(scene, {
+    id: 'hci.glb.studio.reflectionMap',
+    src: getCubeFaces('reflection'),
+    encoding: LinearEncoding,
+    flipY: false,
+  });
 
-    // Retain a stable handle for diagnostics. Viewer.destroy() owns these scene
-    // components and will release their GPU resources during teardown.
-    scene._hciGLBStudioLighting = { lightMap, reflectionMap };
-    lightMap.on?.('error', (error) => {
-      console.warn('[GLB Studio Lighting] Irradiance cube-map load issue:', error);
-    });
-    reflectionMap.on?.('error', (error) => {
-      console.warn('[GLB Studio Lighting] Reflection cube-map load issue:', error);
-    });
+  const lightLoad = observeCubeLoad(lightMap, 'Uffizi irradiance map');
+  const reflectionLoad = observeCubeLoad(reflectionMap, 'Uffizi reflection map');
+  const ready = Promise.all([lightLoad.promise, reflectionLoad.promise]).then((results) => ({
+    loaded: results.every((result) => result.loaded),
+    results,
+  }));
 
-    return scene._hciGLBStudioLighting;
-  } catch (error) {
-    console.warn('[GLB Studio Lighting] Could not install local studio environment:', error?.message || error);
-    return null;
-  }
+  const installation = {
+    enabled: true,
+    lightMap,
+    reflectionMap,
+    ready,
+    destroy() {
+      // Scene owns these components and destroys them with the Viewer. Cancel
+      // observers here; the CubeTexture SDK patch cancels pending Image loads.
+      lightLoad.cancel();
+      reflectionLoad.cancel();
+      lightingByScene.delete(scene);
+    },
+  };
+
+  lightingByScene.set(scene, installation);
+  scene.glRedraw?.();
+  return installation;
 }
+
+export const HCI_GLB_STUDIO_CUBE_FACE_ORDER = FACE_ORDER;

@@ -244,3 +244,41 @@ test('selects the nearest local IFC wall finish for new authored walls', () => {
   const fallback = { diffuse: [0.67, 0.68, 0.67], source: 'neutral-fallback' };
   assert.equal(getNearestIfcWallDisplayStyle({ wallSections: [] }, { x: 1, z: 1 }, fallback), fallback);
 });
+
+
+test('floor-map SVG paths remain valid when source IFC vertices use float32 scientific notation', () => {
+  const selected = {
+    wallSections: [{
+      globalId: 'scientific-notation-wall',
+      paths: [{ closed: true, points: [
+        { x: -2.14576729717e-8, z: -29.73 },
+        { x: 4.2, z: -29.73 },
+        { x: 4.2, z: 2.14576729717e-8 },
+        { x: -2.14576729717e-8, z: 2.14576729717e-8 },
+      ] }],
+    }],
+    slabSections: [],
+    wallFootprints: [],
+    slabFootprints: [],
+  };
+  const model = buildIfcFloorMapModel(selected, 304, 150, 12);
+  assert.equal(model.empty, false);
+  assert.doesNotMatch(model.walls[0].path, /e[-+]?\d/i);
+  assert.doesNotMatch(model.walls[0].closedPath, /e[-+]?\d/i);
+  assert.match(model.walls[0].closedPath, /^M /);
+  assert.match(model.walls[0].closedPath, / Z$/);
+});
+
+test('legacy footprint SVG paths also avoid scientific notation', () => {
+  const selected = {
+    wallFootprints: [footprint('tiny-coordinate-wall', [
+      { x: -2.14576729717e-8, z: -29.73 },
+      { x: 4.2, z: -29.73 },
+      { x: 4.2, z: 0 },
+      { x: -2.14576729717e-8, z: 0 },
+    ], 0, 3)],
+    slabFootprints: [],
+  };
+  const model = buildIfcFloorMapModel(selected, 304, 150, 12);
+  assert.doesNotMatch(model.walls[0].closedPath, /e[-+]?\d/i);
+});
