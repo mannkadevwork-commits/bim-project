@@ -22,13 +22,16 @@ import { loadIFCAssetIntoScene, isolateAndMakeMoveable, inspectNativeElement, up
 import { rememberNativeEntityRef, setNativeEntityVisibleForEdit as setNativeEntityVisible, restoreNativeEntityVisibility as restoreNativeEntityVisible, reconcileNativeEntityVisibility } from './nativeEntityHistory';
 import { calculateGrabPoint, translateMatrixWorld } from './stretch/TranslationController';
 import { CameraManager } from './CameraManager';
+import { configureXeokitColorOutput } from './utils/xeokitColorManagement';
+import { installGLBStudioLighting } from './utils/glbStudioLighting';
+import { createThreeGLBFurnitureRenderer } from './assets/ThreeGLBFurnitureRenderer';
+import { isThreeGLBFurnitureRendererRequested, setThreeGLBFurnitureRendererRuntimeActive } from './assets/threeGLBRendererConfig.mjs';
 import { applyGLBPlacementTransform, getGLBPlacementTarget, getGLBRotation, getGLBScale, isGLBModel, GLB_TRANSFORM_VERSION } from './assets/GLBAssetTransform';
 import { assetTransformSignature, markAssetTransformApplied, isAssetTransformPending } from './assets/assetTransformIdentity';
 import { beginIFCRotation, updateIFCRotation, commitIFCRotationState, projectWorldToCanvas } from './assets/IFCRotationController';
 import { beginIFCResize, updateIFCResize, commitIFCResize, isIFCModel } from './stretch/IFCResizeController';
 import { applyMaterialDefinitionToSceneTarget, reconcileMaterialDefinitionsToScene, configureNativeIFCMaterialController, configureNativeIFCMaterialControllerForSceneModel, disposeNativeIFCMaterialController } from '../utils/materialScene';
 import { perfFetch, perfLog, perfTimer } from '../utils/perfLogger';
-import { installGLBStudioLighting } from './utils/glbStudioLighting';
 import { createLightFixtureController } from './assets/LightFixtureController';
 import { createRoomCeilingController } from './assets/RoomCeilingController';
 import { createRoomSelectionController } from './assets/RoomSelectionController';
@@ -1272,27 +1275,66 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
   useEffect(() => {
     if (!canvasRef.current) return;
 
+    // Keep asynchronous cube-map uploads tied to the active Viewer instance.
+    // React StrictMode replays mount effects in development; the first Viewer
+    // can be destroyed before its Image onload callbacks complete.
+    let studioLighting = null;
+    let studioLightingFrame = 0;
+    let hybridGLBRenderer = null;
+
+    // Runtime renderer state must be reset for every Viewer lifecycle. In
+    // React StrictMode, the previous Viewer is destroyed before the next one
+    // is initialized; never let a stale renderer flag affect a new GLB load.
+    setThreeGLBFurnitureRendererRuntimeActive(false);
+
     const viewer = new Viewer({
       canvasElement: canvasRef.current,
       transparent: true,
       antialias: true,
     });
 
-    // Enable the same PBR/base-color texture path used by the final GLB render.
-    // The default editor scene had scene-level PBR disabled, so material
-    // overrides could be saved for compilation without previewing consistently.
-    // IFC entities still use their existing Phong/native material path.
+    // GLB base-color maps are decoded from sRGB to linear for PBR lighting.
+    // Enable the matching display conversion after Viewer construction; xeokit
+    // 2.6.114 does not forward a gammaOutput option through Viewer config.
+    // Keep this global output conversion separate from the scene illumination.
+    const gammaOutputEnabled = import.meta.env.VITE_XEOKIT_GAMMA_OUTPUT !== 'false';
+    const colorOutput = configureXeokitColorOutput(viewer.scene, {
+      enabled: gammaOutputEnabled,
+      gammaFactor: 2.2,
+    });
+    console.info('[BIM Engine] Xeokit color output configured:', colorOutput);
+
+    // Optional hybrid GLB path: Xeokit remains responsible for BIM geometry,
+    // picking and IFC depth, while Three.js renders authored GLB PBR materials
+    // with the same GLTFLoader + LightingDirector pipeline as HCI Presentation.
+    // This stays opt-in until the local Xeokit skip-textures patch and browser
+    // compositing checks have been verified.
+    if (isThreeGLBFurnitureRendererRequested()) {
+      try {
+        hybridGLBRenderer = createThreeGLBFurnitureRenderer(viewer, {
+          canvas: canvasRef.current,
+        });
+        loadersRef.current.threeGLBFurnitureRenderer = hybridGLBRenderer;
+        setThreeGLBFurnitureRendererRuntimeActive(true);
+        console.info('[BIM Engine] Hybrid GLB renderer initialized:', hybridGLBRenderer.getDiagnostics?.());
+      } catch (error) {
+        hybridGLBRenderer = null;
+        delete loadersRef.current.threeGLBFurnitureRenderer;
+        setThreeGLBFurnitureRendererRuntimeActive(false);
+        console.error('[BIM Engine] Hybrid GLB renderer initialization failed; using native Xeokit GLB rendering:', error);
+      }
+    } else {
+      console.info('[BIM Engine] Native Xeokit GLB renderer active (hybrid renderer is opt-in).');
+    }
+
+    // Native Xeokit PBR remains enabled for the main GLB model and as the
+    // fallback path when the hybrid renderer is disabled.
     try {
       viewer.scene.pbrEnabled = true;
       viewer.scene.colorTextureEnabled = true;
     } catch (error) {
-      console.warn('[BIM Engine] Could not enable scene PBR/color textures:', error?.message || error);
+      console.warn('[BIM Engine] Could not enable native GLB PBR rendering:', error?.message || error);
     }
-
-    // Match the studio-style environment used by the admin GLB thumbnail and
-    // final presentation renderer. Metallic/roughness glTF materials need a
-    // reflection environment to avoid appearing nearly black in a BIM viewport.
-    installGLBStudioLighting(viewer);
     
     viewer.cameraControl.navMode = 'orbit';
     viewer.cameraControl.followPointer = true;
@@ -1458,6 +1500,31 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
     };
 
     viewerRef.current = viewer;
+
+    // Install IBL on the next animation frame, not synchronously during the
+    // effect body. In React StrictMode's development replay, the first effect
+    // is cleaned up before this callback runs; cancelAnimationFrame then
+    // prevents six cube-face Image requests from targeting a disposed WebGL
+    // texture. CubeTexture is additionally patched to ignore late callbacks.
+    studioLightingFrame = window.requestAnimationFrame(() => {
+      if (!viewerAlive || viewerRef.current !== viewer) return;
+      try {
+        studioLighting = installGLBStudioLighting(viewer);
+        studioLighting.ready.then((status) => {
+          if (!viewerAlive || viewerRef.current !== viewer) return;
+          if (!status.loaded) {
+            console.warn('[BIM Engine] Studio IBL is unavailable; xeokit default lights remain active.', status);
+          }
+        }).catch((error) => {
+          if (viewerAlive && viewerRef.current === viewer) {
+            console.warn('[BIM Engine] Studio IBL initialization failed:', error?.message || error);
+          }
+        });
+      } catch (error) {
+        console.warn('[BIM Engine] Could not initialize native GLB PBR lighting:', error?.message || error);
+      }
+    });
+
     lightFixtureControllerRef.current = createLightFixtureController(viewer);
     roomCeilingControllerRef.current = createRoomCeilingController(viewer);
     roomSelectionControllerRef.current = createRoomSelectionController(viewer);
@@ -2637,6 +2704,19 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       navCubeRef.current = null;
       setMeasurementPhase('idle');
       viewerAlive = false;
+      if (studioLightingFrame) {
+        window.cancelAnimationFrame(studioLightingFrame);
+        studioLightingFrame = 0;
+      }
+      try { studioLighting?.destroy?.(); } catch (_) {}
+      studioLighting = null;
+      // Stop new GLB loads from choosing the hybrid path before releasing its
+      // listeners, shared WebGL renderer, cached textures and PMREM resources.
+      setThreeGLBFurnitureRendererRuntimeActive(false);
+      try { hybridGLBRenderer?.destroy?.(); } catch (error) {
+        console.warn('[BIM Engine] Hybrid GLB renderer cleanup failed:', error?.message || error);
+      }
+      hybridGLBRenderer = null;
       canvasRef.current?.removeEventListener('webglcontextlost', handleWebGLContextLost, false);
       canvasRef.current?.removeEventListener('webglcontextrestored', handleWebGLContextRestored, false);
       ifcLoaderOwnerRef.current = null;

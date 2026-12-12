@@ -1,0 +1,631 @@
+diff --git a/src/engine/assets/AssetManager.js b/src/engine/assets/AssetManager.js
+index 7da0279..cdb5270 100644
+--- a/src/engine/assets/AssetManager.js
++++ b/src/engine/assets/AssetManager.js
+@@ -1,5 +1,6 @@
+ import { API_BASE_URL } from '../utils/constants';
+ import { perfFetch, perfLog, perfTimer } from '../../utils/perfLogger';
++import { isThreeGLBFurnitureRendererEnabled } from './threeGLBRendererConfig.mjs';
+ import {
+   applyGLBPlacementTransform,
+   buildGLBNormalization,
+@@ -136,8 +137,11 @@ export const loadIFCAssetIntoScene = async (
+         // Respect glTF material.doubleSided instead of forcing all backfaces.
+         // This avoids visible interior/back-side triangles on furniture shells.
+         backfaces: false,
+-        pbrEnabled: true,
+-        colorTextureEnabled: true,
++        // In hybrid mode Three.js supplies the visible PBR furniture pass.
++        // Keep xeokit's SceneModel geometry active for depth, BIM picking and
++        // transforms, but do not ask it to shade the same GLB a second time.
++        pbrEnabled: !isThreeGLBFurnitureRendererEnabled(),
++        colorTextureEnabled: !isThreeGLBFurnitureRendererEnabled(),
+       });
+       const readySignal = createAssetReadySignal(instanceId, 'glb');
+       assetModel._hciAssetReady = false;
+diff --git a/src/engine/assets/ThreeGLBFurnitureRenderer.js b/src/engine/assets/ThreeGLBFurnitureRenderer.js
+new file mode 100644
+index 0000000..bd75faa
+--- /dev/null
++++ b/src/engine/assets/ThreeGLBFurnitureRenderer.js
+@@ -0,0 +1,420 @@
++import * as THREE from 'three';
++import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
++import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
++import { clone as cloneSkinnedScene } from 'three/examples/jsm/utils/SkeletonUtils.js';
++import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
++import {
++  isGLBAssetModel,
++  normalizeMatrix16,
++  resolveGLBSourceUrl,
++} from './threeGLBRendererConfig.mjs';
++
++const toArray3 = (value, fallback) => (
++  value && typeof value.length === 'number' && value.length >= 3
++    ? [Number(value[0]) || 0, Number(value[1]) || 0, Number(value[2]) || 0]
++    : [...fallback]
++);
++
++const collectSourceResources = (root) => {
++  const geometries = new Set();
++  const materials = new Set();
++  const textures = new Set();
++  const addMaterial = (material) => {
++    if (!material) return;
++    materials.add(material);
++    Object.values(material).forEach((value) => {
++      if (value?.isTexture) textures.add(value);
++    });
++    if (material.uniforms) {
++      Object.values(material.uniforms).forEach((uniform) => {
++        const value = uniform?.value;
++        if (value?.isTexture) textures.add(value);
++        else if (Array.isArray(value)) value.forEach((entry) => entry?.isTexture && textures.add(entry));
++      });
++    }
++  };
++
++  root?.traverse?.((object) => {
++    if (object.geometry) geometries.add(object.geometry);
++    if (Array.isArray(object.material)) object.material.forEach(addMaterial);
++    else addMaterial(object.material);
++  });
++
++  return { geometries, materials, textures };
++};
++
++const disposeSourceResources = (resources) => {
++  if (!resources) return;
++  resources.geometries.forEach((geometry) => {
++    try { geometry.dispose(); } catch (_) {}
++  });
++  resources.materials.forEach((material) => {
++    try { material.dispose(); } catch (_) {}
++  });
++  resources.textures.forEach((texture) => {
++    try { texture.dispose(); } catch (_) {}
++  });
++};
++
++const prepareOverlayMaterials = (root) => {
++  root.traverse((object) => {
++    if (!object.isMesh) return;
++    object.frustumCulled = true;
++    const materials = Array.isArray(object.material) ? object.material : [object.material];
++    materials.forEach((material) => {
++      if (!material) return;
++      // Xeokit has already populated the shared depth buffer. LEQUAL plus a tiny
++      // polygon offset lets the Three.js surface replace the matching GLB pixels
++      // without clearing depth, so IFC walls continue to occlude furniture.
++      material.depthTest = true;
++      material.depthWrite = false;
++      material.depthFunc = THREE.LessEqualDepth;
++      material.polygonOffset = true;
++      material.polygonOffsetFactor = -1;
++      material.polygonOffsetUnits = -1;
++      material.needsUpdate = true;
++    });
++  });
++};
++
++const makeThreeCamera = (projection) => {
++  if (projection === 'ortho') {
++    return new THREE.OrthographicCamera(-1, 1, 1, -1, 0.01, 1000000);
++  }
++  return new THREE.PerspectiveCamera(60, 1, 0.01, 1000000);
++};
++
++const updateThreeCamera = (threeCamera, xeokitCamera) => {
++  const view = normalizeMatrix16(xeokitCamera?.viewMatrix);
++  const projection = normalizeMatrix16(xeokitCamera?.projMatrix);
++  if (!view || !projection) return false;
++
++  threeCamera.matrixAutoUpdate = false;
++  threeCamera.matrixWorldAutoUpdate = false;
++  threeCamera.matrixWorldInverse.fromArray(view);
++  threeCamera.matrixWorld.copy(threeCamera.matrixWorldInverse).invert();
++  threeCamera.position.setFromMatrixPosition(threeCamera.matrixWorld);
++  threeCamera.quaternion.setFromRotationMatrix(threeCamera.matrixWorld);
++  threeCamera.projectionMatrix.fromArray(projection);
++  threeCamera.projectionMatrixInverse.copy(threeCamera.projectionMatrix).invert();
++  threeCamera.matrixWorldNeedsUpdate = false;
++  return true;
++};
++
++const updateObjectMatrix = (group, model) => {
++  const matrix = normalizeMatrix16(model?.worldMatrix) || normalizeMatrix16(model?.matrix);
++  if (matrix) {
++    group.matrix.fromArray(matrix);
++  } else {
++    // Fallback for SDK representations that do not expose a matrix getter.
++    const position = toArray3(model?.position, [0, 0, 0]);
++    const rotation = toArray3(model?.rotation, [0, 0, 0]);
++    const scale = toArray3(model?.scale, [1, 1, 1]);
++    const quaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(
++      THREE.MathUtils.degToRad(rotation[0]),
++      THREE.MathUtils.degToRad(rotation[1]),
++      THREE.MathUtils.degToRad(rotation[2]),
++      'XYZ',
++    ));
++    group.matrix.compose(
++      new THREE.Vector3(...position),
++      quaternion,
++      new THREE.Vector3(...scale),
++    );
++  }
++  group.matrixWorldNeedsUpdate = true;
++  group.updateMatrixWorld(true);
++};
++
++const updateClippingPlanes = (renderer, viewer) => {
++  const sourcePlanes = Object.values(viewer?.scene?.sectionPlanes || {}).filter((plane) => plane?.active !== false);
++  renderer.localClippingEnabled = true;
++  renderer.clippingPlanes = sourcePlanes.map((plane) => {
++    const normal = new THREE.Vector3(...toArray3(plane.dir, [0, 1, 0])).normalize();
++    const position = new THREE.Vector3(...toArray3(plane.pos, [0, 0, 0]));
++    return new THREE.Plane().setFromNormalAndCoplanarPoint(normal, position);
++  });
++};
++
++/**
++ * Renders catalogue GLB furniture with Three.js on xeokit's EXISTING WebGL
++ * context and canvas. This is intentionally not a second canvas: the Three.js
++ * pass runs after xeokit's `rendered` event and depth-tests against xeokit's
++ * already-rendered IFC depth buffer. That preserves wall/floor occlusion while
++ * keeping xeokit's original GLB SceneModels alive for picking and editing.
++ *
++ * The renderer is opt-in. It should be enabled only with
++ * VITE_HCI_HYBRID_GLB_RENDERER=true during the evaluation phase.
++ */
++export const createThreeGLBFurnitureRenderer = (viewer, options = {}) => {
++  const canvas = options.canvas || viewer?.scene?.canvas?.canvas;
++  const gl = viewer?.scene?.canvas?.gl;
++  if (!viewer?.scene || !canvas || !gl) {
++    throw new Error('Three GLB renderer requires an initialized xeokit Viewer, canvas and WebGL context.');
++  }
++
++  let destroyed = false;
++  let currentProjection = null;
++  let threeCamera = null;
++  let renderCount = 0;
++  let loadCount = 0;
++  let loadFailures = 0;
++  let lastFrameError = null;
++  const threeScene = new THREE.Scene();
++  threeScene.background = null;
++
++  // Use the exact same WebGL context as xeokit. We do not clear the color or
++  // depth buffer; this is the critical part that allows IFC geometry to occlude
++  // the Three.js furniture pass correctly.
++  const renderer = new THREE.WebGLRenderer({
++    canvas,
++    context: gl,
++    alpha: true,
++    antialias: false,
++    premultipliedAlpha: false,
++    powerPreference: 'high-performance',
++  });
++  renderer.autoClear = false;
++  renderer.autoClearColor = false;
++  renderer.autoClearDepth = false;
++  renderer.autoClearStencil = false;
++  renderer.outputColorSpace = THREE.SRGBColorSpace;
++  renderer.toneMapping = THREE.NoToneMapping;
++  renderer.toneMappingExposure = 1;
++  renderer.shadowMap.enabled = false;
++  renderer.info.autoReset = false;
++  renderer.setPixelRatio(1);
++  renderer.setClearColor(0x000000, 0);
++
++  // A neutral, local studio environment gives PBR wood/fabric/metal something
++  // to reflect, without relying on external HDRI URLs.
++  const pmremGenerator = new THREE.PMREMGenerator(renderer);
++  const roomEnvironment = new RoomEnvironment();
++  const environmentTarget = pmremGenerator.fromScene(roomEnvironment, 0.04);
++  threeScene.environment = environmentTarget.texture;
++  threeScene.add(new THREE.HemisphereLight(0xffffff, 0x777f8d, 1.15));
++  const keyLight = new THREE.DirectionalLight(0xffffff, 2.0);
++  keyLight.position.set(5, 8, 6);
++  threeScene.add(keyLight);
++  const fillLight = new THREE.DirectionalLight(0xe7efff, 0.65);
++  fillLight.position.set(-5, 3, -4);
++  threeScene.add(fillLight);
++
++  const sourcesByUrl = new Map();
++  const instancesById = new Map();
++  let sourceLoadQueue = Promise.resolve();
++
++  const getSource = (url) => {
++    let source = sourcesByUrl.get(url);
++    if (source) return source.promise;
++
++    source = { url, promise: null, scene: null, resources: null, refCount: 0 };
++    const loader = new GLTFLoader();
++    loader.setMeshoptDecoder(MeshoptDecoder);
++    source.promise = sourceLoadQueue.then(() => {
++      if (destroyed) throw new Error('Hybrid GLB renderer was disposed before this asset load started.');
++      return loader.loadAsync(url);
++    }).then((gltf) => {
++      source.scene = gltf.scene;
++      source.resources = collectSourceResources(gltf.scene);
++      prepareOverlayMaterials(gltf.scene);
++      // The last instance may have been removed while this source was loading.
++      if (source.refCount === 0) {
++        disposeSourceResources(source.resources);
++        if (sourcesByUrl.get(url) === source) sourcesByUrl.delete(url);
++      }
++      return source;
++    }).catch((error) => {
++      if (sourcesByUrl.get(url) === source) sourcesByUrl.delete(url);
++      throw error;
++    });
++    // Keep peak decode/upload pressure bounded: one distinct GLB is parsed at
++    // a time. Identical URLs share the same in-flight promise above.
++    sourceLoadQueue = source.promise.catch(() => undefined);
++    sourcesByUrl.set(url, source);
++    return source.promise;
++  };
++
++  const releaseSource = (source) => {
++    if (!source) return;
++    source.refCount = Math.max(0, source.refCount - 1);
++    if (source.refCount !== 0) return;
++    if (source.resources) disposeSourceResources(source.resources);
++    if (sourcesByUrl.get(source.url) === source) sourcesByUrl.delete(source.url);
++  };
++
++  const releaseInstance = (instanceId) => {
++    const record = instancesById.get(instanceId);
++    if (!record) return;
++    instancesById.delete(instanceId);
++    if (record.group) threeScene.remove(record.group);
++    const source = record.source || sourcesByUrl.get(record.sourceUrl);
++    releaseSource(source);
++  };
++
++  const attachModel = async (model) => {
++    const instanceId = String(model?.id || '');
++    const sourceUrl = resolveGLBSourceUrl(model);
++    if (!instanceId || !sourceUrl || instancesById.has(instanceId)) return;
++
++    const pendingRecord = { model, pending: true, sourceUrl };
++    instancesById.set(instanceId, pendingRecord);
++    const sourcePromise = getSource(sourceUrl);
++    const sourceLease = sourcesByUrl.get(sourceUrl);
++    if (sourceLease) sourceLease.refCount += 1;
++    try {
++      const source = await sourcePromise;
++      if (destroyed || instancesById.get(instanceId) !== pendingRecord) return;
++
++      const clonedScene = cloneSkinnedScene(source.scene);
++      const group = new THREE.Group();
++      group.name = `hci-three-glb-${instanceId}`;
++      group.matrixAutoUpdate = false;
++      group.add(clonedScene);
++      group.traverse((object) => {
++        if (!object.isMesh) return;
++        object.frustumCulled = true;
++        const materials = Array.isArray(object.material) ? object.material : [object.material];
++        materials.forEach((material) => {
++          if (!material) return;
++          material.depthTest = true;
++          material.depthWrite = false;
++          material.depthFunc = THREE.LessEqualDepth;
++          material.polygonOffset = true;
++          material.polygonOffsetFactor = -1;
++          material.polygonOffsetUnits = -1;
++        });
++      });
++      const record = { model, source, group, pending: false, sourceUrl };
++      instancesById.set(instanceId, record);
++      threeScene.add(group);
++      updateObjectMatrix(group, model);
++      loadCount += 1;
++      console.info('[HCI Three GLB Renderer] Furniture overlay ready:', {
++        instanceId,
++        sourceUrl,
++        sharedWebGLContext: renderer.getContext() === gl,
++      });
++      viewer.scene.glRedraw?.();
++    } catch (error) {
++      if (instancesById.get(instanceId) === pendingRecord) instancesById.delete(instanceId);
++      releaseSource(sourceLease);
++      loadFailures += 1;
++      // In hybrid mode the xeokit proxy SceneModel was created without PBR
++      // texture shading. The supported rollback is to disable the feature flag
++      // and reload the project, which recreates models with native PBR enabled.
++      console.error('[HCI Three GLB Renderer] Failed to load GLB overlay. Disable VITE_HCI_HYBRID_GLB_RENDERER and reload to restore native xeokit PBR for this asset:', {
++        instanceId,
++        sourceUrl,
++        error: error?.message || String(error),
++      });
++    }
++  };
++
++  const syncModels = () => {
++    if (destroyed) return;
++    const models = viewer.scene.models || {};
++    const liveIds = new Set();
++
++    Object.values(models).forEach((model) => {
++      if (!isGLBAssetModel(model) || model?._assetMeta?.isNativeIsolation) return;
++      const id = String(model.id || '');
++      if (!id) return;
++      liveIds.add(id);
++      const sourceUrl = resolveGLBSourceUrl(model);
++      if (!sourceUrl) return;
++
++      let record = instancesById.get(id);
++      if (!record) {
++        // Do not race initial normalization/placement. AssetManager flips this
++        // flag only after the canonical pivot and world transform are ready.
++        if (model._hciAssetReady === false) return;
++        attachModel(model);
++        return;
++      }
++      if (record.pending) return;
++      if (record.model !== model || record.sourceUrl !== sourceUrl) {
++        releaseInstance(id);
++        attachModel(model);
++        return;
++      }
++      // A GLB material-preview operation hides the source SceneModel and draws
++      // its Xeokit replacement mesh. Hide the Three overlay during that preview
++      // so the user's selected finish is not covered by the original GLB.
++      record.group.visible = model.visible !== false;
++      updateObjectMatrix(record.group, model);
++    });
++
++    [...instancesById.keys()].forEach((id) => {
++      if (!liveIds.has(id)) releaseInstance(id);
++    });
++  };
++
++  const resizeViewport = () => {
++    const width = Math.max(1, Number(canvas.width || canvas.clientWidth || 1));
++    const height = Math.max(1, Number(canvas.height || canvas.clientHeight || 1));
++    renderer.setViewport(0, 0, width, height);
++    renderer.setScissor(0, 0, width, height);
++    renderer.setScissorTest(false);
++  };
++
++  const renderAfterXeokit = () => {
++    if (destroyed) return;
++    try {
++      syncModels();
++      if (![...instancesById.values()].some((record) => !record.pending && record.group.visible)) return;
++
++      const xeokitCamera = viewer.scene.camera;
++      const projection = xeokitCamera?.projection || 'perspective';
++      if (!threeCamera || projection !== currentProjection) {
++        currentProjection = projection;
++        threeCamera = makeThreeCamera(projection);
++      }
++      if (!updateThreeCamera(threeCamera, xeokitCamera)) return;
++      updateClippingPlanes(renderer, viewer);
++      resizeViewport();
++
++      // Xeokit has just drawn the full BIM scene. Reset Three's cached bindings,
++      // then render into the same default framebuffer without clearing depth.
++      renderer.resetState();
++      renderer.render(threeScene, threeCamera);
++      renderer.resetState();
++      renderCount += 1;
++      lastFrameError = null;
++    } catch (error) {
++      lastFrameError = error?.message || String(error);
++      console.error('[HCI Three GLB Renderer] Composite render failed:', error);
++    }
++  };
++
++  viewer.scene.on('rendered', renderAfterXeokit);
++
++  return {
++    enabled: true,
++    renderer,
++    scene: threeScene,
++    renderNow: renderAfterXeokit,
++    getDiagnostics: () => ({
++      enabled: true,
++      instanceCount: [...instancesById.values()].filter((record) => !record.pending).length,
++      pendingCount: [...instancesById.values()].filter((record) => record.pending).length,
++      uniqueSourceCount: sourcesByUrl.size,
++      loadCount,
++      loadFailures,
++      renderCount,
++      renderQueuePending: [...instancesById.values()].filter((record) => record.pending).length,
++      lastFrameError,
++      sharedWebGLContext: renderer.getContext() === gl,
++    }),
++    destroy: () => {
++      if (destroyed) return;
++      destroyed = true;
++      try { viewer.scene.off('rendered', renderAfterXeokit); } catch (_) {}
++      [...instancesById.keys()].forEach(releaseInstance);
++      try { environmentTarget.dispose(); } catch (_) {}
++      try { pmremGenerator.dispose(); } catch (_) {}
++      try { roomEnvironment.dispose(); } catch (_) {}
++      try { renderer.dispose(); } catch (_) {}
++    },
++  };
++};
+diff --git a/src/engine/assets/threeGLBFurnitureRenderer.test.mjs b/src/engine/assets/threeGLBFurnitureRenderer.test.mjs
+new file mode 100644
+index 0000000..6f6f804
+--- /dev/null
++++ b/src/engine/assets/threeGLBFurnitureRenderer.test.mjs
+@@ -0,0 +1,43 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {
++  isGLBAssetModel,
++  normalizeMatrix16,
++  parseThreeGLBRendererEnabled,
++  resolveGLBSourceUrl,
++  THREE_GLB_RENDERER_ENV_KEY,
++} from './threeGLBRendererConfig.mjs';
++
++test('hybrid renderer feature flag accepts explicit true values only', () => {
++  for (const value of ['true', 'TRUE', '1', 'yes', 'on']) {
++    assert.equal(parseThreeGLBRendererEnabled(value), true);
++  }
++  for (const value of [undefined, null, '', 'false', '0', 'off', 'no']) {
++    assert.equal(parseThreeGLBRendererEnabled(value), false);
++  }
++});
++
++test('feature flag key is stable for Vite configuration', () => {
++  assert.equal(THREE_GLB_RENDERER_ENV_KEY, 'VITE_HCI_HYBRID_GLB_RENDERER');
++});
++
++test('GLB detection uses the loader metadata and is case insensitive', () => {
++  assert.equal(isGLBAssetModel({ _assetMeta: { assetFormat: 'glb' } }), true);
++  assert.equal(isGLBAssetModel({ _assetMeta: { fileType: 'GLTF' } }), true);
++  assert.equal(isGLBAssetModel({ _assetMeta: { assetFormat: 'ifc' } }), false);
++  assert.equal(isGLBAssetModel({}), false);
++});
++
++test('source URL resolves from the AssetManager metadata contract', () => {
++  assert.equal(resolveGLBSourceUrl({ _assetMeta: { srcUrl: '/assets/table.glb' } }), '/assets/table.glb');
++  assert.equal(resolveGLBSourceUrl({ _assetMeta: { src: '/assets/chair.glb' } }), '/assets/chair.glb');
++  assert.equal(resolveGLBSourceUrl({ _assetMeta: { srcUrl: '   ' } }), '');
++  assert.equal(resolveGLBSourceUrl(null), '');
++});
++
++test('matrix normalizer accepts finite 4x4 arrays and rejects invalid matrices', () => {
++  const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
++  assert.deepEqual(normalizeMatrix16(new Float64Array(identity)), identity);
++  assert.equal(normalizeMatrix16([1, 2, 3]), null);
++  assert.equal(normalizeMatrix16([...identity.slice(0, 15), Number.NaN]), null);
++});
+diff --git a/src/engine/assets/threeGLBRendererConfig.mjs b/src/engine/assets/threeGLBRendererConfig.mjs
+new file mode 100644
+index 0000000..64dcd0c
+--- /dev/null
++++ b/src/engine/assets/threeGLBRendererConfig.mjs
+@@ -0,0 +1,40 @@
++/**
++ * Feature gate for the shared-WebGL-context Three.js furniture renderer.
++ * Keep it opt-in until the browser acceptance checks pass on target devices.
++ */
++export const THREE_GLB_RENDERER_ENV_KEY = 'VITE_HCI_HYBRID_GLB_RENDERER';
++
++let runtimeActive = false;
++
++export const parseThreeGLBRendererEnabled = (value) => (
++  ['1', 'true', 'yes', 'on'].includes(String(value ?? '').trim().toLowerCase())
++);
++
++export const isThreeGLBFurnitureRendererRequested = (env = import.meta.env || {}) => (
++  parseThreeGLBRendererEnabled(env?.[THREE_GLB_RENDERER_ENV_KEY])
++);
++
++export const setThreeGLBFurnitureRendererRuntimeActive = (active) => {
++  runtimeActive = active === true;
++};
++
++/** True only after the shared-context renderer has initialized successfully. */
++export const isThreeGLBFurnitureRendererEnabled = () => runtimeActive;
++
++export const isGLBAssetModel = (model) => {
++  const meta = model?._assetMeta || {};
++  const format = String(meta.assetFormat || meta.fileType || meta.file_type || '').toLowerCase();
++  return format === 'glb' || format === 'gltf';
++};
++
++export const resolveGLBSourceUrl = (model) => {
++  const meta = model?._assetMeta || {};
++  const value = meta.srcUrl || meta.src || meta.url || '';
++  return typeof value === 'string' ? value.trim() : '';
++};
++
++export const normalizeMatrix16 = (value) => {
++  if (!value || typeof value.length !== 'number' || value.length !== 16) return null;
++  const matrix = Array.from(value, Number);
++  return matrix.every(Number.isFinite) ? matrix : null;
++};
+diff --git a/src/engine/useBIMEngine.js b/src/engine/useBIMEngine.js
+index ab0b463..aa765ce 100644
+--- a/src/engine/useBIMEngine.js
++++ b/src/engine/useBIMEngine.js
+@@ -35,6 +35,11 @@ import { createRoomSelectionController } from './assets/RoomSelectionController'
+ import { createSketchGeometryController } from './assets/SketchGeometryController';
+ import { findCeilingEntities } from './utils/ceilingVisibility';
+ import { resolveVisibleNativeIsolationSceneTarget } from './materialTargetIdentity.mjs';
++import { createThreeGLBFurnitureRenderer } from './assets/ThreeGLBFurnitureRenderer';
++import {
++  isThreeGLBFurnitureRendererRequested,
++  setThreeGLBFurnitureRendererRuntimeActive,
++} from './assets/threeGLBRendererConfig.mjs';
+ 
+ const getNavCubeTheme = (isDarkMode) => ({
+   color: isDarkMode ? '#1a2435' : '#eef2f7',
+@@ -68,6 +73,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
+   const selectPlacedAssetRef = useRef(null);
+   const selectNativeElementRef = useRef(null);
+   const loadersRef = useRef({});
++  const threeGLBFurnitureRendererRef = useRef(null);
+   const ifcLoaderOwnerRef = useRef(null);
+   const ifcAPIRef = useRef(null);
+   const registerNativeIsolationMaterialSource = (ifcBytes, sceneModel) => {
+@@ -1289,10 +1295,13 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
+       console.warn('[BIM Engine] Could not enable scene PBR/color textures:', error?.message || error);
+     }
+ 
+-    // Match the studio-style environment used by the admin GLB thumbnail and
+-    // final presentation renderer. Metallic/roughness glTF materials need a
+-    // reflection environment to avoid appearing nearly black in a BIM viewport.
+-    installGLBStudioLighting(viewer);
++    // The optional hybrid renderer uses Three.js on xeokit's existing WebGL
++    // context and supplies its own PMREM studio environment. Keep the legacy
++    // xeokit IBL only when the native GLB renderer is selected.
++    const useThreeGLBFurnitureRenderer = isThreeGLBFurnitureRendererRequested();
++    if (!useThreeGLBFurnitureRenderer) {
++      installGLBStudioLighting(viewer);
++    }
+     
+     viewer.cameraControl.navMode = 'orbit';
+     viewer.cameraControl.followPointer = true;
+@@ -1458,6 +1467,21 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
+     };
+ 
+     viewerRef.current = viewer;
++    if (useThreeGLBFurnitureRenderer) {
++      try {
++        threeGLBFurnitureRendererRef.current = createThreeGLBFurnitureRenderer(viewer, {
++          canvas: canvasRef.current,
++        });
++        setThreeGLBFurnitureRendererRuntimeActive(true);
++        console.info('[BIM Engine] Hybrid Three.js GLB furniture renderer enabled.',
++          threeGLBFurnitureRendererRef.current.getDiagnostics());
++      } catch (error) {
++        threeGLBFurnitureRendererRef.current = null;
++        setThreeGLBFurnitureRendererRuntimeActive(false);
++        installGLBStudioLighting(viewer);
++        console.error('[BIM Engine] Could not initialize hybrid GLB renderer; native xeokit rendering remains active:', error);
++      }
++    }
+     lightFixtureControllerRef.current = createLightFixtureController(viewer);
+     roomCeilingControllerRef.current = createRoomCeilingController(viewer);
+     roomSelectionControllerRef.current = createRoomSelectionController(viewer);
+@@ -2656,6 +2680,9 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
+       selectPlacedAssetRef.current = null;
+       selectNativeElementRef.current = null;
+       selectedRoomRef.current = null;
++      try { threeGLBFurnitureRendererRef.current?.destroy(); } catch (_) {}
++      threeGLBFurnitureRendererRef.current = null;
++      setThreeGLBFurnitureRendererRuntimeActive(false);
+       viewerRef.current = null;
+       try { viewer.destroy(); } catch (e) {}
+     };
+@@ -3190,6 +3217,10 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
+       inspectNativeElement: (e) => inspectNativeElement(activeProject, e),
+       getCursorWorldPosition: (c) => getCursorWorldPosition(viewerRef, c),
+       setIsLoading,
++      getThreeGLBRendererDiagnostics: () => threeGLBFurnitureRendererRef.current?.getDiagnostics?.() || {
++        enabled: false,
++        reason: 'Set VITE_HCI_HYBRID_GLB_RENDERER=true and restart Vite to enable the hybrid renderer.',
++      },
+       buildStretchHandles: (e, a) => buildStretchHandles(stretchCtx, e, a),
+       destroyStretchHandles: () => destroyStretchHandles(stretchCtx),
+       setStretchPersistCallback: (fn) => { stretchPersistCallbackRef.current = fn; },

@@ -1,0 +1,83 @@
+--- a/src/engine/assets/AssetManager.js
++++ b/src/engine/assets/AssetManager.js
+@@ -16,6 +16,7 @@
+ import { computeFitScale } from './ifcReplacement.mjs';
+ import { createConcurrencyLimiter } from './glbLoadScheduler.mjs';
+ import { isThreeGLBFurnitureRendererEnabled } from './threeGLBRendererConfig.mjs';
++import { restoreHybridGLBProxy, suppressHybridGLBProxy } from './hybridGLBProxyVisibility.mjs';
+ 
+ const nativeIsolationInFlight = new Set();
+ 
+@@ -192,6 +193,19 @@
+         colorTextureEnabled: true,
+       });
+       if (!assetModel) throw new Error(`GLTFLoaderPlugin did not create asset model "${instanceId}".`);
++
++      // In hybrid mode this Xeokit model is only the temporary BIM interaction
++      // proxy. It has no authored texture maps, so do not expose its white/flat
++      // fallback material while Three.js performs the second GLB decode. The
++      // model remains visible/pickable in Xeokit; only its rendered alpha is
++      // suppressed. ThreeGLBFurnitureRenderer reads model.visible separately.
++      if (hybridFurnitureRendering && !suppressHybridGLBProxy(assetModel)) {
++        console.warn('[BIM Engine] Could not suppress the temporary Xeokit GLB proxy; the fallback may be visible while Three.js loads.', {
++          instanceId,
++          opacity: assetModel.opacity,
++        });
++      }
++
+       const readySignal = createAssetReadySignal(instanceId, 'glb');
+       assetModel._hciAssetReady = false;
+       assetModel._hciAssetReadyPromise = readySignal.promise;
+@@ -314,6 +328,9 @@
+           // IFC/model in the viewer on every frame.
+           if (assetModel._assetMeta?.hybridThreeRenderer === true
+             && assetModel._hciGLBTexturesSkipped !== true) {
++            // The custom texture-skip patch is absent/inactive. Xeokit owns the
++            // complete textured GLB in this case, so restore its native opacity.
++            restoreHybridGLBProxy(assetModel);
+             console.warn('[BIM Engine] Hybrid GLB rendering was requested, but the installed Xeokit loader did not confirm a texture-free proxy. The native Xeokit material path will remain visible. Check the local postinstall patch before relying on hybrid rendering.', {
+               instanceId,
+               srcUrl,
+@@ -329,6 +346,7 @@
+             const renderedByThree = await hybridRenderer.registerModel(assetModel);
+             if (!renderedByThree) {
+               assetModel._hciHybridRendererFailed = true;
++              restoreHybridGLBProxy(assetModel);
+               console.error('[BIM Engine] Three.js could not create the visible GLB furniture instance. The xeokit proxy remains available for recovery.', {
+                 instanceId,
+                 srcUrl,
+@@ -339,6 +357,7 @@
+             options.onLoaded(assetModel);
+           }
+         } catch (error) {
++          restoreHybridGLBProxy(assetModel);
+           assetModel._hciAssetReady = false;
+           readySignal.reject(error);
+           registry.delete(instanceId);
+@@ -364,6 +383,18 @@
+       };
+ 
+       assetModel.on('loaded', () => {
++        // Re-apply after GLTFLoaderPlugin has finished creating the child
++        // Entities. This closes the window where child meshes can inherit the
++        // default opacity after the model-level suppression was first set.
++        if (hybridFurnitureRendering && assetModel._hciGLBTexturesSkipped === true) {
++          if (!suppressHybridGLBProxy(assetModel)) {
++            console.warn('[BIM Engine] Could not fully suppress the loaded Xeokit GLB proxy; inspect model/entity opacity before enabling hybrid rendering.', {
++              instanceId,
++              modelOpacity: assetModel.opacity,
++            });
++          }
++        }
++
+         // Keep the single-import slot until the xeokit proxy, saved transform and
+         // Three.js visual instance are all ready. This prevents the next large
+         // GLB decode from overlapping the current asset's texture upload.
+@@ -378,6 +409,7 @@
+       });
+       assetModel.on('error', (error) => {
+         releaseGLBSlotOnce('error');
++        restoreHybridGLBProxy(assetModel);
+         assetModel._hciAssetReady = false;
+         readySignal.reject(error || new Error(`Failed to load GLB asset "${instanceId}".`));
+         registry.delete(instanceId);

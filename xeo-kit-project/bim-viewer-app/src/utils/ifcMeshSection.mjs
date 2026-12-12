@@ -229,7 +229,19 @@ export function toIfcSectionPath(paths = []) {
   return (Array.isArray(paths) ? paths : []).map((path) => {
     const points = Array.isArray(path?.points) ? path.points : [];
     if (points.length < 2) return '';
-    const commands = points.map((point, index) => `${index === 0 ? 'M' : 'L'} ${point.x} ${point.z}`).join(' ');
+    const commands = points.map((point, index) => `${index === 0 ? 'M' : 'L'} ${formatIfcPathNumber(point.x)} ${formatIfcPathNumber(point.z)}`).join(' ');
     return path.closed ? `${commands} Z` : commands;
   }).filter(Boolean).join(' ');
+}
+
+
+// SVG path number tokens must not be emitted in scientific notation. The
+// floor-map transformer parses whitespace-separated decimal coordinate pairs;
+// exponent strings such as `-2.1e-8` break that parser and can concatenate into
+// invalid SVG commands. Six decimal places are well below visible plan precision.
+export function formatIfcPathNumber(value) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric)) return '0';
+  if (Math.abs(numeric) < 0.0000005) return '0';
+  return String(Number(numeric.toFixed(6)));
 }

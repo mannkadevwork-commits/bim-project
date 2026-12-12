@@ -1,0 +1,20 @@
+HCI GLB MATERIAL FIDELITY + LOADING PERFORMANCE PATCH
+All paths below are relative to bim-viewer-app/
+
+package.json
+package-lock.json
+GLB_MATERIAL_FIDELITY_FIX.md
+PATCH_CONTENTS.txt
+scripts/patch-xeokit-gltf-materials.mjs
+scripts/patch-xeokit-gltf-materials.test.mjs
+src/engine/useBIMEngine.js
+src/engine/utils/xeokitColorManagement.js
+src/engine/utils/glbStudioLighting.js
+src/engine/assets/AssetManager.js
+src/engine/assets/GLBAssetDescriptor.js
+src/engine/assets/GLBAssetDescriptor.test.mjs
+src/engine/assets/glbLoadScheduler.mjs
+src/engine/assets/glbLoadScheduler.test.mjs
+tests/xeokitColorManagement.test.mjs
+
+No fake IBL cubemaps are included. Delete any older public/assets/hci-glb-ibl placeholder files if previously installed.

@@ -1,4 +1,4 @@
-import { sectionIfcMeshesAtY, toIfcSectionPath } from './ifcMeshSection.mjs';
+import { sectionIfcMeshesAtY, toIfcSectionPath, formatIfcPathNumber } from './ifcMeshSection.mjs';
 
 const finite = (value) => value !== null && value !== undefined && Number.isFinite(Number(value));
 
@@ -221,7 +221,7 @@ export function getIfcPlanBounds(planForLevel, fallbackBounds = null) {
 
 function footprintPath(polygon = []) {
   if (polygon.length < 3) return '';
-  return `${polygon.map((point, index) => `${index ? 'L' : 'M'} ${point.x} ${point.z}`).join(' ')} Z`;
+  return `${polygon.map((point, index) => `${index ? 'L' : 'M'} ${formatIfcPathNumber(point.x)} ${formatIfcPathNumber(point.z)}`).join(' ')} Z`;
 }
 
 function sectionItems(sections = []) {

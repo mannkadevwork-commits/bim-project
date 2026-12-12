@@ -238,10 +238,13 @@ function markAuthoredGlbSubtrees(model, furnitureItems) {
 }
 
 export class LightingDirector {
-  constructor({ scene, renderer, onChange }) {
+  constructor({ scene, renderer, onChange, transparentBackground = false, enableShadows = true }) {
     this.scene = scene;
     this.renderer = renderer;
     this.onChange = onChange;
+    this.transparentBackground = transparentBackground === true;
+    this.enableShadows = enableShadows !== false;
+    if (!this.enableShadows && this.renderer?.shadowMap) this.renderer.shadowMap.enabled = false;
     // Shared presentation settings scale the selected lighting preset consistently
     // across overview, guided, explore and immersive views.
     this.presentationOverrides = { exposureMultiplier: 1, environmentMultiplier: 1 };
@@ -272,7 +275,7 @@ export class LightingDirector {
     this.keyLight = new THREE.DirectionalLight(PREPARED_MODES.day.keyColor, 1.62);
     this.fillLight = new THREE.DirectionalLight(PREPARED_MODES.day.fillColor, 0.24);
     this.rimLight = new THREE.DirectionalLight(PREPARED_MODES.day.rimColor, 0.07);
-    this.keyLight.castShadow = true;
+    this.keyLight.castShadow = this.enableShadows;
     this.keyLight.shadow.mapSize.set(1024, 1024);
     this.keyLight.shadow.radius = 3.5;
     this.keyLight.shadow.bias = -0.00008;
@@ -324,8 +327,8 @@ export class LightingDirector {
       const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
       const primaryMaterial = materials.find(Boolean) || null;
       const kind = classifyMesh(obj, primaryMaterial);
-      obj.receiveShadow = kind !== 'glass';
-      obj.castShadow = kind !== 'glass';
+      obj.receiveShadow = this.enableShadows && kind !== 'glass';
+      obj.castShadow = this.enableShadows && kind !== 'glass';
 
       materials.forEach((material) => {
         if (!material) return;
@@ -359,25 +362,51 @@ export class LightingDirector {
 
     // Higher shadow resolution for typical apartments, but stay at 1024 for
     // very large scenes to avoid an outsized shadow-map cost.
-    const span = Math.max(this.modelSize.x, this.modelSize.y, this.modelSize.z);
-    const shadowResolution = span <= 24 ? 2048 : 1024;
-    if (this.keyLight.shadow.mapSize.x !== shadowResolution || this.keyLight.shadow.mapSize.y !== shadowResolution) {
-      // The renderer may have allocated the default shadow target before the
-      // GLB finished loading. Dispose it so the new map resolution takes effect.
-      this.keyLight.shadow.map?.dispose?.();
-      this.keyLight.shadow.map = null;
+    if (this.enableShadows) {
+      const span = Math.max(this.modelSize.x, this.modelSize.y, this.modelSize.z);
+      const shadowResolution = span <= 24 ? 2048 : 1024;
+      if (this.keyLight.shadow.mapSize.x !== shadowResolution || this.keyLight.shadow.mapSize.y !== shadowResolution) {
+        // The renderer may have allocated the default shadow target before the
+        // GLB finished loading. Dispose it so the new map resolution takes effect.
+        this.keyLight.shadow.map?.dispose?.();
+        this.keyLight.shadow.map = null;
+      }
+      this.keyLight.shadow.mapSize.set(shadowResolution, shadowResolution);
+      this.keyLight.shadow.camera.updateProjectionMatrix();
     }
-    this.keyLight.shadow.mapSize.set(shadowResolution, shadowResolution);
-    this.keyLight.shadow.camera.updateProjectionMatrix();
 
     this._refreshLightRig();
     this._rebuildPracticalLights();
 
     // Static scene: build the shadow map once and freeze it. Camera motion does not
     // cause shadow rendering work every frame.
-    this.renderer.shadowMap.autoUpdate = false;
-    this.renderer.shadowMap.needsUpdate = true;
-    this.staticShadowPrepared = true;
+    if (this.enableShadows && this.renderer.shadowMap?.enabled) {
+      this.renderer.shadowMap.autoUpdate = false;
+      this.renderer.shadowMap.needsUpdate = true;
+      this.staticShadowPrepared = true;
+    } else {
+      this.staticShadowPrepared = false;
+    }
+  }
+
+  // Editor renderer can use xeokit's structural scene bounds to place the same
+  // presentation light rig around the room rather than around one chair/table.
+  setWorldBounds(aabb) {
+    if (!aabb || aabb.length < 6) return false;
+    const values = Array.from(aabb).slice(0, 6).map(Number);
+    if (!values.every(Number.isFinite)) return false;
+    this.modelCenter.set(
+      (values[0] + values[3]) * 0.5,
+      (values[1] + values[4]) * 0.5,
+      (values[2] + values[5]) * 0.5,
+    );
+    this.modelSize.set(
+      Math.max(0.1, values[3] - values[0]),
+      Math.max(0.1, values[4] - values[1]),
+      Math.max(0.1, values[5] - values[2]),
+    );
+    this._refreshLightRig();
+    return true;
   }
 
   setLightFixtures(furniture, metersPerUnit = 1) {
@@ -552,7 +581,7 @@ export class LightingDirector {
     this.targetMode = mode;
     this.transitionElapsed = this.transitionSeconds;
 
-    this.scene.background.copy(current.background);
+    if (!this.transparentBackground && this.scene.background?.copy) this.scene.background.copy(current.background);
     if ('environmentIntensity' in this.scene) this.scene.environmentIntensity = current.environmentIntensity * this.presentationOverrides.environmentMultiplier;
     this.renderer.toneMappingExposure = current.exposure * this.presentationOverrides.exposureMultiplier;
 
@@ -566,7 +595,7 @@ export class LightingDirector {
     this.fillLight.intensity = current.fill.intensity;
     this.rimLight.color.copy(current.rimColor);
     this.rimLight.intensity = current.rim.intensity;
-    this.keyLight.castShadow = Boolean(this.renderer.shadowMap.enabled);
+    this.keyLight.castShadow = this.enableShadows && Boolean(this.renderer.shadowMap.enabled);
     this._applyPracticalIntensity(current);
     this._refreshLightRig();
 
@@ -627,7 +656,7 @@ export class LightingDirector {
     const sunColor = dayColor.clone().lerp(goldenColor, golden * 0.78).lerp(nightColor, night * 0.88);
     this.keyLight.color.copy(sunColor);
     this.keyLight.intensity = 0.055 + daylight * 1.72 + golden * 0.16;
-    this.keyLight.castShadow = daylight > 0.045 && this.renderer.shadowMap.enabled;
+    this.keyLight.castShadow = this.enableShadows && daylight > 0.045 && this.renderer.shadowMap.enabled;
 
     const skyDay = new THREE.Color(0xf3f7ff);
     const skyNight = new THREE.Color(0x5f789c);
@@ -649,8 +678,8 @@ export class LightingDirector {
       this.scene.environmentIntensity = environment * this.presentationOverrides.environmentMultiplier;
     }
     this.renderer.toneMappingExposure = (0.80 + daylight * 0.12 + golden * 0.035) * this.presentationOverrides.exposureMultiplier;
-    this.scene.background.set(daylight > 0.05 ? 0xdce6f0 : 0x101a2a);
-    this.scene.background.lerp(goldenColor, golden * 0.045);
+    if (!this.transparentBackground && this.scene.background?.set) this.scene.background.set(daylight > 0.05 ? 0xdce6f0 : 0x101a2a);
+    if (!this.transparentBackground && this.scene.background?.lerp) this.scene.background.lerp(goldenColor, golden * 0.045);
 
     const practicalGain = 0.035 + night * 0.72 + golden * 0.20;
     this.practicalLights.forEach((light) => {
@@ -753,7 +782,7 @@ export class LightingDirector {
     const from = profile(this.mode);
     const to = profile(this.targetMode);
 
-    this.scene.background.lerpColors(from.background, to.background, t);
+    if (!this.transparentBackground && this.scene.background?.lerpColors) this.scene.background.lerpColors(from.background, to.background, t);
     if ('environmentIntensity' in this.scene) {
       this.scene.environmentIntensity = THREE.MathUtils.lerp(from.environmentIntensity, to.environmentIntensity, t) * this.presentationOverrides.environmentMultiplier;
     }
