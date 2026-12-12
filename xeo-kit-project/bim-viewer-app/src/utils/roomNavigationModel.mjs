@@ -81,14 +81,19 @@ const buildDetectedRoomLookup = (detectedRooms) => {
 };
 
 const findContainingDetectedRoom = (sketchRoom, detectedRooms) => {
+  const metadata = sketchRoom?.metadata || {};
+  const explicitAnchor = metadata.roomInteriorPoint || metadata.interiorPoint || metadata.anchorPoint;
   const center = polygonCenter(sketchRoom?.boundary?.outer || []);
-  if (!center) return null;
+  const anchor = explicitAnchor && Number.isFinite(Number(explicitAnchor.x)) && Number.isFinite(Number(explicitAnchor.z))
+    ? { x: Number(explicitAnchor.x), z: Number(explicitAnchor.z) }
+    : center;
+  if (!anchor) return null;
   const candidates = detectedRooms.filter((room) => (
     room?.levelId != null
     && String(room.levelId) === String(sketchRoom.levelId)
     && room.regionKind !== 'semantic-zone'
     && validBoundary(room.boundary)
-    && pointInBoundary(center, room.boundary)
+    && pointInBoundary(anchor, room.boundary)
   ));
   candidates.sort((a, b) => getRoomBoundaryArea(a.boundary) - getRoomBoundaryArea(b.boundary));
   return candidates[0] || null;
@@ -205,10 +210,19 @@ export function buildRoomNavigationModel({
   sketchRooms.forEach((sketchRoom) => {
     if (!sketchRoom?.id || !validBoundary(sketchRoom?.boundary)) return;
     const sourceRoomId = sketchRoom.sourceRoomId ? String(sketchRoom.sourceRoomId) : null;
-    const detectedRoom = sourceRoomId ? (detectedByAlias.get(sourceRoomId) || null) : null;
-    // A normal IFC rename/boundary correction replaces the original floor-map
-    // entry. A split-area is different: it creates logical sub-regions inside
-    // the original physical IFC room, so retain the original IFC room as a
+    // A normal wall-defined or point-drawn 2D room can be linked to its host
+    // IFC room by an explicit interior anchor even when the source wall IDs do
+    // not match the room detector's wall list. This lets the authored polygon
+    // replace the old detected map region instead of being drawn on top of it.
+    const metadataSourceId = String(sketchRoom.metadata?.physicalRoomSourceId || sketchRoom.metadata?.physicalRoomId || '').trim();
+    const explicitlyLinkedRoom = (sourceRoomId ? detectedByAlias.get(sourceRoomId) : null)
+      || (metadataSourceId ? detectedByAlias.get(metadataSourceId) : null)
+      || null;
+    const canInferHost = Boolean(sketchRoom.metadata?.roomInteriorPoint)
+      || ['ifc-wall-loop', 'ifc-area-region'].includes(sketchRoom.metadata?.authoringMode);
+    const detectedRoom = explicitlyLinkedRoom || (canInferHost ? findContainingDetectedRoom(sketchRoom, detected) : null);
+    // A split-area is different: it creates logical sub-regions inside the
+    // original physical IFC room, so retain the original IFC room as a
     // separate selectable navigation target as well.
     const hasSplitSibling = sketchRooms.some((candidate) => (
       candidate?.id !== sketchRoom.id
