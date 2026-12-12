@@ -24,6 +24,7 @@ import {
   updateSketchRoomMetadata,
   updateSketchRoomBoundary,
 } from '../utils/sketchDocument.mjs';
+import { deriveRoomBoundaryFromIfcWalls } from '../utils/ifcWallRoomLoop.mjs';
 import {
   createArcWall,
   createHostedOpening,
@@ -51,6 +52,7 @@ import {
 
 const TOOL_ITEMS = [
   ['select', 'Select', MousePointer2],
+  ['defineRoom', 'Define room', Grid3X3],
   ['area', 'Room region', Grid3X3],
   ['wall', 'Straight wall', Ruler],
   ['rectangle', 'Rectangular room', RectangleHorizontal],
@@ -107,6 +109,45 @@ const pointInOrOnPolygon = (point, ring, tolerance = 0.06) => {
   }
   return false;
 };
+
+function findDetectedRoomByInteriorPoint(point, detectedRooms = [], levelId) {
+  if (!point || !Number.isFinite(Number(point.x)) || !Number.isFinite(Number(point.z))) return null;
+  const candidates = (Array.isArray(detectedRooms) ? detectedRooms : [])
+    .filter((room) => String(room?.levelId || '') === String(levelId || '')
+      && room?.regionKind !== 'semantic-zone'
+      && pointInPolygon(point, room?.boundary?.outer || [])
+      && !(Array.isArray(room?.boundary?.holes) ? room.boundary.holes : []).some((hole) => pointInPolygon(point, hole)))
+    .sort((a, b) => Number(a.areaM2 || Infinity) - Number(b.areaM2 || Infinity));
+  return candidates[0] || null;
+}
+
+function findDetectedRoomByBoundaryWalls(wallGlobalIds, detectedRooms = [], levelId) {
+  const selected = new Set((Array.isArray(wallGlobalIds) ? wallGlobalIds : []).map((id) => String(id || '')).filter(Boolean));
+  if (selected.size < 3) return null;
+  const candidates = (Array.isArray(detectedRooms) ? detectedRooms : [])
+    .filter((room) => String(room?.levelId || '') === String(levelId || '') && room?.regionKind !== 'semantic-zone')
+    .map((room) => {
+      const sourceIds = new Set((room?.boundaryWallGlobalIds || []).map((id) => String(id || '')).filter(Boolean));
+      const matches = [...selected].filter((id) => sourceIds.has(id)).length;
+      return { room, matches, sourceSize: sourceIds.size };
+    })
+    .filter((candidate) => {
+      const denominator = Math.min(selected.size, candidate.sourceSize);
+      return candidate.matches >= Math.min(3, denominator) && denominator > 0 && candidate.matches / denominator >= 0.5;
+    })
+    .sort((a, b) => {
+      const scoreA = a.matches / Math.min(selected.size, a.sourceSize);
+      const scoreB = b.matches / Math.min(selected.size, b.sourceSize);
+      return scoreB - scoreA || b.matches - a.matches;
+    });
+  if (!candidates.length) return null;
+  if (candidates.length > 1) {
+    const firstScore = candidates[0].matches / Math.min(selected.size, candidates[0].sourceSize);
+    const secondScore = candidates[1].matches / Math.min(selected.size, candidates[1].sourceSize);
+    if (Math.abs(firstScore - secondScore) < 1e-6 && candidates[0].matches === candidates[1].matches) return null;
+  }
+  return candidates[0].room;
+}
 
 const resolvePhysicalRoomMetadata = (room, detectedRooms = []) => {
   const existing = room?.metadata || {};
@@ -221,6 +262,9 @@ export function ParametricFloorPlanEditor({
   const [tool, setTool] = useState('select');
   const [selectedWallId, setSelectedWallId] = useState(null);
   const [selectedIfcWallGlobalId, setSelectedIfcWallGlobalId] = useState(null);
+  const [selectedIfcRoomWallIds, setSelectedIfcRoomWallIds] = useState([]);
+  const [roomInteriorPoint, setRoomInteriorPoint] = useState(null);
+  const [isPickingRoomInteriorPoint, setIsPickingRoomInteriorPoint] = useState(false);
   const [selectedRoomId, setSelectedRoomId] = useState(null);
   const [selectedOpeningId, setSelectedOpeningId] = useState(null);
   const [activeLevelId, setActiveLevelId] = useState('');
@@ -271,6 +315,16 @@ export function ParametricFloorPlanEditor({
   const fromDimension = (value) => num(value) / dimensionFactor;
   const fallbackBounds = useMemo(() => getSketchBounds(displayRooms), [displayRooms]);
   const activeIfcPlan = useMemo(() => getIfcPlanForLevel(ifcState.plan, floorList, levelId), [ifcState.plan, floorList, levelId]);
+  const roomDefinitionWallSections = useMemo(() => ([
+    ...activeIfcPlan.wallSections.map((section) => ({ ...section, source: 'ifc' })),
+    ...canvasWalls.filter((wall) => wall.kind === 'line').map((wall) => ({
+      globalId: `parametric:${wall.id}`,
+      name: `${wall.wallType || 'Authored'} wall`,
+      ifcType: 'ParametricWall',
+      source: 'parametric',
+      paths: [{ closed: true, points: wallOutlinePolygon(wall) }],
+    })),
+  ]), [activeIfcPlan.wallSections, canvasWalls]);
   const sourceWallMeshes = ifcState.plan?.wallMeshes || [];
   const selectedIfcWallSection = activeIfcPlan.wallSections.find((section) => String(section.globalId) === String(selectedIfcWallGlobalId)) || null;
   const selectedIfcWallAdoptionSection = selectedIfcWallSection
@@ -292,6 +346,11 @@ export function ParametricFloorPlanEditor({
     return `${cx - width / 2} ${cz - height / 2} ${width} ${height}`;
   }, [baseBounds, zoom]);
   const isIfcReady = ifcState.status === 'ready' && activeIfcPlan.hasPreciseWallSections;
+  const wallRoomPreview = useMemo(() => (
+    selectedIfcRoomWallIds.length > 0
+      ? deriveRoomBoundaryFromIfcWalls(roomDefinitionWallSections, selectedIfcRoomWallIds)
+      : null
+  ), [roomDefinitionWallSections, selectedIfcRoomWallIds]);
   const ifcReferenceVisible = showIfcReference && !ifcReferenceTemporarilyHidden;
   const dark = isDarkMode;
   const shell = dark ? 'bg-slate-950 text-slate-100' : 'bg-slate-100 text-slate-900';
@@ -407,9 +466,13 @@ export function ParametricFloorPlanEditor({
     setMeasureResult(null);
     setMergeSourceWallId(null);
     setAlignTargetWallId(null);
+    if (nextTool !== 'defineRoom') setSelectedIfcRoomWallIds([]);
+    setRoomInteriorPoint(null);
+    setIsPickingRoomInteriorPoint(false);
     setSplitDistanceDraft(nextTool === 'splitWall' && selectedWall ? String(toDimension(wallLength(selectedWall) / 2)) : '');
     setError('');
-    if (nextTool === 'area') setStatus('Room region: click points inside the IFC floor footprint, then close the polygon and name the room.');
+    if (nextTool === 'defineRoom') setStatus('Define room is active. Select the wall pieces around one room, then pick a point inside the preview to confirm which room you mean. Split fragments and doorway gaps are grouped automatically.');
+    else if (nextTool === 'area') setStatus('Room region: click points inside the IFC floor footprint, then close the polygon and name the room.');
     else if (nextTool === 'wall') setStatus('Straight wall: click a start point, then an end point. Continue from the last endpoint to chain walls.');
     else if (nextTool === 'rectangle') setStatus('Rectangular room: click two opposite corners. Four connected walls will be created.');
     else if (nextTool === 'arc') setStatus('Arc wall: click start, a point on the curve, then the end point.');
@@ -439,6 +502,63 @@ export function ParametricFloorPlanEditor({
     setSelectedWallId(result.wall.id);
     setSelectedRoomId(null);
     setStatus(`Created ${result.wall.wallType} wall · ${fmt(wallLength(result.wall))} m.`);
+    setError('');
+  };
+
+  const finishIfcWallRoom = () => {
+    if (!wallRoomPreview?.boundary) {
+      setError(wallRoomPreview?.error || 'Select the wall segments that enclose the room before creating it.');
+      return;
+    }
+    if (!roomInteriorPoint || !pointInPolygon(roomInteriorPoint, wallRoomPreview.boundary)) {
+      setError('Pick a point inside the green room preview before creating the room. This confirms which enclosed region you intend to define.');
+      return;
+    }
+    const wallGlobalIds = wallRoomPreview.wallGlobalIds;
+    const sourceIfcWallGlobalIds = wallGlobalIds.filter((id) => !String(id).startsWith('parametric:'));
+    const matchedDetectedRoom = findDetectedRoomByInteriorPoint(roomInteriorPoint, detectedRooms, levelId)
+      || findDetectedRoomByBoundaryWalls(sourceIfcWallGlobalIds, detectedRooms, levelId);
+    const physicalRoomBoundary = matchedDetectedRoom?.boundary || { outer: wallRoomPreview.boundary, holes: [] };
+    const result = createManualSketchRoom(documentState, wallRoomPreview.boundary, levelId, {
+      name: roomDraft.name,
+      type: roomDraft.type,
+      sourceRoomId: matchedDetectedRoom?.id || null,
+      generateGeometry: true,
+      geometryMode: 'floor-only',
+      floorThickness: 0.025,
+      displayStyle: activeIfcPlan.defaultSlabStyle,
+      boundaryWallGlobalIds: wallGlobalIds,
+      metadata: {
+        sourceIfcSha256: ifcState.plan?.sourceSha256 || null,
+        matchedDetectedRoomId: matchedDetectedRoom?.id || null,
+        boundaryWallGlobalIds: wallGlobalIds,
+        sourceIfcWallGlobalIds,
+        authoringMode: 'ifc-wall-loop',
+        roomInteriorPoint: { x: roomInteriorPoint.x, z: roomInteriorPoint.z },
+        physicalRoomId: matchedDetectedRoom?.id || null,
+        physicalRoomSourceId: matchedDetectedRoom?.id || null,
+        physicalRoomBoundary,
+        physicalRoomBoundaryWallGlobalIds: matchedDetectedRoom?.boundaryWallGlobalIds || wallGlobalIds,
+        physicalRoomFloorY: matchedDetectedRoom?.floorY ?? null,
+        physicalRoomCeilingY: matchedDetectedRoom?.recommendedCeilingY ?? null,
+        wallLoopDiagnostics: wallRoomPreview.diagnostics,
+      },
+    });
+    if (!result.room) {
+      setError(result.validation?.reason || 'Could not create a room from the selected IFC walls.');
+      return;
+    }
+    commit(result.document, { coalesceKey: `ifc-wall-loop-room:${result.room.id}` });
+    setSelectedRoomId(result.room.id);
+    setSelectedWallId(null);
+    setSelectedIfcWallGlobalId(null);
+    setSelectedIfcRoomWallIds([]);
+    setRoomInteriorPoint(null);
+    setIsPickingRoomInteriorPoint(false);
+    setSelectedOpeningId(null);
+    setCursorPoint(null);
+    setTool('select');
+    setStatus(`Created ${result.room.name} from ${selectedIfcRoomWallIds.length} IFC wall segment(s), grouped into ${wallRoomPreview.diagnostics.wallRunCount} wall run(s) · ${wallRoomPreview.areaM2.toFixed(2)} m².${matchedDetectedRoom ? ' The matching detected room boundary was overridden.' : ' The source IFC geometry was not modified.'}`);
     setError('');
   };
 
@@ -519,9 +639,58 @@ export function ParametricFloorPlanEditor({
 
   const handleCanvasClick = (event) => {
     if (event.detail > 1) return;
-    const resolved = getWorldPoint(event, tool === 'wall' && draftPoints.length ? draftPoints[draftPoints.length - 1] : null);
+    const resolved = getWorldPoint(
+      event,
+      tool === 'wall' && draftPoints.length ? draftPoints[draftPoints.length - 1] : null,
+      tool === 'defineRoom' ? { disableWallSnap: true, disableIfcSnap: true } : {},
+    );
     if (!resolved?.point) return;
     const point = resolved.point;
+
+    if (tool === 'defineRoom') {
+      if (!isIfcReady && !canvasWalls.some((wall) => wall.kind === 'line')) { setError('Wait for IFC wall geometry to load or add straight walls before defining a room.'); return; }
+      if (isPickingRoomInteriorPoint) {
+        if (!wallRoomPreview?.boundary) { setIsPickingRoomInteriorPoint(false); setError('Select enough wall pieces to produce a boundary before choosing an interior point.'); return; }
+        if (!pointInPolygon(point, wallRoomPreview.boundary)) { setError('Click inside the green room preview, away from the wall edges, to confirm the intended room.'); return; }
+        const hostRoom = findDetectedRoomByInteriorPoint(point, detectedRooms, levelId);
+        setRoomInteriorPoint({ x: point.x, z: point.z });
+        setIsPickingRoomInteriorPoint(false);
+        setError('');
+        setStatus(hostRoom
+          ? `Room interior confirmed inside ${hostRoom.label || hostRoom.semanticSpace?.name || 'the matching IFC room'}. The authored 2D boundary will replace its old floor-map region and drive its ceiling.`
+          : 'Room interior confirmed. No existing IFC room contains this point, so the new named region will be added as an independent room definition.');
+        return;
+      }
+      const hit = isIfcReady ? findIfcWallSectionHit(point, activeIfcPlan.wallSections, Math.max(0.24, 0.32 / zoom)) : null;
+      const parametricHit = hit ? null : findWallHit(point, canvasWalls.filter((wall) => wall.kind === 'line'), Math.max(0.24, 0.32 / zoom));
+      const globalId = hit?.section?.globalId
+        ? String(hit.section.globalId)
+        : parametricHit?.wall?.id ? `parametric:${parametricHit.wall.id}` : null;
+      const selectedWallName = hit?.section?.name || hit?.section?.ifcType || (parametricHit ? `${parametricHit.wall.wallType} wall` : 'wall');
+      if (!globalId) { setError('Click directly on an imported IFC wall or an authored straight wall.'); return; }
+      if (selectedIfcRoomWallIds.includes(globalId)) {
+        const next = selectedIfcRoomWallIds.filter((id) => id !== globalId);
+        setSelectedIfcRoomWallIds(next);
+        setRoomInteriorPoint(null);
+        setIsPickingRoomInteriorPoint(false);
+        setStatus(`Removed ${selectedWallName} · ${next.length} wall pieces remain. Choose a new interior point after the boundary is ready.`);
+        setError('');
+      } else if (selectedIfcRoomWallIds.length >= 40) {
+        setError('You have selected 40 wall segments. Clear unrelated selections before adding more.');
+      } else {
+        const next = [...selectedIfcRoomWallIds, globalId];
+        setSelectedIfcRoomWallIds(next);
+        setRoomInteriorPoint(null);
+        setIsPickingRoomInteriorPoint(false);
+        setSelectedWallId(null);
+        setSelectedIfcWallGlobalId(null);
+        setSelectedRoomId(null);
+        setSelectedOpeningId(null);
+        setStatus(`${selectedWallName} selected · ${next.length} wall piece(s). Complete the boundary, choose an interior point, then name the room in Properties on the right.`);
+        setError('');
+      }
+      return;
+    }
 
     if (tool === 'area') {
       if (!isIfcReady) { setError('Wait for precise IFC geometry to load before drawing a room region.'); return; }
@@ -894,8 +1063,8 @@ export function ParametricFloorPlanEditor({
     if (!open) return undefined;
     const onKey = (event) => {
       if (event.key === 'Escape') {
-        setDraftPoints([]); setCursorPoint(null); setTool('select'); setError('');
-        setStatus('Drawing cancelled. Select a wall or choose another tool.');
+        setDraftPoints([]); setCursorPoint(null); setTool('select'); setSelectedIfcRoomWallIds([]); setError('');
+        setStatus('Drawing or wall selection cancelled. Select a wall or choose another tool.');
       } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault(); requestSave();
       } else if (event.key === 'Delete' || event.key === 'Backspace') {
@@ -942,7 +1111,7 @@ export function ParametricFloorPlanEditor({
             <div className={`mb-2 text-[10px] font-bold uppercase tracking-wider ${muted}`}>Drawing tools</div>
             <div className="grid grid-cols-2 gap-2">
               {TOOL_ITEMS.map(([value, label, Icon]) => (
-                <button key={value} type="button" disabled={(value === 'splitArea' && !selectedRoomId) || (['mergeWall', 'alignWall'].includes(value) && !selectedWallId)} onClick={() => setToolMode(value)} className={`${button} ${tool === value ? activeButton : ''} disabled:cursor-not-allowed disabled:opacity-35`}>
+                <button key={value} type="button" disabled={(value === 'defineRoom' && !isIfcReady && !canvasWalls.some((wall) => wall.kind === 'line')) || (value === 'splitArea' && !selectedRoomId) || (['mergeWall', 'alignWall'].includes(value) && !selectedWallId)} onClick={() => setToolMode(value)} className={`${button} ${tool === value ? activeButton : ''} disabled:cursor-not-allowed disabled:opacity-35`}>
                   <Icon size={14} /> {label}
                 </button>
               ))}
@@ -959,7 +1128,7 @@ export function ParametricFloorPlanEditor({
           </div>
           <div className="space-y-2 border-b border-inherit p-3">
             <label className={`text-[10px] font-semibold ${muted}`}>Floor plan level</label>
-            <select className={field} value={levelId} onChange={(event) => { setActiveLevelId(event.target.value); setAdoptionFeedback(null); setSelectedWallId(null); setSelectedRoomId(null); setSelectedOpeningId(null); setDraftPoints([]); setZoom(1); }}>
+            <select className={field} value={levelId} onChange={(event) => { setActiveLevelId(event.target.value); setAdoptionFeedback(null); setSelectedWallId(null); setSelectedIfcWallGlobalId(null); setSelectedIfcRoomWallIds([]); setSelectedRoomId(null); setSelectedOpeningId(null); setDraftPoints([]); setZoom(1); }}>
               {floorList.map((item) => <option key={item.id} value={item.id}>{item.label || item.id}</option>)}
             </select>
             <label className="flex items-center gap-2 text-[10px]"><input type="checkbox" checked={showIfcReference} onChange={(event) => setShowIfcReference(event.target.checked)} className="accent-orange-500" /> Show original IFC reference</label>
@@ -1006,6 +1175,9 @@ export function ParametricFloorPlanEditor({
               <strong className="mb-1 block">New authoring model</strong>
               Walls are editable objects. Rooms are calculated from closed wall loops. The imported IFC remains a reference until a source wall is explicitly replaced.
             </div>
+            {tool === 'defineRoom' && <div className={`mt-3 rounded-xl border p-3 text-[10px] leading-4 ${dark ? 'border-orange-500/30 bg-orange-500/5 text-orange-100/80' : 'border-orange-200 bg-orange-50 text-orange-900'}`}>
+              Room definition is active. Select wall pieces on the drawing; the room name, boundary check and Create button are shown in the Properties panel on the right.
+            </div>}
           </div>
           <div className="border-t border-inherit p-3 text-[10px] text-slate-500">{displayWalls.length} parametric walls · {displayRooms.length} room records · {displayOpenings.length} openings</div>
         </aside>
@@ -1038,7 +1210,7 @@ export function ParametricFloorPlanEditor({
               <g pointerEvents="none" opacity={ifcReferenceOpacity}>
                 {activeIfcPlan.slabSections.map((section) => section.paths.map((path, index) => <path key={`slab-${section.globalId || section.expressId}-${index}`} d={pathFromIfcSection(path)} fill={path.closed ? '#94a3b8' : 'none'} fillOpacity="0.08" stroke="#94a3b8" strokeWidth="0.018" vectorEffect="non-scaling-stroke" />))}
                 {activeIfcPlan.wallSections.filter((section) => !editedIfcWallIds.has(String(section.globalId))).map((section) => section.paths.map((path, index) => {
-                  const isSelected = String(section.globalId) === String(selectedIfcWallGlobalId);
+                  const isSelected = String(section.globalId) === String(selectedIfcWallGlobalId) || selectedIfcRoomWallIds.includes(String(section.globalId));
                   const adoptedWall = displayWalls.find((wall) => wall.source === 'ifc' && wall.sourceGlobalId === section.globalId);
                   const diffuse = adoptedWall?.displayStyle?.diffuse || section.displayStyle?.diffuse || [0.36, 0.40, 0.45];
                   const stroke = isSelected ? '#f97316' : `rgb(${diffuse.map((value) => Math.round(value * 160)).join(',')})`;
@@ -1046,6 +1218,11 @@ export function ParametricFloorPlanEditor({
                 }))}
               </g>
             )}
+            {wallRoomPreview?.boundary && <g pointerEvents="none">
+              <path d={pathFromPoints(wallRoomPreview.boundary, true)} fill="#10b981" fillOpacity="0.16" stroke="#10b981" strokeWidth="0.07" strokeDasharray="0.18 0.08" vectorEffect="non-scaling-stroke" />
+              <text x={getPolygonCentroid(wallRoomPreview.boundary).x} y={getPolygonCentroid(wallRoomPreview.boundary).z} textAnchor="middle" fontSize="0.18" fontWeight="700" fill="#047857" stroke="#fff" strokeWidth="0.055" paintOrder="stroke">Room preview · {wallRoomPreview.areaM2.toFixed(1)} m²</text>
+            </g>}
+            {roomInteriorPoint && tool === 'defineRoom' && <g pointerEvents="none"><circle cx={roomInteriorPoint.x} cy={roomInteriorPoint.z} r="0.14" fill="#f97316" stroke="#fff" strokeWidth="0.045" vectorEffect="non-scaling-stroke" /><path d={`M ${roomInteriorPoint.x - 0.22} ${roomInteriorPoint.z} L ${roomInteriorPoint.x + 0.22} ${roomInteriorPoint.z} M ${roomInteriorPoint.x} ${roomInteriorPoint.z - 0.22} L ${roomInteriorPoint.x} ${roomInteriorPoint.z + 0.22}`} stroke="#9a3412" strokeWidth="0.035" vectorEffect="non-scaling-stroke" /><text x={roomInteriorPoint.x + 0.22} y={roomInteriorPoint.z - 0.2} fontSize="0.14" fontWeight="700" fill="#9a3412" stroke="#fff" strokeWidth="0.04" paintOrder="stroke">Interior point</text></g>}
             {showExistingRooms && displayRooms.filter((room) => room.metadata?.generatedFromWalls !== true).map((room) => (
               <g key={`room-overlay-${room.id}`} pointerEvents="none">
                 <path d={pathFromPoints(room.boundary.outer, true)} fill="none" stroke="#0ea5e9" strokeWidth="0.035" strokeDasharray="0.14 0.1" vectorEffect="non-scaling-stroke" />
@@ -1066,10 +1243,11 @@ export function ParametricFloorPlanEditor({
             })}
             {canvasWalls.map((wall) => {
               const selected = wall.id === selectedWallId;
+              const selectedForRoom = tool === 'defineRoom' && selectedIfcRoomWallIds.includes(`parametric:${wall.id}`);
               const points = tessellateWall(wall, 0.12);
               const outline = wallOutlinePolygon(wall);
               return <g key={wall.id}>
-                <polygon points={outline.map((point) => `${point.x},${point.z}`).join(' ')} fill={selected ? '#fb923c' : wall.displayStyle?.diffuse ? `rgb(${wall.displayStyle.diffuse.map((value) => Math.round(value * 210)).join(',')})` : wall.wallType === 'exterior' ? '#69717a' : '#858b91'} fillOpacity={selected ? 0.95 : 0.88} stroke={selected ? '#c2410c' : '#4b5563'} strokeWidth={selected ? 0.055 : 0.025} vectorEffect="non-scaling-stroke" onClick={(event) => { if (tool === 'select') { event.stopPropagation(); setSelectedWallId(wall.id); setSelectedIfcWallGlobalId(null); setSelectedRoomId(null); setSelectedOpeningId(null); } }} className="cursor-pointer">
+                <polygon points={outline.map((point) => `${point.x},${point.z}`).join(' ')} fill={selected || selectedForRoom ? '#fb923c' : wall.displayStyle?.diffuse ? `rgb(${wall.displayStyle.diffuse.map((value) => Math.round(value * 210)).join(',')})` : wall.wallType === 'exterior' ? '#69717a' : '#858b91'} fillOpacity={selected || selectedForRoom ? 0.95 : 0.88} stroke={selected || selectedForRoom ? '#c2410c' : '#4b5563'} strokeWidth={selected || selectedForRoom ? 0.055 : 0.025} vectorEffect="non-scaling-stroke" onClick={(event) => { if (tool === 'select') { event.stopPropagation(); setSelectedWallId(wall.id); setSelectedIfcWallGlobalId(null); setSelectedRoomId(null); setSelectedOpeningId(null); } }} className="cursor-pointer">
                   <title>{`${wall.wallType} wall · ${fmt(wallLength(wall))} m · ${Math.round(wall.thickness * 1000)} mm thick`}</title>
                 </polygon>
                 {selected && tool === 'select' && (wall.source !== 'ifc' || wall.adopted) && <g>
@@ -1115,8 +1293,60 @@ export function ParametricFloorPlanEditor({
         </main>
 
         <aside className={`flex w-[286px] shrink-0 flex-col border-l ${panel}`}>
-          <div className="border-b border-inherit px-4 py-3"><div className={`text-[10px] font-bold uppercase tracking-wider ${muted}`}>Properties</div><div className="mt-1 text-sm font-bold">{selectedOpening ? 'Opening properties' : selectedWall ? 'Wall properties' : selectedIfcWallSection ? 'Imported IFC wall' : selectedRoom ? 'Room properties' : 'Floor plan'}</div></div>
+          <div className="border-b border-inherit px-4 py-3"><div className={`text-[10px] font-bold uppercase tracking-wider ${muted}`}>Properties</div><div className="mt-1 text-sm font-bold">{tool === 'defineRoom' ? 'Define room' : selectedOpening ? 'Opening properties' : selectedWall ? 'Wall properties' : selectedIfcWallSection ? 'Imported IFC wall' : selectedRoom ? 'Room properties' : 'Floor plan'}</div></div>
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
+            {tool === 'defineRoom' && <section className={`space-y-3 rounded-xl border p-3 ${dark ? 'border-orange-500/40 bg-orange-500/5' : 'border-orange-200 bg-orange-50'}`}>
+              <div className="flex items-center justify-between gap-2">
+                <strong className="text-xs">Name this room</strong>
+                <span className={`rounded-full px-2 py-1 text-[10px] font-bold ${wallRoomPreview?.boundary ? 'bg-emerald-500/15 text-emerald-400' : 'bg-slate-500/15 text-slate-300'}`}>{selectedIfcRoomWallIds.length} pieces selected</span>
+              </div>
+              <p className={`text-[10px] leading-4 ${muted}`}>Select the wall pieces around one room. Split IFC sections and doorway gaps are grouped. Next, click a point inside the green preview so the floor map and ceiling workflow know which room you intended.</p>
+
+              <div className={`rounded-lg border p-2.5 text-[10px] leading-4 shadow-sm ${wallRoomPreview?.boundary && roomInteriorPoint ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200' : dark ? 'border-amber-500/30 bg-slate-900 text-amber-200' : 'border-amber-200 bg-white text-amber-800'}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <strong>{!wallRoomPreview?.boundary ? 'Boundary needs attention' : roomInteriorPoint ? 'Room boundary confirmed' : 'Boundary ready · choose its interior'}</strong>
+                  <span className="shrink-0">{wallRoomPreview?.diagnostics?.wallRunCount || 0} wall runs</span>
+                </div>
+                {wallRoomPreview?.boundary
+                  ? <p className="mt-1">{wallRoomPreview.areaM2.toFixed(2)} m² · {wallRoomPreview.diagnostics.selectedSegmentCount} IFC pieces. {roomInteriorPoint ? 'Interior anchor recorded.' : 'Choose an interior point before creating the room.'} {wallRoomPreview.diagnostics.maxCornerExtension > 0.05 ? `Corners inferred across up to ${wallRoomPreview.diagnostics.maxCornerExtension.toFixed(2)} m.` : ''}</p>
+                  : <p className="mt-1">{wallRoomPreview?.error || 'Select at least three wall pieces. Collinear fragments and door gaps are combined into wall runs.'}</p>}
+              </div>
+
+              {wallRoomPreview?.boundary && <div className={`space-y-2 rounded-lg border p-2.5 ${dark ? 'border-slate-700 bg-slate-900/70' : 'border-slate-200 bg-white'}`}>
+                <div className="text-[10px] font-bold">1. Confirm the intended room</div>
+                <p className={`text-[10px] leading-4 ${muted}`}>{roomInteriorPoint ? 'Interior point selected. Pick again to change it.' : 'Click inside the highlighted room boundary, away from the walls. This anchors the region to its containing IFC room when one exists.'}</p>
+                <button type="button" className={`w-full ${isPickingRoomInteriorPoint ? 'rounded-lg bg-cyan-600 px-3 py-2.5 text-xs font-bold text-white' : button}`} onClick={() => { setRoomInteriorPoint(null); setIsPickingRoomInteriorPoint(true); setError(''); setStatus('Click inside the green room preview to confirm the room interior.'); }}>
+                  {isPickingRoomInteriorPoint ? 'Click inside the room…' : roomInteriorPoint ? 'Pick interior point again' : 'Pick a point inside this room'}
+                </button>
+                {roomInteriorPoint && <p className="text-[10px] text-emerald-400">Point: {roomInteriorPoint.x.toFixed(2)}, {roomInteriorPoint.z.toFixed(2)} · {findDetectedRoomByInteriorPoint(roomInteriorPoint, detectedRooms, levelId)?.label || findDetectedRoomByInteriorPoint(roomInteriorPoint, detectedRooms, levelId)?.semanticSpace?.name || 'Independent 2D room region'}</p>}
+              </div>}
+
+              <div className="text-[10px] font-bold">2. Name the room</div>
+              <label className={`block text-[10px] font-semibold ${muted}`}>Room name<input autoFocus={false} className={`${field} mt-1`} placeholder="e.g. Living room, Bedroom 2" value={roomDraft.name} maxLength={120} onChange={(event) => setRoomDraft((old) => ({ ...old, name: event.target.value }))} /></label>
+              <label className={`block text-[10px] font-semibold ${muted}`}>Room type<select className={`${field} mt-1`} value={roomDraft.type} onChange={(event) => setRoomDraft((old) => ({ ...old, type: event.target.value }))}>{ROOM_TYPES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+              <button type="button" disabled={!wallRoomPreview?.boundary || !roomInteriorPoint || !roomDraft.name.trim()} className="w-full rounded-lg bg-orange-500 px-3 py-2.5 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-40" onClick={finishIfcWallRoom}>Create named room</button>
+              <button type="button" className={`${button} w-full`} onClick={() => { setSelectedIfcRoomWallIds([]); setRoomInteriorPoint(null); setIsPickingRoomInteriorPoint(false); setError(''); setStatus('Wall selection cleared. Select the wall pieces around one room.'); }}>Clear selected walls</button>
+
+              {(wallRoomPreview?.diagnostics?.wallRuns || []).length > 0 && <details className={`rounded-lg border p-2 ${dark ? 'border-slate-700 bg-slate-900/70' : 'border-slate-200 bg-white'}`}>
+                <summary className={`cursor-pointer text-[10px] font-semibold ${muted}`}>Grouped wall runs ({wallRoomPreview.diagnostics.wallRunCount}) · review/remove a complete run</summary>
+                <div className="mt-2 space-y-1.5">
+                  {wallRoomPreview.diagnostics.wallRuns.map((run, index) => <div key={`${run.name}-${index}`} className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-[10px] ${dark ? 'bg-slate-950 text-slate-300' : 'bg-slate-50 text-slate-700'}`}>
+                    <span className="min-w-0 flex-1"><span className="font-bold text-orange-400">{index + 1}.</span> {run.name}<span className={`ml-1 ${muted}`}>{run.fragmentCount} piece{run.fragmentCount === 1 ? '' : 's'} · {run.length.toFixed(2)} m</span></span>
+                    <button type="button" className="shrink-0 text-slate-400 hover:text-rose-400" onClick={() => { setSelectedIfcRoomWallIds((previous) => previous.filter((id) => !(run.wallGlobalIds || []).includes(id))); setRoomInteriorPoint(null); setIsPickingRoomInteriorPoint(false); }} aria-label={`Remove ${run.name} from this room`}>Remove</button>
+                  </div>)}
+                </div>
+              </details>}
+
+              {selectedIfcRoomWallIds.length > 0 && <details className={`rounded-lg border p-2 ${dark ? 'border-slate-700 bg-slate-900/70' : 'border-slate-200 bg-white'}`}>
+                <summary className={`cursor-pointer text-[10px] font-semibold ${muted}`}>Selected IFC pieces ({selectedIfcRoomWallIds.length}) · remove individual pieces</summary>
+                <div className="mt-2 max-h-36 space-y-1 overflow-y-auto">
+                  {selectedIfcRoomWallIds.map((id, index) => {
+                    const wall = roomDefinitionWallSections.find((section) => String(section.globalId) === id);
+                    return <div key={id} className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-[10px] ${dark ? 'bg-slate-950 text-slate-300' : 'bg-slate-50 text-slate-700'}`}><span className="font-bold text-orange-400">{index + 1}.</span><span className="min-w-0 flex-1 truncate">{wall?.name || wall?.ifcType || id}</span><button type="button" className="text-slate-400 hover:text-rose-400" onClick={() => { setSelectedIfcRoomWallIds((previous) => previous.filter((item) => item !== id)); setRoomInteriorPoint(null); setIsPickingRoomInteriorPoint(false); }} aria-label={`Remove ${wall?.name || 'selected wall'}`}>Remove</button></div>;
+                  })}
+                </div>
+              </details>}
+            </section>}
             {selectedOpening && <>
               <label className={`block text-[10px] ${muted}`}>Opening type<div className={`${field} mt-1 capitalize`}>{selectedOpening.kind}</div></label>
               <div className="grid grid-cols-2 gap-2">
@@ -1184,7 +1414,7 @@ export function ParametricFloorPlanEditor({
               <div className={`rounded-lg border p-3 ${dark ? 'border-slate-700 bg-slate-900' : 'border-slate-200 bg-slate-50'}`}><div className={`text-[10px] ${muted}`}>Room area</div><div className="mt-1 text-lg font-bold tabular-nums">{polygonArea(selectedRoom.boundary.outer).toFixed(2)} m²</div><div className={`mt-1 text-[10px] ${muted}`}>Derived from the connected wall network</div></div>
               <button type="button" className={`${button} w-full`} onClick={() => setToolMode('splitArea')}>Split this room area</button>
             </>}
-            {!selectedWall && !selectedOpening && !selectedRoom && !selectedIfcWallSection && tool !== 'area' && <div className={`rounded-xl border p-3 text-xs leading-5 ${dark ? 'border-slate-800 bg-slate-900/70 text-slate-400' : 'border-slate-200 bg-slate-50 text-slate-600'}`}><strong className="mb-1 block text-slate-200">Parametric workflow</strong>Choose Straight wall, Rectangular room, or Arc wall. Select a wall to edit its position, thickness, height and type. Door/window tools create hosted openings in the selected authored wall.</div>}
+            {!selectedWall && !selectedOpening && !selectedRoom && !selectedIfcWallSection && tool !== 'area' && tool !== 'defineRoom' && <div className={`rounded-xl border p-3 text-xs leading-5 ${dark ? 'border-slate-800 bg-slate-900/70 text-slate-400' : 'border-slate-200 bg-slate-50 text-slate-600'}`}><strong className="mb-1 block text-slate-200">Parametric workflow</strong>Choose Straight wall, Rectangular room, or Arc wall. Select a wall to edit its position, thickness, height and type. Door/window tools create hosted openings in the selected authored wall.</div>}
             {error && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">{error}</div>}
           </div>
           <div className="border-t border-inherit p-3"><div className="flex items-center justify-between text-[10px] text-slate-500"><span>Parametric walls</span><strong>{displayWalls.length}</strong></div><div className="mt-1 flex items-center justify-between text-[10px] text-slate-500"><span>Closed room faces</span><strong>{derivedFaces.length}</strong></div><div className="mt-1 flex items-center justify-between text-[10px] text-slate-500"><span>Hosted openings</span><strong>{displayOpenings.length}</strong></div></div>

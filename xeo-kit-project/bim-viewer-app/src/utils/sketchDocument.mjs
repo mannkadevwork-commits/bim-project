@@ -472,12 +472,14 @@ export function createManualSketchRoom(document, points, levelId = 'level_0', me
   const roomCount = current.rooms.filter((room) => room.source === 'manual').length;
   const room = {
     id: createSketchId('room'),
-    sourceRoomId: null,
+    sourceRoomId: safeText(metadata?.sourceRoomId, 256) || null,
     levelId: String(levelId || 'level_0'),
     source: 'manual',
     name: safeText(metadata?.name, 120) || `New Room ${roomCount + 1}`,
     type: safeText(metadata?.type, 48) || 'customized',
     boundary: { outer: normalizeRing(points), holes: [] },
+    boundaryWallIds: Array.isArray(metadata?.boundaryWallIds) ? [...new Set(metadata.boundaryWallIds.map((id) => String(id || '').trim()).filter(Boolean))] : [],
+    boundaryWallGlobalIds: Array.isArray(metadata?.boundaryWallGlobalIds) ? [...new Set(metadata.boundaryWallGlobalIds.map((id) => String(id || '').trim()).filter(Boolean))] : [],
     isBoundaryOverride: true,
     generateGeometry: metadata?.generateGeometry === true,
     wallHeight: Number.isFinite(Number(metadata?.wallHeight)) ? Number(metadata.wallHeight) : 3,

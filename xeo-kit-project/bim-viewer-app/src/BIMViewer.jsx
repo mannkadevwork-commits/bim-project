@@ -346,6 +346,11 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     levels: roomAnalysisState.levels,
     roomProperties: projectState.roomProperties || {},
   }), [roomAnalysisState.rooms, roomAnalysisState.levels, projectState.sketchDocument, projectState.roomProperties]);
+  const ceilingAuthoredRooms = useMemo(() => roomNavigationModel.rooms.filter((room) => (
+    ['ifc-wall-loop', 'ifc-area-region'].includes(room?.metadata?.authoringMode)
+    && Array.isArray(room?.boundary?.outer)
+    && room.boundary.outer.length >= 3
+  )), [roomNavigationModel.rooms]);
 
   const applySavedWallFinishToPreview = async (sourceWallGlobalId, previewModelId) => {
     const existingWallMaterial = projectStateRef.current?.materials?.[sourceWallGlobalId];
@@ -1509,7 +1514,17 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   })();
   const selectedIsLightFixture = selectedFurnitureItem?.isLightFixture === true || selectedFurnitureItem?.assetCategory === 'lighting';
   const designedCeilings = projectState.ceilingDesigns || projectState.ceilings || [];
-  const currentRoomRegistry = roomAnalysisState.status === 'ready' ? roomAnalysisState.analysis : null;
+  const currentRoomRegistry = roomAnalysisState.status === 'ready' && roomAnalysisState.analysis
+    ? {
+      ...roomAnalysisState.analysis,
+      // Validate ceiling designs against the same user-authored boundaries
+      // shown in the 3D floor map, not only the original detector registry.
+      rooms: roomNavigationModel.rooms.map((room) => ({
+        ...room,
+        geometry: { ...(room.geometry || {}), boundary: room.boundary },
+      })),
+    }
+    : null;
   const renderableDesignedCeilings = filterRenderableCeilingDesigns(designedCeilings, currentRoomRegistry);
 
   const handleToggleSelectedLight = () => {
@@ -2687,6 +2702,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
         jobId={jobId}
         initialRoomId={activeRoomContext?.id || activeRoomContext?.navigationRoomId || engineState.selectedRoom?.id || engineState.selectedRoom?.navigationRoomId || ''}
         existingCeilings={designedCeilings}
+        authoredRooms={ceilingAuthoredRooms}
         onClose={() => { engineActions.clearRoomCeilingPreview?.(); setShowCeilingDesigner(false); }}
         onApply={handleApplyRoomCeilings}
         onPreview={handlePreviewRoomCeiling}

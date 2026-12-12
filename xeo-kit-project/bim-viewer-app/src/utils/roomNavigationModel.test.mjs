@@ -169,3 +169,85 @@ test('prefers the current 2D sketch room name over stale roomProperties aliases'
   assert.equal(result.rooms[0].label, 'Kids Bedroom');
   assert.equal(result.rooms[0].name, 'Kids Bedroom');
 });
+
+test('wall-loop room definitions override the matching detected room when their boundary wall IDs agree', async () => {
+  const { createEmptySketchDocument, createManualSketchRoom } = await import('./sketchDocument.mjs');
+  const sourceWalls = ['north', 'east', 'south', 'west'];
+  const selectedBoundary = { outer: [{ x: 0.1, z: 0.1 }, { x: 3.9, z: 0.1 }, { x: 3.9, z: 2.9 }, { x: 0.1, z: 2.9 }], holes: [] };
+  const created = createManualSketchRoom(createEmptySketchDocument(), selectedBoundary.outer, 'L1', {
+    name: 'Corrected Kitchen',
+    type: 'kitchen',
+    sourceRoomId: 'detected-kitchen',
+    boundaryWallGlobalIds: sourceWalls,
+    metadata: {
+      authoringMode: 'ifc-wall-loop',
+      physicalRoomBoundary: selectedBoundary,
+      physicalRoomBoundaryWallGlobalIds: sourceWalls,
+    },
+  });
+  const model = buildRoomNavigationModel({
+    detectedRooms: [{
+      id: 'detected-kitchen',
+      levelId: 'L1',
+      label: 'Incorrect old boundary',
+      boundary: { outer: [{ x: -2, z: -2 }, { x: 7, z: -2 }, { x: 7, z: 7 }, { x: -2, z: 7 }] },
+      boundaryWallGlobalIds: sourceWalls,
+    }],
+    sketchDocument: created.document,
+  });
+  assert.equal(model.rooms.length, 1);
+  assert.equal(model.rooms[0].id, created.room.id);
+  assert.equal(model.rooms[0].name, 'Corrected Kitchen');
+  assert.deepEqual(model.rooms[0].boundary, selectedBoundary);
+  assert.deepEqual(new Set(model.rooms[0].boundaryWallGlobalIds), new Set(sourceWalls));
+});
+
+test('wall-selected authored room uses its interior anchor to replace the stale detected floor-map region', () => {
+  const detectedBoundary = { outer: square, holes: [] };
+  const authoredBoundary = { outer: [
+    { x: 0.2, z: 0.2 }, { x: 3.8, z: 0.2 }, { x: 3.8, z: 2.8 }, { x: 0.2, z: 2.8 },
+  ], holes: [] };
+  const result = buildRoomNavigationModel({
+    detectedRooms: [{
+      id: 'ifc-bedroom', navigationRoomId: 'nav-bedroom', levelId: 'L1', label: 'Old detected region',
+      boundary: detectedBoundary, areaM2: 12, floorY: 0, recommendedCeilingY: 2.85,
+      boundaryWallGlobalIds: ['north', 'south', 'east', 'west'],
+    }],
+    sketchDocument: { rooms: [{
+      id: 'authored-bedroom', levelId: 'L1', source: 'manual', name: 'Master Bedroom',
+      boundary: authoredBoundary, boundaryWallGlobalIds: ['north-piece', 'south-piece', 'east-piece', 'west-piece'],
+      isBoundaryOverride: true,
+      metadata: {
+        authoringMode: 'ifc-wall-loop',
+        roomInteriorPoint: { x: 2, z: 1.5 },
+        physicalRoomId: 'ifc-bedroom',
+        physicalRoomSourceId: 'ifc-bedroom',
+        physicalRoomBoundary: detectedBoundary,
+        physicalRoomCeilingY: 2.85,
+      },
+    }] },
+  });
+
+  assert.equal(result.rooms.length, 1, 'the stale detector entry is not drawn behind the authored room');
+  assert.equal(result.rooms[0].id, 'authored-bedroom');
+  assert.equal(result.rooms[0].label, 'Master Bedroom');
+  assert.deepEqual(result.rooms[0].boundary, authoredBoundary, 'the exact user polygon is the map boundary');
+  assert.deepEqual(result.rooms[0].physicalRoomContext.boundary, detectedBoundary, 'the IFC physical enclosure remains available as a separate context');
+  assert.equal(result.rooms[0].navigationRoomId, 'nav-bedroom');
+});
+
+test('multiple authored wall-loop rooms can share one coarse detected host without displaying that host as a duplicate', () => {
+  const detected = { id: 'ifc-open-plan', navigationRoomId: 'nav-open-plan', levelId: 'L1', boundary: { outer: square, holes: [] } };
+  const left = [{ x: 0, z: 0 }, { x: 2, z: 0 }, { x: 2, z: 3 }, { x: 0, z: 3 }];
+  const right = [{ x: 2, z: 0 }, { x: 4, z: 0 }, { x: 4, z: 3 }, { x: 2, z: 3 }];
+  const result = buildRoomNavigationModel({
+    detectedRooms: [detected],
+    sketchDocument: { rooms: [
+      { id: 'left-room', source: 'manual', levelId: 'L1', name: 'Living Room', boundary: { outer: left }, metadata: { authoringMode: 'ifc-wall-loop', roomInteriorPoint: { x: 1, z: 1 }, physicalRoomSourceId: detected.id, physicalRoomBoundary: detected.boundary } },
+      { id: 'right-room', source: 'manual', levelId: 'L1', name: 'Dining Room', boundary: { outer: right }, metadata: { authoringMode: 'ifc-wall-loop', roomInteriorPoint: { x: 3, z: 1 }, physicalRoomSourceId: detected.id, physicalRoomBoundary: detected.boundary } },
+    ] },
+  });
+  assert.equal(result.rooms.length, 2);
+  assert.deepEqual(new Set(result.rooms.map((room) => room.label)), new Set(['Living Room', 'Dining Room']));
+  assert.ok(result.rooms.every((room) => room.navigationSource === '2d-authored'));
+});

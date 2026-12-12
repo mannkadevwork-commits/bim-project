@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { mergeRoomScopedCeilings } from './ceilingScopeUtils.mjs';
+import { mergeAuthoredRoomDefinitions, mergeRoomScopedCeilings } from './ceilingScopeUtils.mjs';
+import { getRoomBoundaryFingerprint } from '../utils/roomBoundaryFingerprint.mjs';
 import {
   X,
   Loader2,
@@ -38,18 +39,37 @@ function roomNeedsManualReview(room, analysis) {
     || analysis?.units?.confidence === 'assumed-metre';
 }
 
-function findSavedCeilingForRoom(ceilings, room) {
-  const ids = new Set([room?.id, room?.navigationRoomId].filter(Boolean).map(String));
-  return (Array.isArray(ceilings) ? ceilings : []).find((ceiling) =>
-    [ceiling?.roomId, ceiling?.navigationRoomId].some((id) => id && ids.has(String(id))),
-  ) || null;
+function findSavedCeilingForRoom(ceilings, room, allRooms = []) {
+  const items = Array.isArray(ceilings) ? ceilings : [];
+  const roomId = room?.id == null ? '' : String(room.id);
+  if (!roomId) return null;
+
+  // Prefer the authored room's own stable ID. A navigationRoomId may be a
+  // shared host alias for several 2D-authored regions and is not a unique key.
+  const exact = items.find((ceiling) => String(ceiling?.roomId || '') === roomId);
+  if (exact) return exact;
+
+  // Never inherit the original IFC host ceiling as the saved design for a new
+  // authored room. It belongs to the old, larger detector boundary.
+  if (room?.navigationSource === '2d-authored' || room?.source === '2d-authored') return null;
+
+  const canonicalIds = new Set((Array.isArray(allRooms) ? allRooms : [])
+    .map((candidate) => String(candidate?.id || '')).filter(Boolean));
+  const aliases = new Set([roomId, room?.navigationRoomId].filter(Boolean).map(String));
+  return items.find((ceiling) => {
+    const ceilingRoomId = String(ceiling?.roomId || '');
+    if (ceilingRoomId && canonicalIds.has(ceilingRoomId)) return false;
+    return [ceiling?.roomId, ceiling?.navigationRoomId].some((id) => id && aliases.has(String(id)));
+  }) || null;
 }
 
-function findCurrentSavedCeilingForRoom(ceilings, room, analysis) {
-  const saved = findSavedCeilingForRoom(ceilings, room);
+function findCurrentSavedCeilingForRoom(ceilings, room, analysis, allRooms = []) {
+  const saved = findSavedCeilingForRoom(ceilings, room, allRooms);
   if (!saved) return null;
-  if (!analysis?.sourceFingerprint) return saved;
-  return saved.sourceModelFingerprint === analysis.sourceFingerprint ? saved : null;
+  if (analysis?.sourceFingerprint && saved.sourceModelFingerprint !== analysis.sourceFingerprint) return null;
+  const savedBoundaryFingerprint = saved.roomBoundaryFingerprint || getRoomBoundaryFingerprint(saved.boundary);
+  const currentBoundaryFingerprint = getRoomBoundaryFingerprint(room?.boundary);
+  return savedBoundaryFingerprint && currentBoundaryFingerprint === savedBoundaryFingerprint ? saved : null;
 }
 
 const DEFAULT_CEILING_FINISH = {
@@ -181,6 +201,7 @@ function buildCeilingDesign(room, analysis, settings) {
     levelId: room.levelId || null,
     label: `${room.label || 'Room'} ceiling`,
     sourceModelFingerprint: analysis?.sourceFingerprint || null,
+    roomBoundaryFingerprint: getRoomBoundaryFingerprint(room.boundary),
     kind: 'flat',
     boundary,
     openings: Array.isArray(settings.openings) ? settings.openings : [],
@@ -238,6 +259,8 @@ function getBoundarySourceLabel(room) {
     case 'ifc-space-body-envelope': return 'IFC body envelope · manual review';
     case 'wall-face-reconstruction': return 'IFC wall planar graph (inferred)';
     case 'wall-topology-grid': return 'Wall-topology footprint';
+    case '2d-authored-wall-selection': return 'User-defined 2D wall boundary';
+    case '2d-authored-region': return 'User-drawn 2D room region';
     default: return 'Unclassified boundary source';
   }
 }
@@ -253,6 +276,7 @@ export const CeilingDesignerModal = ({
   jobId,
   initialRoomId = '',
   existingCeilings = [],
+  authoredRooms = [],
   onClose,
   onApply,
   onPreview,
@@ -321,7 +345,7 @@ export const CeilingDesignerModal = ({
     if (!selectedRoomId) return;
     const room = rooms.find((item) => item.id === selectedRoomId);
     if (!room) return;
-    const saved = findCurrentSavedCeilingForRoom(existingCeilings, room, analysis);
+    const saved = findCurrentSavedCeilingForRoom(existingCeilings, room, analysis, rooms);
     if (!saved) {
       // Do not carry another room's style/height into a room that has no saved
       // ceiling yet. Each room starts from the same safe architectural defaults.
@@ -436,26 +460,30 @@ export const CeilingDesignerModal = ({
       const detectedRooms = payload.rooms.filter((room) => (
         room && room.id && room.levelId && Array.isArray(room.boundary?.outer) && room.boundary.outer.length >= 3
       ));
-      if (!detectedRooms.length) {
+      const roomDefinitions = mergeAuthoredRoomDefinitions(detectedRooms, authoredRooms);
+      if (!roomDefinitions.length) {
         const reason = payload.warnings?.length ? ` ${payload.warnings.join(' ')}` : '';
-        throw new Error(`No usable room regions were detected on the analysed floor.${reason}`);
+        throw new Error(`No usable room regions or saved 2D room definitions were found on the analysed floor.${reason}`);
       }
 
       const activeLevels = payload.levels.filter((level) => level.analysisStatus === 'analysed');
       // When opened from a selected room, keep the ceiling workflow scoped to
       // that room instead of silently defaulting to the first room in the IFC.
-      const preferredRoom = detectedRooms.find((room) => (
+      const preferredRoom = roomDefinitions.find((room) => (
         room.id === initialRoomId || room.navigationRoomId === initialRoomId
       ));
-      const nextLevelId = preferredRoom?.levelId || activeLevels[0]?.id || detectedRooms[0]?.levelId || '';
-      const firstRoom = preferredRoom || detectedRooms.find((room) => room.levelId === nextLevelId) || detectedRooms[0];
+      const nextLevelId = preferredRoom?.levelId || activeLevels[0]?.id || roomDefinitions[0]?.levelId || '';
+      const firstRoom = preferredRoom || roomDefinitions.find((room) => room.levelId === nextLevelId) || roomDefinitions[0];
 
-      setAnalysis(payload);
-      setRooms(detectedRooms);
+      setAnalysis({
+        ...payload,
+        stats: { ...(payload.stats || {}), roomCount: roomDefinitions.length, authoredRoomCount: roomDefinitions.filter((room) => room.source === '2d-authored').length },
+      });
+      setRooms(roomDefinitions);
       setLevels(payload.levels);
       setSelectedLevelId(nextLevelId);
       setSelectedRoomId(firstRoom?.id || '');
-      const areasOnSelectedLevel = detectedRooms.filter((room) => room.levelId === nextLevelId);
+      const areasOnSelectedLevel = roomDefinitions.filter((room) => String(room.levelId) === String(nextLevelId));
       setApplyScope(preferredRoom ? 'room' : (areasOnSelectedLevel.length > 1 ? 'floor' : 'room'));
       setHeightOverrides(Object.fromEntries(detectedRooms.map((room) => [
         room.id,
@@ -469,7 +497,7 @@ export const CeilingDesignerModal = ({
     } finally {
       if (requestVersion === requestVersionRef.current) setLoading(false);
     }
-  }, [jobId, initialRoomId]);
+  }, [jobId, initialRoomId, authoredRooms]);
 
   useEffect(() => {
     if (!open) {
@@ -498,7 +526,7 @@ export const CeilingDesignerModal = ({
     if (!selectedRoom || !analysis) return null;
     if (selectedRoom.validation?.selfIntersection === true || selectedRoom.validation?.overlapsOtherRooms === true) return null;
     try {
-      const savedCeiling = findCurrentSavedCeilingForRoom(existingCeilings, selectedRoom, analysis);
+      const savedCeiling = findCurrentSavedCeilingForRoom(existingCeilings, selectedRoom, analysis, rooms);
       return buildCeilingDesign(selectedRoom, analysis, {
         structuralY: heightOverrides[selectedRoom.id] ?? selectedRoom.recommendedCeilingY,
         drop,
@@ -577,7 +605,7 @@ export const CeilingDesignerModal = ({
     let created;
     try {
       const result = mergeRoomScopedCeilings(existingCeilings, targetRooms, (room) => {
-        const savedCeiling = findCurrentSavedCeilingForRoom(existingCeilings, room, analysis);
+        const savedCeiling = findCurrentSavedCeilingForRoom(existingCeilings, room, analysis, rooms);
         const structuralY = safeNumber(
           heightOverrides[room.id],
           safeNumber(savedCeiling?.elevation?.structuralY, safeNumber(room.recommendedCeilingY, safeNumber(room.floorY, 0) + 2.7)),
@@ -590,7 +618,7 @@ export const CeilingDesignerModal = ({
           profileType,
           openings: Array.isArray(savedCeiling?.openings) ? savedCeiling.openings : [],
         });
-      });
+      }, rooms);
       next = result.ceilings;
       created = result.created;
     } catch (caught) {
@@ -627,7 +655,7 @@ export const CeilingDesignerModal = ({
               <Layers3 className="h-4 w-4 text-[#ff914d]"/> HCI Room-aware Ceiling Designer
             </div>
             <p id="hci-ceiling-designer-title" className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Analyse IFC rooms, preview one fitted ceiling, then apply it to the selected room.
+              Define room boundaries in the 2D editor; the floor map and ceiling footprint use those saved outlines. Preview a ceiling, then apply it to the selected room.
             </p>
           </div>
           <button type="button" onClick={onClose} className="rounded-lg p-2 text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800" aria-label="Close ceiling designer">
@@ -638,7 +666,7 @@ export const CeilingDesignerModal = ({
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
           {analysis && (
             <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-800/50 md:grid-cols-5 xl:grid-cols-6">
-              <div><span className="block text-[10px] text-slate-400">Detected areas</span><strong className="text-slate-800 dark:text-slate-100">{analysis.stats?.roomCount ?? rooms.length}</strong></div>
+              <div><span className="block text-[10px] text-slate-400">Room regions</span><strong className="text-slate-800 dark:text-slate-100">{rooms.length}</strong></div>
               <div><span className="block text-[10px] text-slate-400">Physical rooms</span><strong className="text-slate-800 dark:text-slate-100">{rooms.filter((room) => room.regionKind === 'physical-room').length}</strong></div>
               <div><span className="block text-[10px] text-slate-400">Design zones</span><strong className="text-slate-800 dark:text-slate-100">{rooms.filter((room) => room.regionKind === 'semantic-zone').length}</strong></div>
               <div><span className="block text-[10px] text-slate-400">IFC space anchors</span><strong className="text-slate-800 dark:text-slate-100">{analysis.stats?.semanticSpaceCount ?? 0}</strong></div>
@@ -921,7 +949,7 @@ export const CeilingDesignerModal = ({
                       </label>
                     )}
 
-                    {previewDesign && !previewError && <div className="flex items-start gap-2 text-[10px] text-emerald-700 dark:text-emerald-300"><Check className="mt-0.5 h-3.5 w-3.5 shrink-0"/><span>Live preview active in the 3D viewport. {applyScope === 'floor' ? `The preview shows the selected area; Apply to ${targetRooms.length} areas creates a separate ceiling for every detected area on this floor.` : 'Only the selected area will be updated.'}</span></div>}
+                    {previewDesign && !previewError && <div className="flex items-start gap-2 text-[10px] text-emerald-700 dark:text-emerald-300"><Check className="mt-0.5 h-3.5 w-3.5 shrink-0"/><span>Live preview active in the 3D viewport. {applyScope === 'floor' ? `The preview shows the selected room boundary; Apply to ${targetRooms.length} regions creates a separate ceiling from each saved or detected room outline on this floor.` : 'Only the selected area will be updated.'}</span></div>}
                     {previewError && <div className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-[10px] text-rose-800 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-200"><AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0"/>{previewError}</div>}
                   </>
                 ) : (
@@ -942,7 +970,7 @@ export const CeilingDesignerModal = ({
         </div>
 
         <footer className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 px-5 py-4 dark:border-slate-700">
-          <span className="text-xs text-slate-500">{applyScope === 'floor' ? `Applying to ${targetRooms.length} areas on ${levels.find((level) => level.id === selectedLevelId)?.label || 'this floor'}` : selectedRoom ? `Selected: ${selectedRoom.label || selectedRoom.id}` : 'Select a room to continue'}</span>
+          <span className="text-xs text-slate-500">{applyScope === 'floor' ? `Applying to ${targetRooms.length} room regions on ${levels.find((level) => level.id === selectedLevelId)?.label || 'this floor'}` : selectedRoom ? `Selected: ${selectedRoom.label || selectedRoom.id}` : 'Select a room to continue'}</span>
           <div className="flex flex-wrap justify-end gap-2">
             <button type="button" onClick={onClose} className="rounded-lg border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 dark:border-slate-700 dark:text-slate-300">Cancel</button>
             <button
@@ -960,7 +988,7 @@ export const CeilingDesignerModal = ({
               disabled={!selectedRoom || !previewDesign || !targetRooms.length || invalidTargetRooms.length > 0 || Boolean(previewError) || loading || applyingCeiling || (scopeNeedsManualConfirmation && !confirmLowConfidence)}
               className="inline-flex items-center gap-2 rounded-lg bg-[#ff914d] px-4 py-2 text-xs font-bold text-white shadow-sm hover:bg-[#f47f39] disabled:cursor-not-allowed disabled:opacity-45"
             >
-              <Check className="h-3.5 w-3.5"/>{applyingCeiling ? 'Applying ceiling…' : applyScope === 'floor' ? `Apply to ${visibleRooms.length} areas` : (selectedExistingCeiling ? 'Replace room ceiling' : 'Apply ceiling')}
+              <Check className="h-3.5 w-3.5"/>{applyingCeiling ? 'Applying ceiling…' : applyScope === 'floor' ? `Apply to ${visibleRooms.length} regions` : (selectedExistingCeiling ? 'Replace room ceiling' : 'Apply ceiling')}
             </button>
           </div>
         </footer>
