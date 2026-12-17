@@ -19,8 +19,11 @@ const roomName = (room, roomProperties, index = 0) => (
 
 const isTwoDAuthoredRoom = (room) => (
   room?.navigationSource === '2d-authored'
+  || room?.navigationSource === 'ifc-boundary-override'
   || room?.source === 'manual'
-  || room?.metadata?.authoringMode === 'split-area'
+  || room?.source === '2d-authored'
+  || room?.isBoundaryOverride === true
+  || ['split-area', 'ifc-wall-loop', 'ifc-area-region', 'ifc-boundary-edit'].includes(room?.metadata?.authoringMode)
 );
 
 const ringPath = (points = []) => {

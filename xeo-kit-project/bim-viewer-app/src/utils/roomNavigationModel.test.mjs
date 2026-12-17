@@ -63,6 +63,22 @@ test('redrawn room override updates its floor-map room area instead of retaining
     sketchDocument: { rooms: [{ id: 'sketch-1', sourceRoomId: 'det-1', levelId: 'L1', source: 'ifc-detected', isBoundaryOverride: true, name: 'Kitchen', boundary: { outer: expanded, holes: [] } }] },
   });
   assert.equal(result.rooms[0].areaM2, 20);
+  assert.equal(result.rooms[0].navigationSource, 'ifc-boundary-override');
+  assert.deepEqual(result.rooms[0].boundary.outer, expanded);
+});
+
+test('an explicit 2D boundary edit replaces the imported room even when the user shrinks its outline', () => {
+  const smaller = [{ x: 1, z: 1 }, { x: 3, z: 1 }, { x: 3, z: 3 }, { x: 1, z: 3 }];
+  const result = buildRoomNavigationModel({
+    detectedRooms: [{ id: 'det-bedroom', levelId: 'L1', label: 'Old bedroom', boundary: { outer: square }, areaM2: 12 }],
+    sketchDocument: { rooms: [{
+      id: 'sketch-bedroom', sourceRoomId: 'det-bedroom', levelId: 'L1', source: 'ifc-detected',
+      isBoundaryOverride: true, name: 'Redefined bedroom', boundary: { outer: smaller, holes: [] },
+    }] },
+  });
+  assert.deepEqual(result.rooms.map((room) => room.id), ['sketch-bedroom']);
+  assert.equal(result.rooms[0].areaM2, 4);
+  assert.deepEqual(result.rooms[0].boundary.outer, smaller);
 });
 
 test('room area subtracts enclosed holes from the authored boundary', () => {
@@ -250,4 +266,95 @@ test('multiple authored wall-loop rooms can share one coarse detected host witho
   assert.equal(result.rooms.length, 2);
   assert.deepEqual(new Set(result.rooms.map((room) => room.label)), new Set(['Living Room', 'Dining Room']));
   assert.ok(result.rooms.every((room) => room.navigationSource === '2d-authored'));
+});
+
+
+test('a named 2D room removes all old triangular detector fragments while preserving adjacent rooms', () => {
+  const roomBoundary = { outer: square, holes: [] };
+  const detectedRooms = [
+    {
+      id: 'old-triangle-a', levelId: 'L1', label: 'Room 3 A',
+      boundary: { outer: [{ x: 0, z: 0 }, { x: 4, z: 0 }, { x: 4, z: 3 }] },
+      regionKind: 'physical-room',
+    },
+    {
+      id: 'old-triangle-b', levelId: 'L1', label: 'Room 3 B',
+      boundary: { outer: [{ x: 0, z: 0 }, { x: 4, z: 3 }, { x: 0, z: 3 }] },
+      regionKind: 'physical-room',
+    },
+    {
+      id: 'next-room', levelId: 'L1', label: 'Kitchen',
+      boundary: { outer: [{ x: 4, z: 0 }, { x: 8, z: 0 }, { x: 8, z: 3 }, { x: 4, z: 3 }] },
+      regionKind: 'physical-room',
+    },
+  ];
+  const result = buildRoomNavigationModel({
+    detectedRooms,
+    sketchDocument: {
+      levels: [{ id: 'L1', label: 'Level 1', elevationY: 0 }],
+      walls: [],
+      rooms: [{
+        id: 'authored-bedroom',
+        levelId: 'L1',
+        source: 'manual',
+        name: 'Master Bedroom Test',
+        type: 'bedroom',
+        isBoundaryOverride: true,
+        boundary: roomBoundary,
+        metadata: { authoringMode: 'ifc-wall-loop' },
+      }],
+    },
+  });
+
+  assert.deepEqual(result.rooms.map((room) => room.id).sort(), ['authored-bedroom', 'next-room']);
+  assert.equal(result.rooms.find((room) => room.id === 'authored-bedroom').label, 'Master Bedroom Test');
+});
+
+test('a small authored sub-room does not delete a much larger detected open-plan host', () => {
+  const host = { id: 'open-plan-host', levelId: 'L1', label: 'Living and dining', boundary: { outer: square } };
+  const result = buildRoomNavigationModel({
+    detectedRooms: [host],
+    sketchDocument: {
+      levels: [{ id: 'L1', label: 'Level 1', elevationY: 0 }],
+      walls: [],
+      rooms: [{
+        id: 'authored-study',
+        levelId: 'L1',
+        source: 'manual',
+        name: 'Study nook',
+        boundary: { outer: [{ x: 0.2, z: 0.2 }, { x: 1.8, z: 0.2 }, { x: 1.8, z: 1.4 }, { x: 0.2, z: 1.4 }] },
+        metadata: { authoringMode: 'ifc-area-region', physicalRoomSourceId: 'open-plan-host', physicalRoomId: 'open-plan-host', roomInteriorPoint: { x: 1, z: 0.8 } },
+      }],
+    },
+  });
+
+  assert.equal(result.rooms.length, 2);
+  assert.ok(result.rooms.some((room) => room.id === 'open-plan-host'));
+  assert.ok(result.rooms.some((room) => room.id === 'authored-study'));
+});
+
+test('canonical 2D override replaces its imported room and semantic-zone triangles are never published', async () => {
+  const { createEmptySketchDocument, createSketchDocumentFromDetectedRooms, createManualSketchRoom } = await import('./sketchDocument.mjs');
+  const detectedRooms = [
+    { id: 'physical-bedroom', navigationRoomId: 'nav-bedroom', levelId: 'L1', label: 'Bedroom', boundary: { outer: square, holes: [] }, areaM2: 12 },
+    { id: 'old-triangle-a', levelId: 'L1', label: 'Room fragment A', regionKind: 'semantic-zone', boundary: { outer: [{ x: 0, z: 0 }, { x: 4, z: 0 }, { x: 4, z: 3 }] } },
+    { id: 'old-triangle-b', levelId: 'L1', label: 'Room fragment B', regionKind: 'semantic-zone', boundary: { outer: [{ x: 0, z: 0 }, { x: 4, z: 3 }, { x: 0, z: 3 }] } },
+    { id: 'adjacent-room', levelId: 'L1', label: 'Kitchen', boundary: { outer: [{ x: 4, z: 0 }, { x: 7, z: 0 }, { x: 7, z: 3 }, { x: 4, z: 3 }] } },
+  ];
+  const seeded = createSketchDocumentFromDetectedRooms(detectedRooms, [{ id: 'L1' }], createEmptySketchDocument());
+  const canonicalId = seeded.rooms[0].id;
+  const authored = createManualSketchRoom(seeded, [
+    { x: 0.1, z: 0.1 }, { x: 3.9, z: 0.1 }, { x: 3.9, z: 2.9 }, { x: 0.1, z: 2.9 },
+  ], 'L1', {
+    name: 'Master Bedroom', type: 'bedroom', sourceRoomId: 'physical-bedroom',
+    metadata: { authoringMode: 'ifc-wall-loop', physicalRoomSourceId: 'physical-bedroom', roomInteriorPoint: { x: 2, z: 1.5 } },
+  });
+  const model = buildRoomNavigationModel({ detectedRooms, sketchDocument: authored.document });
+
+  assert.equal(authored.room.id, canonicalId);
+  assert.equal(model.rooms.length, 2, 'only the corrected bedroom and its adjacent physical room should remain');
+  assert.equal(model.rooms.find((room) => room.id === canonicalId).sourceRoomId, 'physical-bedroom');
+  assert.ok(model.rooms.some((room) => room.sourceRoomId === 'adjacent-room'), 'the adjacent physical IFC room remains selectable');
+  assert.deepEqual(model.rooms.find((room) => room.id === canonicalId).boundary.outer, authored.room.boundary.outer);
+  assert.ok(model.rooms.every((room) => room.regionKind !== 'semantic-zone')); 
 });

@@ -16,6 +16,7 @@ import {
 import {
   createSketchDocumentFromDetectedRooms,
   getPolygonCentroid,
+  getRoomBoundaryDraftPoints,
   getSketchBounds,
   normalizeSketchDocument,
   polygonArea,
@@ -23,8 +24,11 @@ import {
   createManualSketchRoom,
   updateSketchRoomMetadata,
   updateSketchRoomBoundary,
+  insertSketchRoomBoundaryPoint,
+  removeSketchRoomBoundaryPoint,
 } from '../utils/sketchDocument.mjs';
 import { deriveRoomBoundaryFromIfcWalls } from '../utils/ifcWallRoomLoop.mjs';
+import { getRoomPolygonCoverageRatio } from '../utils/roomNavigationModel.mjs';
 import {
   createArcWall,
   createHostedOpening,
@@ -119,6 +123,66 @@ function findDetectedRoomByInteriorPoint(point, detectedRooms = [], levelId) {
       && !(Array.isArray(room?.boundary?.holes) ? room.boundary.holes : []).some((hole) => pointInPolygon(point, hole)))
     .sort((a, b) => Number(a.areaM2 || Infinity) - Number(b.areaM2 || Infinity));
   return candidates[0] || null;
+}
+
+
+function findRoomInteriorPoint(ring) {
+  if (!Array.isArray(ring) || ring.length < 3) return null;
+  const centroid = getPolygonCentroid(ring);
+  if (centroid && pointInPolygon(centroid, ring)) return centroid;
+
+  let minX = Infinity; let maxX = -Infinity;
+  let minZ = Infinity; let maxZ = -Infinity;
+  ring.forEach((point) => {
+    minX = Math.min(minX, Number(point.x)); maxX = Math.max(maxX, Number(point.x));
+    minZ = Math.min(minZ, Number(point.z)); maxZ = Math.max(maxZ, Number(point.z));
+  });
+  let best = null;
+  let bestClearance = -1;
+  const count = 36;
+  for (let ix = 0; ix < count; ix += 1) {
+    for (let iz = 0; iz < count; iz += 1) {
+      const point = {
+        x: minX + ((ix + 0.5) / count) * (maxX - minX),
+        z: minZ + ((iz + 0.5) / count) * (maxZ - minZ),
+      };
+      if (!pointInPolygon(point, ring)) continue;
+      let clearance = Infinity;
+      for (let index = 0; index < ring.length; index += 1) {
+        const a = ring[index]; const b = ring[(index + 1) % ring.length];
+        const dx = b.x - a.x; const dz = b.z - a.z;
+        const length2 = dx * dx + dz * dz;
+        const t = length2 > 1e-12
+          ? clamp(((point.x - a.x) * dx + (point.z - a.z) * dz) / length2, 0, 1)
+          : 0;
+        clearance = Math.min(clearance, Math.hypot(point.x - (a.x + dx * t), point.z - (a.z + dz * t)));
+      }
+      if (clearance > bestClearance) {
+        best = point;
+        bestClearance = clearance;
+      }
+    }
+  }
+  return best;
+}
+
+function findDetectedRoomByBoundaryOverlap(boundary, detectedRooms = [], levelId) {
+  const ring = boundary?.outer || boundary;
+  if (!Array.isArray(ring) || ring.length < 3) return null;
+  const candidates = (Array.isArray(detectedRooms) ? detectedRooms : [])
+    .filter((room) => String(room?.levelId || '') === String(levelId || '')
+      && room?.regionKind !== 'semantic-zone'
+      && Array.isArray(room?.boundary?.outer)
+      && room.boundary.outer.length >= 3)
+    .map((room) => {
+      const detectedInAuthored = getRoomPolygonCoverageRatio(room.boundary.outer, ring);
+      const authoredInDetected = getRoomPolygonCoverageRatio(ring, room.boundary.outer);
+      return { room, score: Math.max(detectedInAuthored, authoredInDetected), detectedInAuthored, authoredInDetected };
+    })
+    .filter((candidate) => candidate.score >= 0.58)
+    .sort((a, b) => b.score - a.score
+      || Math.abs(Number(a.room.areaM2 || 0) - polygonArea(ring)) - Math.abs(Number(b.room.areaM2 || 0) - polygonArea(ring)));
+  return candidates[0]?.room || null;
 }
 
 function findDetectedRoomByBoundaryWalls(wallGlobalIds, detectedRooms = [], levelId) {
@@ -263,9 +327,12 @@ export function ParametricFloorPlanEditor({
   const [selectedWallId, setSelectedWallId] = useState(null);
   const [selectedIfcWallGlobalId, setSelectedIfcWallGlobalId] = useState(null);
   const [selectedIfcRoomWallIds, setSelectedIfcRoomWallIds] = useState([]);
-  const [roomInteriorPoint, setRoomInteriorPoint] = useState(null);
-  const [isPickingRoomInteriorPoint, setIsPickingRoomInteriorPoint] = useState(false);
+  const [roomPromptMode, setRoomPromptMode] = useState(null);
+  const roomPromptSignatureRef = useRef('');
   const [selectedRoomId, setSelectedRoomId] = useState(null);
+  const [roomBoundaryEditMode, setRoomBoundaryEditMode] = useState(false);
+  const [roomBoundaryDraft, setRoomBoundaryDraft] = useState(null);
+  const [selectedBoundaryPointIndex, setSelectedBoundaryPointIndex] = useState(null);
   const [selectedOpeningId, setSelectedOpeningId] = useState(null);
   const [activeLevelId, setActiveLevelId] = useState('');
   const [draftPoints, setDraftPoints] = useState([]);
@@ -308,7 +375,16 @@ export function ParametricFloorPlanEditor({
   const derivedFaces = useMemo(() => deriveClosedFacesFromWalls(canvasWalls, levelId), [canvasWalls, levelId]);
   const selectedWall = displayWalls.find((wall) => wall.id === selectedWallId) || null;
   const selectedRoom = displayRooms.find((room) => room.id === selectedRoomId) || null;
+  // The editor's first render has no selected room and no boundary draft.
+  // Optional chaining alone is not enough here: undefined === undefined is
+  // true, which previously dereferenced roomBoundaryDraft.points on null.
+  const selectedRoomBoundaryPoints = getRoomBoundaryDraftPoints(selectedRoom, roomBoundaryDraft);
   const selectedOpening = displayOpenings.find((opening) => opening.id === selectedOpeningId) || null;
+  useEffect(() => {
+    setRoomBoundaryEditMode(false);
+    setRoomBoundaryDraft(null);
+    setSelectedBoundaryPointIndex(null);
+  }, [selectedRoomId]);
   const dimensionFactor = unitSystem === 'mm' ? 1000 : 1;
   const dimensionUnit = unitSystem === 'mm' ? 'mm' : 'm';
   const toDimension = (metres) => unitSystem === 'mm' ? Math.round(Number(metres || 0) * 1000) : Number(Number(metres || 0).toFixed(3));
@@ -351,6 +427,28 @@ export function ParametricFloorPlanEditor({
       ? deriveRoomBoundaryFromIfcWalls(roomDefinitionWallSections, selectedIfcRoomWallIds)
       : null
   ), [roomDefinitionWallSections, selectedIfcRoomWallIds]);
+  // Key the prompt to the actual proposed polygon, not the selected IFC IDs.
+  // While the user chooses "Continue selecting walls", extra fragments that
+  // do not change the current room outline must not reopen the modal repeatedly.
+  const roomBoundarySignature = useMemo(
+    () => Array.isArray(wallRoomPreview?.boundary)
+      ? `${levelId}|${wallRoomPreview.boundary.map((point) => `${Number(point.x).toFixed(3)},${Number(point.z).toFixed(3)}`).join(';')}`
+      : '',
+    [levelId, wallRoomPreview?.boundary],
+  );
+
+  useEffect(() => {
+    if (!open || tool !== 'defineRoom' || !wallRoomPreview?.boundary || !roomBoundarySignature) {
+      if (!wallRoomPreview?.boundary || tool !== 'defineRoom') setRoomPromptMode(null);
+      return;
+    }
+    if (roomPromptSignatureRef.current !== roomBoundarySignature) {
+      roomPromptSignatureRef.current = roomBoundarySignature;
+      setRoomPromptMode('decision');
+      setError('');
+    }
+  }, [open, tool, wallRoomPreview?.boundary, roomBoundarySignature]);
+
   const ifcReferenceVisible = showIfcReference && !ifcReferenceTemporarilyHidden;
   const dark = isDarkMode;
   const shell = dark ? 'bg-slate-950 text-slate-100' : 'bg-slate-100 text-slate-900';
@@ -435,7 +533,7 @@ export function ParametricFloorPlanEditor({
     const worldPerPixel = Math.max(baseBounds.width / Math.max(1, rect.width), baseBounds.height / Math.max(1, rect.height)) / zoom;
     const tolerance = Math.max(0.03, worldPerPixel * 9);
     let pointValue = { x: local.x, z: local.y };
-    if (gridSnap) {
+    if (gridSnap && !snapOptions.disableGridSnap) {
       const grid = 0.1;
       pointValue = { x: Math.round(pointValue.x / grid) * grid, z: Math.round(pointValue.z / grid) * grid };
     }
@@ -467,8 +565,6 @@ export function ParametricFloorPlanEditor({
     setMergeSourceWallId(null);
     setAlignTargetWallId(null);
     if (nextTool !== 'defineRoom') setSelectedIfcRoomWallIds([]);
-    setRoomInteriorPoint(null);
-    setIsPickingRoomInteriorPoint(false);
     setSplitDistanceDraft(nextTool === 'splitWall' && selectedWall ? String(toDimension(wallLength(selectedWall) / 2)) : '');
     setError('');
     if (nextTool === 'defineRoom') setStatus('Define room is active. Select the wall pieces around one room, then pick a point inside the preview to confirm which room you mean. Split fragments and doorway gaps are grouped automatically.');
@@ -510,14 +606,16 @@ export function ParametricFloorPlanEditor({
       setError(wallRoomPreview?.error || 'Select the wall segments that enclose the room before creating it.');
       return;
     }
-    if (!roomInteriorPoint || !pointInPolygon(roomInteriorPoint, wallRoomPreview.boundary)) {
-      setError('Pick a point inside the green room preview before creating the room. This confirms which enclosed region you intend to define.');
+    const roomInteriorPoint = findRoomInteriorPoint(wallRoomPreview.boundary);
+    if (!roomInteriorPoint) {
+      setError('The selected wall loop has no safe interior point. Review the boundary before naming it.');
       return;
     }
     const wallGlobalIds = wallRoomPreview.wallGlobalIds;
     const sourceIfcWallGlobalIds = wallGlobalIds.filter((id) => !String(id).startsWith('parametric:'));
     const matchedDetectedRoom = findDetectedRoomByInteriorPoint(roomInteriorPoint, detectedRooms, levelId)
-      || findDetectedRoomByBoundaryWalls(sourceIfcWallGlobalIds, detectedRooms, levelId);
+      || findDetectedRoomByBoundaryWalls(sourceIfcWallGlobalIds, detectedRooms, levelId)
+      || findDetectedRoomByBoundaryOverlap(wallRoomPreview.boundary, detectedRooms, levelId);
     const physicalRoomBoundary = matchedDetectedRoom?.boundary || { outer: wallRoomPreview.boundary, holes: [] };
     const result = createManualSketchRoom(documentState, wallRoomPreview.boundary, levelId, {
       name: roomDraft.name,
@@ -553,8 +651,8 @@ export function ParametricFloorPlanEditor({
     setSelectedWallId(null);
     setSelectedIfcWallGlobalId(null);
     setSelectedIfcRoomWallIds([]);
-    setRoomInteriorPoint(null);
-    setIsPickingRoomInteriorPoint(false);
+    setRoomPromptMode(null);
+    roomPromptSignatureRef.current = '';
     setSelectedOpeningId(null);
     setCursorPoint(null);
     setTool('select');
@@ -649,18 +747,6 @@ export function ParametricFloorPlanEditor({
 
     if (tool === 'defineRoom') {
       if (!isIfcReady && !canvasWalls.some((wall) => wall.kind === 'line')) { setError('Wait for IFC wall geometry to load or add straight walls before defining a room.'); return; }
-      if (isPickingRoomInteriorPoint) {
-        if (!wallRoomPreview?.boundary) { setIsPickingRoomInteriorPoint(false); setError('Select enough wall pieces to produce a boundary before choosing an interior point.'); return; }
-        if (!pointInPolygon(point, wallRoomPreview.boundary)) { setError('Click inside the green room preview, away from the wall edges, to confirm the intended room.'); return; }
-        const hostRoom = findDetectedRoomByInteriorPoint(point, detectedRooms, levelId);
-        setRoomInteriorPoint({ x: point.x, z: point.z });
-        setIsPickingRoomInteriorPoint(false);
-        setError('');
-        setStatus(hostRoom
-          ? `Room interior confirmed inside ${hostRoom.label || hostRoom.semanticSpace?.name || 'the matching IFC room'}. The authored 2D boundary will replace its old floor-map region and drive its ceiling.`
-          : 'Room interior confirmed. No existing IFC room contains this point, so the new named region will be added as an independent room definition.');
-        return;
-      }
       const hit = isIfcReady ? findIfcWallSectionHit(point, activeIfcPlan.wallSections, Math.max(0.24, 0.32 / zoom)) : null;
       const parametricHit = hit ? null : findWallHit(point, canvasWalls.filter((wall) => wall.kind === 'line'), Math.max(0.24, 0.32 / zoom));
       const globalId = hit?.section?.globalId
@@ -671,22 +757,20 @@ export function ParametricFloorPlanEditor({
       if (selectedIfcRoomWallIds.includes(globalId)) {
         const next = selectedIfcRoomWallIds.filter((id) => id !== globalId);
         setSelectedIfcRoomWallIds(next);
-        setRoomInteriorPoint(null);
-        setIsPickingRoomInteriorPoint(false);
-        setStatus(`Removed ${selectedWallName} · ${next.length} wall pieces remain. Choose a new interior point after the boundary is ready.`);
+        setRoomPromptMode(null);
+        setStatus(`Removed ${selectedWallName} · ${next.length} wall pieces remain. Continue selecting the wall runs around the room.`);
         setError('');
       } else if (selectedIfcRoomWallIds.length >= 40) {
         setError('You have selected 40 wall segments. Clear unrelated selections before adding more.');
       } else {
         const next = [...selectedIfcRoomWallIds, globalId];
         setSelectedIfcRoomWallIds(next);
-        setRoomInteriorPoint(null);
-        setIsPickingRoomInteriorPoint(false);
+        setRoomPromptMode(null);
         setSelectedWallId(null);
         setSelectedIfcWallGlobalId(null);
         setSelectedRoomId(null);
         setSelectedOpeningId(null);
-        setStatus(`${selectedWallName} selected · ${next.length} wall piece(s). Complete the boundary, choose an interior point, then name the room in Properties on the right.`);
+        setStatus(`${selectedWallName} selected · ${next.length} wall piece(s). When the green room boundary is ready, choose whether to name it or continue selecting walls.`);
         setError('');
       }
       return;
@@ -904,6 +988,22 @@ export function ParametricFloorPlanEditor({
       return;
     }
     if (drag.pointerId !== event.pointerId) return;
+
+    if (drag.kind === 'room-vertex') {
+      const resolved = getWorldPoint(event, null, {
+        disableGridSnap: true,
+        disableIfcSnap: true,
+        disableWallSnap: true,
+      });
+      if (!resolved?.point) return;
+      const nextPoints = drag.startPoints.map((point, index) => (
+        index === drag.pointIndex ? resolved.point : point
+      ));
+      drag.latestPoints = nextPoints;
+      setRoomBoundaryDraft({ roomId: drag.roomId, points: nextPoints });
+      return;
+    }
+
     const resolved = getWorldPoint(event, null, { excludeWallId: drag.wallId, disableIfcSnap: true, disableWallSnap: drag.kind === 'move' });
     if (!resolved?.point) return;
     drag.latestPoint = resolved.point;
@@ -914,6 +1014,23 @@ export function ParametricFloorPlanEditor({
     const drag = dragRef.current;
     if (!drag) return;
     dragRef.current = null;
+
+    if (drag.kind === 'room-vertex') {
+      const points = Array.isArray(drag.latestPoints) ? drag.latestPoints : drag.startPoints;
+      const result = updateSketchRoomBoundary(documentState, drag.roomId, points);
+      if (result.validation?.valid) {
+        commit(result.document, { coalesceKey: `room-boundary-edit:${drag.roomId}` });
+        setRoomBoundaryDraft({ roomId: drag.roomId, points });
+        setStatus(`Updated room boundary · ${polygonArea(points).toFixed(2)} m². Floor map and ceiling scope will use this outline.`);
+        setError('');
+      } else {
+        setRoomBoundaryDraft(null);
+        setError(result.validation?.reason || 'The edited room boundary is invalid. The previous outline was kept.');
+      }
+      setCursorPoint(null);
+      return;
+    }
+
     if (!drag.latestPoint) return;
     if (drag.kind === 'move') {
       const result = moveParametricWall(documentState, drag.wallId, drag.latestPoint.x - drag.startPoint.x, drag.latestPoint.z - drag.startPoint.z);
@@ -924,6 +1041,57 @@ export function ParametricFloorPlanEditor({
       else setError(result.error);
     }
     setCursorPoint(null);
+  };
+
+  const beginRoomBoundaryVertexDrag = (event, room, pointIndex) => {
+    if (tool !== 'select' || !roomBoundaryEditMode || !room?.id) return;
+    const points = getRoomBoundaryDraftPoints(room, roomBoundaryDraft)
+      .map((point) => ({ x: Number(point.x), z: Number(point.z) }));
+    if (!Number.isInteger(pointIndex) || pointIndex < 0 || pointIndex >= points.length) return;
+    event.stopPropagation();
+    event.preventDefault();
+    try { svgRef.current?.setPointerCapture?.(event.pointerId); } catch { /* optional */ }
+    dragRef.current = {
+      kind: 'room-vertex',
+      roomId: room.id,
+      pointIndex,
+      pointerId: event.pointerId,
+      startPoints: points,
+      latestPoints: points,
+    };
+    setRoomBoundaryDraft({ roomId: room.id, points });
+    setSelectedBoundaryPointIndex(pointIndex);
+    setError('');
+  };
+
+  const insertRoomBoundaryVertex = (segmentIndex) => {
+    if (!selectedRoom) return;
+    const result = insertSketchRoomBoundaryPoint(documentState, selectedRoom.id, segmentIndex);
+    if (!result.validation?.valid) {
+      setError(result.validation?.reason || 'Could not add a point to this room boundary.');
+      return;
+    }
+    commit(result.document, { coalesceKey: `room-boundary-add-point:${selectedRoom.id}` });
+    const savedRoom = result.document.rooms.find((room) => room.id === selectedRoom.id);
+    setRoomBoundaryDraft({ roomId: selectedRoom.id, points: (savedRoom?.boundary?.outer || []).map((point) => ({ ...point })) });
+    setSelectedBoundaryPointIndex(result.insertedIndex);
+    setStatus(`Added a boundary point. Drag it to expand or reshape ${selectedRoom.name || 'this room'}.`);
+    setError('');
+  };
+
+  const removeSelectedRoomBoundaryVertex = () => {
+    if (!selectedRoom || selectedBoundaryPointIndex == null) return;
+    const result = removeSketchRoomBoundaryPoint(documentState, selectedRoom.id, selectedBoundaryPointIndex);
+    if (!result.validation?.valid) {
+      setError(result.validation?.reason || 'Could not remove this boundary point.');
+      return;
+    }
+    commit(result.document, { coalesceKey: `room-boundary-remove-point:${selectedRoom.id}` });
+    const savedRoom = result.document.rooms.find((room) => room.id === selectedRoom.id);
+    setRoomBoundaryDraft({ roomId: selectedRoom.id, points: (savedRoom?.boundary?.outer || []).map((point) => ({ ...point })) });
+    setSelectedBoundaryPointIndex(null);
+    setStatus(`Removed a boundary point · ${polygonArea(result.document.rooms.find((room) => room.id === selectedRoom.id)?.boundary?.outer || []).toFixed(2)} m².`);
+    setError('');
   };
 
   const beginWallDrag = (event, wall, kind, startPoint = null) => {
@@ -1222,19 +1390,47 @@ export function ParametricFloorPlanEditor({
               <path d={pathFromPoints(wallRoomPreview.boundary, true)} fill="#10b981" fillOpacity="0.16" stroke="#10b981" strokeWidth="0.07" strokeDasharray="0.18 0.08" vectorEffect="non-scaling-stroke" />
               <text x={getPolygonCentroid(wallRoomPreview.boundary).x} y={getPolygonCentroid(wallRoomPreview.boundary).z} textAnchor="middle" fontSize="0.18" fontWeight="700" fill="#047857" stroke="#fff" strokeWidth="0.055" paintOrder="stroke">Room preview · {wallRoomPreview.areaM2.toFixed(1)} m²</text>
             </g>}
-            {roomInteriorPoint && tool === 'defineRoom' && <g pointerEvents="none"><circle cx={roomInteriorPoint.x} cy={roomInteriorPoint.z} r="0.14" fill="#f97316" stroke="#fff" strokeWidth="0.045" vectorEffect="non-scaling-stroke" /><path d={`M ${roomInteriorPoint.x - 0.22} ${roomInteriorPoint.z} L ${roomInteriorPoint.x + 0.22} ${roomInteriorPoint.z} M ${roomInteriorPoint.x} ${roomInteriorPoint.z - 0.22} L ${roomInteriorPoint.x} ${roomInteriorPoint.z + 0.22}`} stroke="#9a3412" strokeWidth="0.035" vectorEffect="non-scaling-stroke" /><text x={roomInteriorPoint.x + 0.22} y={roomInteriorPoint.z - 0.2} fontSize="0.14" fontWeight="700" fill="#9a3412" stroke="#fff" strokeWidth="0.04" paintOrder="stroke">Interior point</text></g>}
-            {showExistingRooms && displayRooms.filter((room) => room.metadata?.generatedFromWalls !== true).map((room) => (
-              <g key={`room-overlay-${room.id}`} pointerEvents="none">
-                <path d={pathFromPoints(room.boundary.outer, true)} fill="none" stroke="#0ea5e9" strokeWidth="0.035" strokeDasharray="0.14 0.1" vectorEffect="non-scaling-stroke" />
-                <text x={getPolygonCentroid(room.boundary.outer).x} y={getPolygonCentroid(room.boundary.outer).z} textAnchor="middle" fontSize="0.16" fill="#0369a1" stroke="#fff" strokeWidth="0.04" paintOrder="stroke">{room.name}</text>
-              </g>
-            ))}
-            {displayRooms.filter((room) => room.source === 'manual' && room.metadata?.generatedFromWalls !== true).map((room) => {
-              const centroid = getPolygonCentroid(room.boundary.outer);
+            {displayRooms.filter((room) => {
+              const authored = room.source === 'manual'
+                || room.isBoundaryOverride === true
+                || ['ifc-wall-loop', 'ifc-area-region', 'ifc-boundary-edit'].includes(room.metadata?.authoringMode);
+              return authored || showExistingRooms || room.id === selectedRoomId;
+            }).map((room) => {
+              const authored = room.source === 'manual'
+                || room.isBoundaryOverride === true
+                || ['ifc-wall-loop', 'ifc-area-region', 'ifc-boundary-edit'].includes(room.metadata?.authoringMode);
+              const points = getRoomBoundaryDraftPoints(room, roomBoundaryDraft);
+              const centroid = getPolygonCentroid(points);
               const selected = room.id === selectedRoomId;
-              return <g key={`manual-room-${room.id}`}>
-                <path d={pathFromPoints(room.boundary.outer, true)} fill={selected ? '#fb923c' : '#f97316'} fillOpacity={selected ? 0.24 : 0.12} stroke={selected ? '#ea580c' : '#c2410c'} strokeWidth={selected ? '0.055' : '0.025'} vectorEffect="non-scaling-stroke" />
-                <text x={centroid.x} y={centroid.z} textAnchor="middle" fontSize="0.16" fontWeight="700" fill="#9a3412" stroke="#fff" strokeWidth="0.05" paintOrder="stroke">{room.name}</text>
+              const editing = selected && roomBoundaryEditMode && tool === 'select';
+              const fill = selected ? '#fb923c' : authored ? '#f97316' : 'none';
+              const fillOpacity = selected ? 0.28 : authored ? 0.13 : 0;
+              const stroke = selected ? '#ea580c' : authored ? '#c2410c' : '#0ea5e9';
+              return <g key={`room-overlay-${room.id}`}>
+                <path
+                  d={pathFromPoints(points, true)}
+                  fill={fill}
+                  fillOpacity={fillOpacity}
+                  stroke={stroke}
+                  strokeWidth={selected ? '0.06' : authored ? '0.03' : '0.035'}
+                  strokeDasharray={!authored && !selected ? '0.14 0.1' : undefined}
+                  vectorEffect="non-scaling-stroke"
+                  pointerEvents="none"
+                />
+                <text x={centroid.x} y={centroid.z} textAnchor="middle" fontSize="0.16" fontWeight="700" fill={selected || authored ? '#9a3412' : '#0369a1'} stroke="#fff" strokeWidth="0.05" paintOrder="stroke" pointerEvents="none">{room.name}</text>
+                {editing && points.map((point, index) => {
+                  const next = points[(index + 1) % points.length];
+                  const midpoint = { x: (point.x + next.x) / 2, z: (point.z + next.z) / 2 };
+                  return <g key={`room-edit-handle-${room.id}-${index}`}>
+                    <circle cx={midpoint.x} cy={midpoint.z} r="0.105" fill="#fff" stroke="#ea580c" strokeWidth="0.04" vectorEffect="non-scaling-stroke" className="cursor-pointer" onClick={(event) => { event.stopPropagation(); insertRoomBoundaryVertex(index); }}>
+                      <title>Add a boundary point</title>
+                    </circle>
+                    <text x={midpoint.x} y={midpoint.z + 0.035} textAnchor="middle" fontSize="0.13" fontWeight="700" fill="#c2410c" pointerEvents="none">+</text>
+                    <circle cx={point.x} cy={point.z} r="0.135" fill={selectedBoundaryPointIndex === index ? '#ea580c' : '#fff'} stroke="#c2410c" strokeWidth="0.045" vectorEffect="non-scaling-stroke" className="cursor-grab" onPointerDown={(event) => beginRoomBoundaryVertexDrag(event, room, index)}>
+                      <title>Drag to expand or reshape the room</title>
+                    </circle>
+                  </g>;
+                })}
               </g>;
             })}
             {derivedFaces.map((face) => {
@@ -1286,6 +1482,51 @@ export function ParametricFloorPlanEditor({
             </g>}
             {measureResult && <g pointerEvents="none"><path d={pathFromPoints([measureResult.start, measureResult.end])} stroke="#0f766e" strokeWidth="0.05" vectorEffect="non-scaling-stroke" /><circle cx={measureResult.start.x} cy={measureResult.start.z} r="0.07" fill="#0f766e" /><circle cx={measureResult.end.x} cy={measureResult.end.z} r="0.07" fill="#0f766e" /><text x={(measureResult.start.x + measureResult.end.x) / 2} y={(measureResult.start.z + measureResult.end.z) / 2 - 0.16} textAnchor="middle" fontSize="0.16" fill="#115e59" stroke="#fff" strokeWidth="0.05" paintOrder="stroke">{toDimension(measureResult.distance)} {dimensionUnit}</text></g>}
           </svg>
+          {tool === 'defineRoom' && roomPromptMode && wallRoomPreview?.boundary && (
+            <div className="absolute inset-0 z-40 flex items-center justify-center bg-slate-950/35 p-4 backdrop-blur-[2px]" role="presentation">
+              <section
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="room-boundary-prompt-title"
+                className={`w-full max-w-[390px] rounded-2xl border p-5 shadow-2xl ${dark ? 'border-slate-700 bg-slate-950 text-slate-100' : 'border-slate-200 bg-white text-slate-900'}`}
+                onClick={(event) => event.stopPropagation()}
+              >
+                {roomPromptMode === 'decision' ? <>
+                  <div className="mb-3 flex items-center gap-3">
+                    <span className="flex h-10 w-10 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-400"><Grid3X3 size={20}/></span>
+                    <div>
+                      <h3 id="room-boundary-prompt-title" className="text-sm font-bold">Room boundary detected</h3>
+                      <p className={`mt-0.5 text-[10px] ${muted}`}>{wallRoomPreview.diagnostics.wallRunCount} wall runs · {wallRoomPreview.diagnostics.selectedSegmentCount} IFC pieces</p>
+                    </div>
+                  </div>
+                  <div className={`rounded-xl border p-3 ${dark ? 'border-emerald-500/30 bg-emerald-500/10' : 'border-emerald-200 bg-emerald-50'}`}>
+                    <div className="text-2xl font-bold tabular-nums">{wallRoomPreview.areaM2.toFixed(2)} m²</div>
+                    <p className={`mt-1 text-[10px] leading-4 ${muted}`}>The green preview forms a closed room outline. What would you like to do next?</p>
+                  </div>
+                  <div className="mt-4 grid grid-cols-2 gap-2">
+                    <button type="button" className="rounded-xl bg-orange-500 px-3 py-3 text-xs font-bold text-white hover:bg-orange-600" onClick={() => { setRoomPromptMode('name'); setError(''); }}>Name this room</button>
+                    <button type="button" className={`${button} px-3 py-3`} onClick={() => { roomPromptSignatureRef.current = roomBoundarySignature; setRoomPromptMode(null); setStatus('Boundary preview kept. Continue selecting wall segments; the popup will return when a new valid loop is detected.'); }}>Continue selecting walls</button>
+                  </div>
+                  <button type="button" className={`mt-2 w-full rounded-lg px-3 py-2 text-[10px] ${muted}`} onClick={() => { setRoomPromptMode(null); setSelectedIfcRoomWallIds([]); roomPromptSignatureRef.current = ''; setStatus('Room boundary selection cancelled.'); }}>Start over</button>
+                </> : <>
+                  <div className="mb-3 flex items-center justify-between gap-3">
+                    <div>
+                      <h3 id="room-boundary-prompt-title" className="text-sm font-bold">Name this room region</h3>
+                      <p className={`mt-0.5 text-[10px] ${muted}`}>The saved outline will be used by the floor map and ceiling designer.</p>
+                    </div>
+                    <span className="rounded-lg bg-emerald-500/15 px-2 py-1 text-[10px] font-bold text-emerald-400">{wallRoomPreview.areaM2.toFixed(2)} m²</span>
+                  </div>
+                  <label className={`block text-[10px] font-semibold ${muted}`}>Room name<input autoFocus className={`${field} mt-1`} placeholder="e.g. Master Bedroom" value={roomDraft.name} maxLength={120} onChange={(event) => setRoomDraft((old) => ({ ...old, name: event.target.value }))} /></label>
+                  <label className={`mt-3 block text-[10px] font-semibold ${muted}`}>Room type<select className={`${field} mt-1`} value={roomDraft.type} onChange={(event) => setRoomDraft((old) => ({ ...old, type: event.target.value }))}>{ROOM_TYPES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+                  {error && <p className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[10px] text-rose-400">{error}</p>}
+                  <div className="mt-4 grid grid-cols-2 gap-2">
+                    <button type="button" className={`${button} px-3 py-2.5`} onClick={() => { setRoomPromptMode('decision'); setError(''); }}>Back</button>
+                    <button type="button" disabled={!roomDraft.name.trim()} className="rounded-xl bg-orange-500 px-3 py-2.5 text-xs font-bold text-white hover:bg-orange-600 disabled:cursor-not-allowed disabled:opacity-40" onClick={finishIfcWallRoom}>Create named room</button>
+                  </div>
+                </>}
+              </section>
+            </div>
+          )}
           <div className="absolute bottom-[62px] left-1/2 z-20 -translate-x-1/2"><EditorViewSwitcher mode="2d" onChange={(mode) => { if (mode === '3d') onSwitchTo3D?.(); }} isDarkMode={false} /></div>
           <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-300 bg-white/95 px-3 py-2 text-[11px] text-slate-700 shadow-lg">
             <span>{status}</span><span className="font-semibold">{isIfcReady && ifcReferenceVisible ? 'IFC underlay + parametric authoring model' : `Parametric plan · ${dimensionUnit}`}</span>
@@ -1297,55 +1538,38 @@ export function ParametricFloorPlanEditor({
           <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
             {tool === 'defineRoom' && <section className={`space-y-3 rounded-xl border p-3 ${dark ? 'border-orange-500/40 bg-orange-500/5' : 'border-orange-200 bg-orange-50'}`}>
               <div className="flex items-center justify-between gap-2">
-                <strong className="text-xs">Name this room</strong>
-                <span className={`rounded-full px-2 py-1 text-[10px] font-bold ${wallRoomPreview?.boundary ? 'bg-emerald-500/15 text-emerald-400' : 'bg-slate-500/15 text-slate-300'}`}>{selectedIfcRoomWallIds.length} pieces selected</span>
+                <strong className="text-xs">Room boundary selection</strong>
+                <span className={`rounded-full px-2 py-1 text-[10px] font-bold ${wallRoomPreview?.boundary ? 'bg-emerald-500/15 text-emerald-400' : 'bg-slate-500/15 text-slate-400'}`}>{selectedIfcRoomWallIds.length} wall pieces</span>
               </div>
-              <p className={`text-[10px] leading-4 ${muted}`}>Select the wall pieces around one room. Split IFC sections and doorway gaps are grouped. Next, click a point inside the green preview so the floor map and ceiling workflow know which room you intended.</p>
-
-              <div className={`rounded-lg border p-2.5 text-[10px] leading-4 shadow-sm ${wallRoomPreview?.boundary && roomInteriorPoint ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200' : dark ? 'border-amber-500/30 bg-slate-900 text-amber-200' : 'border-amber-200 bg-white text-amber-800'}`}>
+              <p className={`text-[10px] leading-4 ${muted}`}>Select wall fragments around one room. Split sections and door gaps along the same wall are grouped automatically. When the loop turns green, a popup lets you name it or keep selecting.</p>
+              <div className={`rounded-lg border p-2.5 text-[10px] leading-4 ${wallRoomPreview?.boundary ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200' : dark ? 'border-amber-500/30 bg-slate-900 text-amber-200' : 'border-amber-200 bg-white text-amber-800'}`}>
                 <div className="flex items-center justify-between gap-2">
-                  <strong>{!wallRoomPreview?.boundary ? 'Boundary needs attention' : roomInteriorPoint ? 'Room boundary confirmed' : 'Boundary ready · choose its interior'}</strong>
+                  <strong>{wallRoomPreview?.boundary ? 'Closed room boundary detected' : 'Boundary not complete'}</strong>
                   <span className="shrink-0">{wallRoomPreview?.diagnostics?.wallRunCount || 0} wall runs</span>
                 </div>
                 {wallRoomPreview?.boundary
-                  ? <p className="mt-1">{wallRoomPreview.areaM2.toFixed(2)} m² · {wallRoomPreview.diagnostics.selectedSegmentCount} IFC pieces. {roomInteriorPoint ? 'Interior anchor recorded.' : 'Choose an interior point before creating the room.'} {wallRoomPreview.diagnostics.maxCornerExtension > 0.05 ? `Corners inferred across up to ${wallRoomPreview.diagnostics.maxCornerExtension.toFixed(2)} m.` : ''}</p>
-                  : <p className="mt-1">{wallRoomPreview?.error || 'Select at least three wall pieces. Collinear fragments and door gaps are combined into wall runs.'}</p>}
+                  ? <p className="mt-1">{wallRoomPreview.areaM2.toFixed(2)} m² · {wallRoomPreview.diagnostics.selectedSegmentCount} IFC pieces grouped into {wallRoomPreview.diagnostics.wallRunCount} runs. A room naming popup is available over the canvas.</p>
+                  : <p className="mt-1">{wallRoomPreview?.error || 'Select at least three wall pieces. The preview turns green when one closed boundary is found.'}</p>}
               </div>
-
-              {wallRoomPreview?.boundary && <div className={`space-y-2 rounded-lg border p-2.5 ${dark ? 'border-slate-700 bg-slate-900/70' : 'border-slate-200 bg-white'}`}>
-                <div className="text-[10px] font-bold">1. Confirm the intended room</div>
-                <p className={`text-[10px] leading-4 ${muted}`}>{roomInteriorPoint ? 'Interior point selected. Pick again to change it.' : 'Click inside the highlighted room boundary, away from the walls. This anchors the region to its containing IFC room when one exists.'}</p>
-                <button type="button" className={`w-full ${isPickingRoomInteriorPoint ? 'rounded-lg bg-cyan-600 px-3 py-2.5 text-xs font-bold text-white' : button}`} onClick={() => { setRoomInteriorPoint(null); setIsPickingRoomInteriorPoint(true); setError(''); setStatus('Click inside the green room preview to confirm the room interior.'); }}>
-                  {isPickingRoomInteriorPoint ? 'Click inside the room…' : roomInteriorPoint ? 'Pick interior point again' : 'Pick a point inside this room'}
-                </button>
-                {roomInteriorPoint && <p className="text-[10px] text-emerald-400">Point: {roomInteriorPoint.x.toFixed(2)}, {roomInteriorPoint.z.toFixed(2)} · {findDetectedRoomByInteriorPoint(roomInteriorPoint, detectedRooms, levelId)?.label || findDetectedRoomByInteriorPoint(roomInteriorPoint, detectedRooms, levelId)?.semanticSpace?.name || 'Independent 2D room region'}</p>}
-              </div>}
-
-              <div className="text-[10px] font-bold">2. Name the room</div>
-              <label className={`block text-[10px] font-semibold ${muted}`}>Room name<input autoFocus={false} className={`${field} mt-1`} placeholder="e.g. Living room, Bedroom 2" value={roomDraft.name} maxLength={120} onChange={(event) => setRoomDraft((old) => ({ ...old, name: event.target.value }))} /></label>
-              <label className={`block text-[10px] font-semibold ${muted}`}>Room type<select className={`${field} mt-1`} value={roomDraft.type} onChange={(event) => setRoomDraft((old) => ({ ...old, type: event.target.value }))}>{ROOM_TYPES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-              <button type="button" disabled={!wallRoomPreview?.boundary || !roomInteriorPoint || !roomDraft.name.trim()} className="w-full rounded-lg bg-orange-500 px-3 py-2.5 text-xs font-bold text-white disabled:cursor-not-allowed disabled:opacity-40" onClick={finishIfcWallRoom}>Create named room</button>
-              <button type="button" className={`${button} w-full`} onClick={() => { setSelectedIfcRoomWallIds([]); setRoomInteriorPoint(null); setIsPickingRoomInteriorPoint(false); setError(''); setStatus('Wall selection cleared. Select the wall pieces around one room.'); }}>Clear selected walls</button>
-
-              {(wallRoomPreview?.diagnostics?.wallRuns || []).length > 0 && <details className={`rounded-lg border p-2 ${dark ? 'border-slate-700 bg-slate-900/70' : 'border-slate-200 bg-white'}`}>
-                <summary className={`cursor-pointer text-[10px] font-semibold ${muted}`}>Grouped wall runs ({wallRoomPreview.diagnostics.wallRunCount}) · review/remove a complete run</summary>
+              {(wallRoomPreview?.diagnostics?.wallRuns || []).length > 0 && <details open className={`rounded-lg border p-2 ${dark ? 'border-slate-700 bg-slate-900/70' : 'border-slate-200 bg-white'}`}>
+                <summary className={`cursor-pointer text-[10px] font-semibold ${muted}`}>Grouped wall runs ({wallRoomPreview.diagnostics.wallRunCount}) · remove a complete run</summary>
                 <div className="mt-2 space-y-1.5">
                   {wallRoomPreview.diagnostics.wallRuns.map((run, index) => <div key={`${run.name}-${index}`} className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-[10px] ${dark ? 'bg-slate-950 text-slate-300' : 'bg-slate-50 text-slate-700'}`}>
                     <span className="min-w-0 flex-1"><span className="font-bold text-orange-400">{index + 1}.</span> {run.name}<span className={`ml-1 ${muted}`}>{run.fragmentCount} piece{run.fragmentCount === 1 ? '' : 's'} · {run.length.toFixed(2)} m</span></span>
-                    <button type="button" className="shrink-0 text-slate-400 hover:text-rose-400" onClick={() => { setSelectedIfcRoomWallIds((previous) => previous.filter((id) => !(run.wallGlobalIds || []).includes(id))); setRoomInteriorPoint(null); setIsPickingRoomInteriorPoint(false); }} aria-label={`Remove ${run.name} from this room`}>Remove</button>
+                    <button type="button" className="shrink-0 text-slate-400 hover:text-rose-400" onClick={() => setSelectedIfcRoomWallIds((previous) => previous.filter((id) => !(run.wallGlobalIds || []).includes(id)))} aria-label={`Remove ${run.name} from this room`}>Remove</button>
                   </div>)}
                 </div>
               </details>}
-
               {selectedIfcRoomWallIds.length > 0 && <details className={`rounded-lg border p-2 ${dark ? 'border-slate-700 bg-slate-900/70' : 'border-slate-200 bg-white'}`}>
                 <summary className={`cursor-pointer text-[10px] font-semibold ${muted}`}>Selected IFC pieces ({selectedIfcRoomWallIds.length}) · remove individual pieces</summary>
                 <div className="mt-2 max-h-36 space-y-1 overflow-y-auto">
                   {selectedIfcRoomWallIds.map((id, index) => {
                     const wall = roomDefinitionWallSections.find((section) => String(section.globalId) === id);
-                    return <div key={id} className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-[10px] ${dark ? 'bg-slate-950 text-slate-300' : 'bg-slate-50 text-slate-700'}`}><span className="font-bold text-orange-400">{index + 1}.</span><span className="min-w-0 flex-1 truncate">{wall?.name || wall?.ifcType || id}</span><button type="button" className="text-slate-400 hover:text-rose-400" onClick={() => { setSelectedIfcRoomWallIds((previous) => previous.filter((item) => item !== id)); setRoomInteriorPoint(null); setIsPickingRoomInteriorPoint(false); }} aria-label={`Remove ${wall?.name || 'selected wall'}`}>Remove</button></div>;
+                    return <div key={id} className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-[10px] ${dark ? 'bg-slate-950 text-slate-300' : 'bg-slate-50 text-slate-700'}`}><span className="font-bold text-orange-400">{index + 1}.</span><span className="min-w-0 flex-1 truncate">{wall?.name || wall?.ifcType || id}</span><button type="button" className="text-slate-400 hover:text-rose-400" onClick={() => setSelectedIfcRoomWallIds((previous) => previous.filter((item) => item !== id))} aria-label={`Remove ${wall?.name || 'selected wall'}`}>Remove</button></div>;
                   })}
                 </div>
               </details>}
+              <button type="button" className={`${button} w-full`} onClick={() => { setSelectedIfcRoomWallIds([]); setRoomPromptMode(null); roomPromptSignatureRef.current = ''; setError(''); setStatus('Wall selection cleared. Select the wall pieces around one room.'); }}>Clear selected walls</button>
             </section>}
             {selectedOpening && <>
               <label className={`block text-[10px] ${muted}`}>Opening type<div className={`${field} mt-1 capitalize`}>{selectedOpening.kind}</div></label>
@@ -1411,8 +1635,30 @@ export function ParametricFloorPlanEditor({
             {selectedRoom && !selectedWall && !selectedOpening && <>
               <label className={`block text-[10px] ${muted}`}>Room name<input className={`${field} mt-1`} value={selectedRoom.name} maxLength={120} onChange={(event) => updateSelectedRoom({ name: event.target.value })} /></label>
               <label className={`block text-[10px] ${muted}`}>Room type<select className={`${field} mt-1`} value={ROOM_TYPES.some(([value]) => value === selectedRoom.type) ? selectedRoom.type : 'customized'} onChange={(event) => updateSelectedRoom({ type: event.target.value })}>{ROOM_TYPES.map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
-              <div className={`rounded-lg border p-3 ${dark ? 'border-slate-700 bg-slate-900' : 'border-slate-200 bg-slate-50'}`}><div className={`text-[10px] ${muted}`}>Room area</div><div className="mt-1 text-lg font-bold tabular-nums">{polygonArea(selectedRoom.boundary.outer).toFixed(2)} m²</div><div className={`mt-1 text-[10px] ${muted}`}>Derived from the connected wall network</div></div>
-              <button type="button" className={`${button} w-full`} onClick={() => setToolMode('splitArea')}>Split this room area</button>
+              <div className={`rounded-lg border p-3 ${dark ? 'border-slate-700 bg-slate-900' : 'border-slate-200 bg-slate-50'}`}><div className={`text-[10px] ${muted}`}>Room area</div><div className="mt-1 text-lg font-bold tabular-nums">{polygonArea(selectedRoomBoundaryPoints).toFixed(2)} m²</div><div className={`mt-1 text-[10px] ${muted}`}>This saved 2D outline drives the floor map and ceiling footprint.</div></div>
+              <button type="button" className={`${roomBoundaryEditMode ? activeButton : button} w-full`} onClick={() => {
+                if (roomBoundaryEditMode) {
+                  setRoomBoundaryEditMode(false);
+                  setRoomBoundaryDraft(null);
+                  setSelectedBoundaryPointIndex(null);
+                  setStatus('Room boundary editing finished. The updated outline is saved.');
+                } else {
+                  setRoomBoundaryEditMode(true);
+                  setRoomBoundaryDraft({ roomId: selectedRoom.id, points: selectedRoom.boundary.outer.map((point) => ({ ...point })) });
+                  setSelectedBoundaryPointIndex(null);
+                  setTool('select');
+                  setStatus('Drag orange vertices to expand or reshape this room. Click a + handle to add a point along an edge.');
+                  setError('');
+                }
+              }}>{roomBoundaryEditMode ? 'Done editing boundary' : 'Edit / expand boundary'}</button>
+              {roomBoundaryEditMode && <div className={`space-y-2 rounded-lg border p-3 ${dark ? 'border-orange-500/30 bg-orange-500/5' : 'border-orange-200 bg-orange-50'}`}>
+                <p className={`text-[10px] leading-4 ${muted}`}>Drag orange points to move corners. Click a white + handle on an edge to add a new point, then drag it to follow a wall jog or widen the room.</p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button type="button" className={button} disabled={selectedBoundaryPointIndex == null || selectedRoomBoundaryPoints.length <= 3} onClick={removeSelectedRoomBoundaryVertex}>Remove selected point</button>
+                  <button type="button" className={button} onClick={() => { setRoomBoundaryEditMode(false); setRoomBoundaryDraft(null); setSelectedBoundaryPointIndex(null); }}>Done</button>
+                </div>
+              </div>}
+              <button type="button" className={`${button} w-full`} onClick={() => { setRoomBoundaryEditMode(false); setRoomBoundaryDraft(null); setToolMode('splitArea'); }}>Split this room area</button>
             </>}
             {!selectedWall && !selectedOpening && !selectedRoom && !selectedIfcWallSection && tool !== 'area' && tool !== 'defineRoom' && <div className={`rounded-xl border p-3 text-xs leading-5 ${dark ? 'border-slate-800 bg-slate-900/70 text-slate-400' : 'border-slate-200 bg-slate-50 text-slate-600'}`}><strong className="mb-1 block text-slate-200">Parametric workflow</strong>Choose Straight wall, Rectangular room, or Arc wall. Select a wall to edit its position, thickness, height and type. Door/window tools create hosted openings in the selected authored wall.</div>}
             {error && <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-300">{error}</div>}

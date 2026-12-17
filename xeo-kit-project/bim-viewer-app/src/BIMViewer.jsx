@@ -32,7 +32,7 @@ import { isRoomDiagnosticHelper } from './engine/RoomVisibilityController.js';
 import { getEditorChromeInsets } from './components/editorChromeLayout.mjs';
 import { getGLBPlacementTarget, getGLBRotation, getGLBScale, isGLBModel } from './engine/assets/GLBAssetTransform.js';
 import { buildBatchAlignment, buildBatchDistribution, buildBatchRotationY, buildBatchTranslation, buildBatchUniformScale } from './engine/assets/batchTransformOperations.mjs';
-import { normalizeSketchDocument } from './utils/sketchDocument.mjs';
+import { createSketchDocumentFromDetectedRooms, normalizeSketchDocument } from './utils/sketchDocument.mjs';
 import { buildRoomNavigationModel } from './utils/roomNavigationModel.mjs';
 
 const doorIntrinsicBoundsCache = new Map();
@@ -340,6 +340,35 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     void loadRoomAnalysis();
   }, [file, jobId, projectState, roomAnalysisState.status, loadRoomAnalysis, projectStateHydratedRef]);
 
+  // The sketch document is the canonical editable room registry for the whole
+  // product, not something that only exists after the user opens the 2D editor.
+  // Seed imported IFC room records as soon as room analysis is ready so the 3D
+  // navigator, room properties and ceiling designer all consume the same saved
+  // polygons. The seeder preserves user boundary overrides and is idempotent.
+  useEffect(() => {
+    if (!file || !jobId || roomAnalysisState.status !== 'ready' || !projectStateHydratedRef.current) return;
+    const current = normalizeSketchDocument(projectState.sketchDocument);
+    const seeded = createSketchDocumentFromDetectedRooms(
+      roomAnalysisState.rooms,
+      roomAnalysisState.levels,
+      current,
+      projectState.roomProperties || {},
+    );
+    if (JSON.stringify(seeded) !== JSON.stringify(current)) {
+      setSketchDocument(seeded, { history: false, syncRoomProperties: true });
+    }
+  }, [
+    file,
+    jobId,
+    roomAnalysisState.status,
+    roomAnalysisState.rooms,
+    roomAnalysisState.levels,
+    projectState.sketchDocument,
+    projectState.roomProperties,
+    projectStateHydratedRef,
+    setSketchDocument,
+  ]);
+
   const roomNavigationModel = useMemo(() => buildRoomNavigationModel({
     detectedRooms: roomAnalysisState.rooms,
     sketchDocument: projectState.sketchDocument,
@@ -347,10 +376,30 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     roomProperties: projectState.roomProperties || {},
   }), [roomAnalysisState.rooms, roomAnalysisState.levels, projectState.sketchDocument, projectState.roomProperties]);
   const ceilingAuthoredRooms = useMemo(() => roomNavigationModel.rooms.filter((room) => (
-    ['ifc-wall-loop', 'ifc-area-region'].includes(room?.metadata?.authoringMode)
+    (room?.source === 'manual'
+      || room?.source === '2d-authored'
+      || room?.isBoundaryOverride === true
+      || room?.navigationSource === '2d-authored'
+      || room?.navigationSource === 'ifc-boundary-override'
+      || ['ifc-wall-loop', 'ifc-area-region', 'ifc-boundary-edit'].includes(room?.metadata?.authoringMode))
     && Array.isArray(room?.boundary?.outer)
     && room.boundary.outer.length >= 3
   )), [roomNavigationModel.rooms]);
+  // The ceiling renderer must validate against the same canonical room list
+  // displayed by RoomMapNavigator, including saved 2D boundary overrides.
+  // Passing only the raw IFC analysis makes a valid authored ceiling look stale
+  // because its boundary fingerprint differs from the original detector room.
+  const roomRegistryForCeilings = useMemo(() => (
+    roomAnalysisState.status === 'ready' && roomAnalysisState.analysis
+      ? {
+        ...roomAnalysisState.analysis,
+        rooms: roomNavigationModel.rooms.map((room) => ({
+          ...room,
+          geometry: { ...(room.geometry || {}), boundary: room.boundary },
+        })),
+      }
+      : null
+  ), [roomAnalysisState.status, roomAnalysisState.analysis, roomNavigationModel.rooms]);
 
   const applySavedWallFinishToPreview = async (sourceWallGlobalId, previewModelId) => {
     const existingWallMaterial = projectStateRef.current?.materials?.[sourceWallGlobalId];
@@ -807,10 +856,10 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   useEffect(() => {
     if (roomAnalysisState.status !== 'ready' || engineState.isLoading || !roomAnalysisState.analysis) return;
     const ceilings = projectState.ceilingDesigns || projectState.ceilings || [];
-    syncRoomCeilingsActionRef.current?.(ceilings, roomAnalysisState.analysis).catch((error) => {
+    syncRoomCeilingsActionRef.current?.(ceilings, roomRegistryForCeilings).catch((error) => {
       console.error('[BIMViewer] Could not validate saved ceilings against the current room registry:', error);
     });
-  }, [roomAnalysisState.status, roomAnalysisState.analysis, engineState.isLoading, projectState.ceilingDesigns, projectState.ceilings]);
+  }, [roomAnalysisState.status, roomRegistryForCeilings, engineState.isLoading, projectState.ceilingDesigns, projectState.ceilings]);
 
   const selectRoomInEditor = useCallback((room, { focus = true, viewPreset = 'auto', eyeHeight = 1.55, cameraMode = 'focus' } = {}) => {
     if (!room) return;
@@ -1514,17 +1563,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   })();
   const selectedIsLightFixture = selectedFurnitureItem?.isLightFixture === true || selectedFurnitureItem?.assetCategory === 'lighting';
   const designedCeilings = projectState.ceilingDesigns || projectState.ceilings || [];
-  const currentRoomRegistry = roomAnalysisState.status === 'ready' && roomAnalysisState.analysis
-    ? {
-      ...roomAnalysisState.analysis,
-      // Validate ceiling designs against the same user-authored boundaries
-      // shown in the 3D floor map, not only the original detector registry.
-      rooms: roomNavigationModel.rooms.map((room) => ({
-        ...room,
-        geometry: { ...(room.geometry || {}), boundary: room.boundary },
-      })),
-    }
-    : null;
+  const currentRoomRegistry = roomRegistryForCeilings;
   const renderableDesignedCeilings = filterRenderableCeilingDesigns(designedCeilings, currentRoomRegistry);
 
   const handleToggleSelectedLight = () => {
@@ -1546,10 +1585,25 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     setAssetLightIntensity(engineState.selectedAssetId, intensity, temperature);
   };
 
-  const handleApplyRoomCeilings = (ceilings) => {
+  const handleApplyRoomCeilings = async (ceilings, created = []) => {
+    if (!Array.isArray(ceilings) || !Array.isArray(created)) {
+      throw new Error('The ceiling designer returned an invalid room-ceiling update.');
+    }
+    if (!currentRoomRegistry?.sourceFingerprint || !Array.isArray(currentRoomRegistry.rooms)) {
+      throw new Error('The canonical room registry is not ready. Re-analyse the IFC before applying ceilings.');
+    }
+
+    // Await actual mesh creation/registration before closing the modal and
+    // clearing its preview. Saving ceiling JSON alone is not proof that the
+    // 3D renderer accepted the room boundary.
+    const syncedCount = await engineActions.syncRoomCeilings?.(ceilings, currentRoomRegistry);
+    if (!Number.isFinite(Number(syncedCount))) {
+      throw new Error('The 3D ceiling controller did not confirm that the room ceilings were registered.');
+    }
     setRoomCeilingDesigns(ceilings);
     engineActions.clearRoomCeilingPreview?.();
-    setToastMessage(`Created ${ceilings.length} room ceiling${ceilings.length === 1 ? '' : 's'}.`);
+    const createdCount = created.length || ceilings.length;
+    setToastMessage(`Created ${createdCount} room ceiling${createdCount === 1 ? '' : 's'}.`);
     setTimeout(() => setToastMessage(null), 2200);
   };
 

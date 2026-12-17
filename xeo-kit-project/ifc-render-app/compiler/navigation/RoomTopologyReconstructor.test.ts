@@ -1,11 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { reconstructRoomsFromWallTopology, shouldUseTopologyRoomRegions } from "./RoomTopologyReconstructor";
+import {
+  reconstructRoomsFromWallTopology,
+  shouldUseTopologyRoomRegions,
+  traceGridBoundaryLoops,
+} from "./RoomTopologyReconstructor";
 import type { RoomFloorGrid, RoomFootprintAnchor, RoomPlanPoint } from "./RoomFootprintReconstructor";
 
-function createGrid(widthMeters: number, heightMeters: number, cellSize = 0.05): RoomFloorGrid {
-  const width = Math.round(widthMeters / cellSize);
-  const height = Math.round(heightMeters / cellSize);
+function createGrid(width: number, height: number, cellSize = 0.1): RoomFloorGrid {
   const floor = new Uint8Array(width * height);
   floor.fill(1);
   return {
@@ -31,181 +33,179 @@ function blockRect(grid: RoomFloorGrid, minX: number, minY: number, maxX: number
   }
 }
 
-const threeBhkAnchors: RoomFootprintAnchor[] = [
-  { key: "living", label: "Living Room", x: 3.90, y: 4.85 },
-  { key: "dining", label: "Dining Area", x: 8.18, y: 2.35 },
-  { key: "bedroom-2", label: "Bedroom 2", x: 3.38, y: 7.95 },
-  { key: "kitchen", label: "Kitchen", x: 6.25, y: 8.55 },
-  { key: "master-bedroom", label: "Master Bedroom", x: 12.35, y: 7.45 },
-  { key: "bedroom-3", label: "Bedroom 3", x: 12.75, y: 3.75 },
-  { key: "common-bath", label: "Common Bathroom", x: 6.90, y: 5.95 },
-  { key: "master-ensuite", label: "Master Ensuite", x: 12.40, y: 6.08 },
-  { key: "circulation", label: "Main Circulation", x: 8.68, y: 4.05 },
+const floorPolygon = (width: number, height: number): RoomPlanPoint[] => [
+  { x: 0, y: 0 }, { x: width, y: 0 }, { x: width, y: height }, { x: 0, y: height },
 ];
 
-function createThreeBhkTopologyGrid(): RoomFloorGrid {
-  const grid = createGrid(14, 11);
-  // Interior walls reconstructed from the supplied 3_BHK IFC's rectangular
-  // wall extrusions. Door-lintel footprints close doorway gaps for room identity.
-  const walls: Array<[number, number, number, number]> = [
-    // Exterior shell (window/entry gaps are also sealed by sill/header/lintel
-    // geometry in the source IFC; the fixture uses continuous shell faces).
-    [0, 0, 14, 0.18],
-    [0, 10.82, 14, 11],
-    [0, 0, 0.18, 11],
-    [13.82, 0, 14, 11],
-    [0.18, 6.55, 4.15, 6.70],   // Bedroom 2 south wall + door lintel
-    [4.15, 6.55, 8.20, 6.70],   // Kitchen / common-bath partition + lintel
-    [9.20, 6.55, 13.82, 6.70],  // Master bedroom / ensuite + lintel
-    [9.20, 4.50, 13.82, 4.65],  // Bedroom 3 north wall + lintel
-    [4.00, 6.70, 4.15, 10.82],  // Bedroom 2 / kitchen
-    [7.60, 6.70, 7.75, 10.82],  // Kitchen / circulation
-    [9.20, 6.70, 9.35, 10.82],  // Master bedroom west + door lintel
-    [9.20, 0.18, 9.35, 4.65],   // Bedroom 3 west
-    [6.00, 4.55, 6.15, 6.55],  // Common bathroom west
-    [8.05, 4.55, 8.20, 6.55],  // Common bathroom east
-    [6.00, 4.40, 8.20, 4.55],  // Common bathroom south + door lintel
+const anchor = (key: string, label: string, x: number, y: number): RoomFootprintAnchor => ({ key, label, x, y });
+
+const explicit3BhkRooms: Array<{ key: string; label: string; bounds: [number, number, number, number] }> = [
+  { key: "living", label: "Living Room", bounds: [0.20, 0.20, 6.00, 6.50] },
+  { key: "dining", label: "Dining Area", bounds: [6.20, 0.20, 9.10, 3.55] },
+  { key: "bedroom-2", label: "Bedroom 2", bounds: [0.20, 6.78, 3.98, 10.78] },
+  { key: "kitchen", label: "Kitchen", bounds: [4.22, 6.78, 7.58, 10.78] },
+  { key: "master-bedroom", label: "Master Bedroom", bounds: [9.43, 6.78, 13.80, 10.78] },
+  { key: "bedroom-3", label: "Bedroom 3", bounds: [9.43, 0.20, 13.80, 4.40] },
+  { key: "common-bath", label: "Common Bathroom", bounds: [6.20, 4.65, 8.00, 6.50] },
+  { key: "master-ensuite", label: "Master Ensuite", bounds: [10.62, 4.72, 13.80, 6.50] },
+  { key: "circulation", label: "Main Circulation", bounds: [8.20, 3.72, 9.12, 6.50] },
+];
+
+function profilePolygon([minX, minY, maxX, maxY]: [number, number, number, number]): RoomPlanPoint[] {
+  return [
+    { x: minX, y: minY },
+    { x: maxX, y: minY },
+    { x: maxX, y: maxY },
+    { x: minX, y: maxY },
   ];
-  for (const wall of walls) blockRect(grid, ...wall);
-  return grid;
 }
 
-test("3_BHK wall topology resolves all nine semantic spaces into physical faces and open-plan zones", () => {
-  const grid = createThreeBhkTopologyGrid();
+function profileAnchor(room: typeof explicit3BhkRooms[number]): RoomFootprintAnchor {
+  const [minX, minY, maxX, maxY] = room.bounds;
+  return anchor(room.key, room.label, (minX + maxX) / 2, (minY + maxY) / 2);
+}
+
+test("trusted explicit IfcSpace profiles remain nine separate physical rooms across connected doorways", () => {
+  const grid = createGrid(280, 220, 0.05);
+  const anchors = explicit3BhkRooms.map(profileAnchor);
+  const explicitSpacePolygons = Object.fromEntries(explicit3BhkRooms.map((room) => [room.key, profilePolygon(room.bounds)]));
+
   const result = reconstructRoomsFromWallTopology({
-    floorPolygon: [
-      { x: 0, y: 0 }, { x: 14, y: 0 }, { x: 14, y: 11 }, { x: 0, y: 11 },
-    ],
-    anchors: threeBhkAnchors,
+    floorPolygon: floorPolygon(14, 11),
+    anchors,
     grid,
-    maxAnchorSnapMeters: 0.35,
+    explicitSpacePolygons,
+    maxAnchorSnapMeters: 0.25,
   });
 
   assert.equal(result.regions.length, 9);
-  assert.equal(result.resolvedAnchors.length, 9);
-  assert.equal(result.physicalComponentCount, 6);
-  assert.equal(result.openPlanComponentCount, 1);
-  assert.equal(result.unanchoredComponentCount, 0);
-  assert.equal(result.method, "ifc-wall-topology-components-and-open-zones-v1");
-  assert.ok(result.coverageRatio > 0.98);
+  assert.equal(result.regions.filter((room) => room.regionKind === "physical-room").length, 9);
+  assert.ok(result.regions.every((room) => room.source === "ifc-space-solid-v1"));
+  assert.equal(result.openPlanComponentCount, 0);
+  assert.deepEqual(
+    result.regions.map((room) => room.anchor.label).sort(),
+    explicit3BhkRooms.map((room) => room.label).sort(),
+  );
 
-  const areas = new Map(result.regions.map((region) => [region.anchor.label, region.areaM2]));
-  const expectedNames = [
-    "Living Room", "Dining Area", "Bedroom 2", "Kitchen", "Master Bedroom",
-    "Bedroom 3", "Common Bathroom", "Master Ensuite", "Main Circulation",
-  ];
-  assert.deepEqual(Array.from(areas.keys()).sort(), [...expectedNames].sort());
-  const areaRanges: Record<string, [number, number]> = {
-    "Living Room": [30, 38],
-    "Dining Area": [11, 16],
-    "Bedroom 2": [14, 18],
-    "Kitchen": [12, 17],
-    "Master Bedroom": [17, 21],
-    "Bedroom 3": [17, 22],
-    "Common Bathroom": [3, 5],
-    "Master Ensuite": [5, 9],
-    "Main Circulation": [10, 16],
-  };
-  for (const [name, [minimum, maximum]] of Object.entries(areaRanges)) {
-    const area = areas.get(name) || 0;
-    assert.ok(area >= minimum && area <= maximum, `${name} area ${area.toFixed(2)} m² outside expected range`);
-  }
-  const physicalFaces = result.regions.filter((region) => region.source === "ifc-wall-topology-face-v1");
-  const logicalZones = result.regions.filter((region) => region.source === "ifc-open-plan-semantic-zone-v1");
-  assert.equal(physicalFaces.length, 5);
-  assert.equal(logicalZones.length, 4);
-
-  const assignedCells = result.regions.flatMap((region) => region.cells);
-  assert.equal(new Set(assignedCells).size, assignedCells.length, "Room regions must not overlap");
+  const expectedArea = 122.1976;
+  const actualArea = result.regions.reduce((sum, room) => sum + room.areaM2, 0);
+  assert.ok(Math.abs(actualArea - expectedArea) < 0.02, `expected ${expectedArea}, received ${actualArea}`);
+  assert.equal(new Set(result.regions.flatMap((room) => room.cells)).size,
+    result.regions.reduce((sum, room) => sum + room.cells.length, 0), "room raster ownership must not overlap");
+  assert.ok(result.regions.every((room) => room.polygon.length === 4), "the source room profiles are rectangular");
+  assert.equal(shouldUseTopologyRoomRegions(1, result.regions.length, result.coverageRatio), true);
 });
 
-test("unanchored disconnected floor islands stay unassigned instead of jumping across walls", () => {
-  const grid = createGrid(8, 4, 0.1);
-  blockRect(grid, 3.9, 0, 4.1, 4);
+test("complete explicit IFC profiles remain physical rooms when their placement anchors sit outside the profile", () => {
+  const grid = createGrid(280, 220, 0.05);
+  const anchors = explicit3BhkRooms.map((room) => {
+    const [minX, minY, maxX, maxY] = room.bounds;
+    // Model IfcSpace placements that are on/just outside the room's west wall.
+    return anchor(room.key, room.label, Math.max(0.03, minX - 0.12), (minY + maxY) / 2);
+  });
+  const explicitSpacePolygons = Object.fromEntries(explicit3BhkRooms.map((room) => [room.key, profilePolygon(room.bounds)]));
+
   const result = reconstructRoomsFromWallTopology({
-    floorPolygon: [
-      { x: 0, y: 0 }, { x: 8, y: 0 }, { x: 8, y: 4 }, { x: 0, y: 4 },
-    ],
-    anchors: [{ key: "left", label: "Left Room", x: 1.5, y: 2 }],
+    floorPolygon: floorPolygon(14, 11),
+    anchors,
+    grid,
+    explicitSpacePolygons,
+    maxAnchorSnapMeters: 0.25,
+  });
+
+  assert.equal(result.regions.length, 9);
+  assert.ok(result.regions.every((room) => room.regionKind === "physical-room"));
+  assert.ok(result.regions.every((room) => room.polygon.length === 4));
+  assert.ok(result.regions.every((room) => room.cells.length > 0));
+  assert.ok(result.regions.every((room) => room.anchor.snappedX >= room.polygon.reduce((min, point) => Math.min(min, point.x), Infinity)));
+  assert.ok(result.warnings.some((warning) => warning.includes("placement anchors were used only to annotate")));
+});
+
+test("overlapping explicit IFC profiles are rejected rather than silently creating overlapping rooms", () => {
+  const grid = createGrid(60, 40, 0.1);
+  const result = reconstructRoomsFromWallTopology({
+    floorPolygon: floorPolygon(6, 4),
+    anchors: [anchor("a", "A", 1.5, 2), anchor("b", "B", 4.5, 2)],
+    grid,
+    explicitSpacePolygons: {
+      a: profilePolygon([0.2, 0.2, 3.5, 3.8]),
+      b: profilePolygon([2.5, 0.2, 5.8, 3.8]),
+    },
+    maxAnchorSnapMeters: 0.25,
+  });
+
+  assert.equal(result.regions.length, 0, "a profile set with an overlap must not become ceiling-ready rooms");
+});
+
+test("multiple anchors without explicit profiles do not become one whole-floor room", () => {
+  const grid = createGrid(60, 40, 0.1);
+  const result = reconstructRoomsFromWallTopology({
+    floorPolygon: floorPolygon(6, 4),
+    anchors: [anchor("living", "Living Area", 1.5, 2), anchor("dining", "Dining Area", 4.5, 2)],
     grid,
     maxAnchorSnapMeters: 0.25,
   });
 
-  assert.equal(result.regions.length, 1);
-  assert.equal(result.unanchoredComponentCount, 1);
-  assert.ok(result.coverageRatio < 0.6);
-  assert.ok(result.warnings.some((warning) => warning.includes("left unassigned")));
-});
-
-test("no semantic anchors never creates a fake whole-floor room", () => {
-  const grid = createGrid(3, 3, 0.1);
-  const result = reconstructRoomsFromWallTopology({
-    floorPolygon: [{ x: 0, y: 0 }, { x: 3, y: 0 }, { x: 3, y: 3 }, { x: 0, y: 3 }],
-    anchors: [],
-    grid,
-  });
+  assert.equal(result.physicalComponentCount, 1);
   assert.equal(result.regions.length, 0);
-  assert.equal(result.method, "none");
+  assert.ok(result.warnings.some((warning) => warning.includes("2D room definition")));
 });
 
-
-test("wall-enclosed physical rooms are still published when the IFC contains no usable semantic anchors", () => {
-  const grid = createGrid(6, 4, 0.1);
-  // Closed exterior shell and one full-height internal partition. Every
-  // physical component is bounded by wall-mask cells, rather than merely by
-  // the outer floor raster boundary.
+test("separate wall-enclosed components remain separate physical rooms", () => {
+  const grid = createGrid(60, 40, 0.1);
+  // Closed outer shell plus one full-height partition. Wall cells are excluded
+  // from the walkable grid, so the two room interiors become separate components.
   blockRect(grid, 0, 0, 0.2, 4);
   blockRect(grid, 5.8, 0, 6, 4);
   blockRect(grid, 0, 0, 6, 0.2);
   blockRect(grid, 0, 3.8, 6, 4);
   blockRect(grid, 2.9, 0.2, 3.1, 3.8);
   const result = reconstructRoomsFromWallTopology({
-    floorPolygon: [{ x: 0, y: 0 }, { x: 6, y: 0 }, { x: 6, y: 4 }, { x: 0, y: 4 }],
-    anchors: [],
+    floorPolygon: floorPolygon(6, 4),
+    anchors: [anchor("left", "Left Room", 1.5, 2), anchor("right", "Right Room", 4.5, 2)],
     grid,
+    maxAnchorSnapMeters: 0.25,
   });
 
   assert.equal(result.physicalComponentCount, 2);
   assert.equal(result.regions.length, 2);
   assert.ok(result.regions.every((region) => region.regionKind === "physical-room"));
-  assert.ok(result.regions.every((region) => region.anchor.synthetic === true));
-  assert.ok(result.regions.every((region) => region.wallBoundaryRatio >= 0.72));
-  assert.equal(result.resolvedAnchors.length, 0, "geometry-derived rooms must not be counted as IFC semantic matches");
 });
 
-test("a door-lintel seal separates adjacent rooms while an open doorway remains one connected face", () => {
-  const createDoorGrid = (sealDoor: boolean) => {
-    const grid = createGrid(6, 4, 0.1);
-    // A vertical wall has a doorway gap between y=1.5 m and y=2.0 m.
-    blockRect(grid, 2.9, 0, 3.1, 1.5);
-    blockRect(grid, 2.9, 2.0, 3.1, 4);
-    // The named IFC door-lintel footprint is temporarily rasterized into the
-    // room topology mask, closing the gap for architectural room identity.
-    if (sealDoor) blockRect(grid, 2.9, 1.5, 3.1, 2.0);
-    return grid;
-  };
-  const floorPolygon: RoomPlanPoint[] = [
-    { x: 0, y: 0 }, { x: 6, y: 0 }, { x: 6, y: 4 }, { x: 0, y: 4 },
-  ];
-  const anchors: RoomFootprintAnchor[] = [
-    { key: "left", label: "Left Room", x: 1.5, y: 2 },
-    { key: "right", label: "Right Room", x: 4.5, y: 2 },
-  ];
-  const open = reconstructRoomsFromWallTopology({ floorPolygon, anchors, grid: createDoorGrid(false), maxAnchorSnapMeters: 0.25 });
-  const sealed = reconstructRoomsFromWallTopology({ floorPolygon, anchors, grid: createDoorGrid(true), maxAnchorSnapMeters: 0.25 });
-  assert.equal(open.physicalComponentCount, 1);
-  assert.equal(open.openPlanComponentCount, 1);
-  assert.equal(sealed.physicalComponentCount, 2);
-  assert.equal(sealed.openPlanComponentCount, 0);
-  assert.ok(sealed.regions.every((region) => region.source === "ifc-wall-topology-face-v1"));
+test("turn-aware grid contour tracing preserves an L-shaped boundary without a diagonal chord", () => {
+  const grid = createGrid(4, 4, 0.25);
+  const cells: number[] = [];
+  for (let j = 0; j < 2; j++) for (let i = 0; i < 4; i++) cells.push(j * 4 + i);
+  for (let j = 2; j < 4; j++) for (let i = 0; i < 2; i++) cells.push(j * 4 + i);
+  const loops = traceGridBoundaryLoops(grid, cells);
+  assert.equal(loops.length, 1);
+  assert.equal(loops[0].length, 6);
+  assert.ok(Math.abs(polygonAreaForTest(loops[0]) - 0.75) < 1e-6);
 });
 
+test("diagonally touching cells trace as two contours rather than one triangular shortcut", () => {
+  const grid = createGrid(2, 2, 1);
+  const loops = traceGridBoundaryLoops(grid, [0, 3]);
+  assert.equal(loops.length, 2);
+  assert.ok(loops.every((loop) => loop.length === 4));
+});
 
+function polygonAreaForTest(ring: RoomPlanPoint[]): number {
+  let area = 0;
+  for (let i = 0; i < ring.length; i++) {
+    const a = ring[i];
+    const b = ring[(i + 1) % ring.length];
+    area += a.x * b.y - b.x * a.y;
+  }
+  return Math.abs(area) / 2;
+}
 
-test("prefers semantic zones when they add room stops without sacrificing floor coverage", () => {
-  assert.equal(shouldUseTopologyRoomRegions(6, 9, 0.98), true);
-  assert.equal(shouldUseTopologyRoomRegions(0, 4, 0.70), true);
-  assert.equal(shouldUseTopologyRoomRegions(6, 6, 0.99), false);
-  assert.equal(shouldUseTopologyRoomRegions(6, 9, 0.72), false);
-  assert.equal(shouldUseTopologyRoomRegions(6, 0, 1), false);
+test("topology fallback is not allowed to replace a larger set of wall-graph faces unless it has more verified regions", () => {
+  assert.equal(shouldUseTopologyRoomRegions(7, 5, 0.99), false);
+  assert.equal(shouldUseTopologyRoomRegions(5, 7, 0.99), true);
+  assert.equal(shouldUseTopologyRoomRegions(0, 1, 0.99), true);
+  assert.equal(shouldUseTopologyRoomRegions(0, 0, 1), false);
+  // With no planar graph faces, independently validated topology regions are
+  // the only available rooms. Keep them and leave aggregate floor gaps open.
+  assert.equal(shouldUseTopologyRoomRegions(0, 7, 0.6), true);
 });

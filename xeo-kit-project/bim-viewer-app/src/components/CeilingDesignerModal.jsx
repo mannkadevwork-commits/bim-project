@@ -30,12 +30,22 @@ function roomNeedsManualReview(room, analysis) {
   if (!room) return false;
   const confidence = safeNumber(room.confidence, 0);
   const boundaryConfidence = safeNumber(room.boundaryConfidence, room.confidence || 0);
-  return room.regionKind === 'semantic-zone'
-    || room.boundarySource === 'ifc-wall-topology-face'
+  const validation = room.validation || {};
+  const verifiedIfcSpaceProfile = room.semanticSpace?.hasGeometryRepresentation === true
+    && confidence >= 0.9
+    && boundaryConfidence >= 0.9
+    && validation.closedBoundary !== false
+    && validation.selfIntersection !== true
+    && validation.overlapsOtherRooms !== true;
+  const inferredBoundaryNeedsReview = !verifiedIfcSpaceProfile && (
+    room.boundarySource === 'ifc-wall-topology-face'
     || confidence < 0.75
     || boundaryConfidence < 0.75
-    || room.elevationSource !== 'ifc-overhead-surface'
     || ['wall-face-reconstruction', 'ifc-space-wall-constrained-geodesic', 'ifc-space-anchor-geodesic', 'ifc-open-plan-semantic-zone'].includes(room.boundarySource)
+  );
+  return room.regionKind === 'semantic-zone'
+    || inferredBoundaryNeedsReview
+    || room.elevationSource !== 'ifc-overhead-surface'
     || analysis?.units?.confidence === 'assumed-metre';
 }
 
@@ -51,7 +61,11 @@ function findSavedCeilingForRoom(ceilings, room, allRooms = []) {
 
   // Never inherit the original IFC host ceiling as the saved design for a new
   // authored room. It belongs to the old, larger detector boundary.
-  if (room?.navigationSource === '2d-authored' || room?.source === '2d-authored') return null;
+  if (room?.navigationSource === '2d-authored'
+    || room?.navigationSource === 'ifc-boundary-override'
+    || room?.source === '2d-authored'
+    || room?.source === 'manual'
+    || room?.isBoundaryOverride === true) return null;
 
   const canonicalIds = new Set((Array.isArray(allRooms) ? allRooms : [])
     .map((candidate) => String(candidate?.id || '')).filter(Boolean));
@@ -253,6 +267,12 @@ function getElevationSourceLabel(room) {
 }
 
 function getBoundarySourceLabel(room) {
+  if (room?.semanticSpace?.hasGeometryRepresentation === true
+    && safeNumber(room?.boundaryConfidence, room?.confidence || 0) >= 0.9
+    && room?.validation?.selfIntersection !== true
+    && room?.validation?.overlapsOtherRooms !== true) {
+    return 'Explicit IFC room profile';
+  }
   switch (room?.boundarySource) {
     case 'ifc-space-wall-constrained-geodesic': return 'IFC room placement + wall-constrained regions (inferred)';
     case 'ifc-space-anchor-geodesic': return 'IFC room anchor + wall constraints (inferred)';
@@ -261,6 +281,7 @@ function getBoundarySourceLabel(room) {
     case 'wall-topology-grid': return 'Wall-topology footprint';
     case '2d-authored-wall-selection': return 'User-defined 2D wall boundary';
     case '2d-authored-region': return 'User-drawn 2D room region';
+    case '2d-authored-boundary-edit': return 'User-edited 2D room boundary';
     default: return 'Unclassified boundary source';
   }
 }
@@ -463,7 +484,7 @@ export const CeilingDesignerModal = ({
       const roomDefinitions = mergeAuthoredRoomDefinitions(detectedRooms, authoredRooms);
       if (!roomDefinitions.length) {
         const reason = payload.warnings?.length ? ` ${payload.warnings.join(' ')}` : '';
-        throw new Error(`No usable room regions or saved 2D room definitions were found on the analysed floor.${reason}`);
+        throw new Error(`No ceiling-ready room boundaries were found. This IFC may contain room names/anchors without complete room outlines, or its detected wall contours may be incomplete. Open the 2D editor, use Define room to save each actual room boundary, then re-analyse the IFC.${reason}`);
       }
 
       const activeLevels = payload.levels.filter((level) => level.analysisStatus === 'analysed');
@@ -632,7 +653,7 @@ export const CeilingDesignerModal = ({
       // Each target is built from its own room boundary and stable room ID.
       // The scope helper prepares the full array before commit, so a bad room
       // cannot partially replace other room ceilings.
-      await onApply?.(next);
+      await onApply?.(next, created);
       onClose?.();
       if (openLightingPlan && applyScope === 'room') {
         onOpenLightingPlan?.(selectedRoom, created.find((item) => item.roomId === selectedRoom.id) || created[0]);
@@ -665,13 +686,14 @@ export const CeilingDesignerModal = ({
 
         <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-5">
           {analysis && (
-            <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-800/50 md:grid-cols-5 xl:grid-cols-6">
+            <div className="grid grid-cols-2 gap-2 rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-800/50 md:grid-cols-5 xl:grid-cols-7">
               <div><span className="block text-[10px] text-slate-400">Room regions</span><strong className="text-slate-800 dark:text-slate-100">{rooms.length}</strong></div>
               <div><span className="block text-[10px] text-slate-400">Physical rooms</span><strong className="text-slate-800 dark:text-slate-100">{rooms.filter((room) => room.regionKind === 'physical-room').length}</strong></div>
               <div><span className="block text-[10px] text-slate-400">Design zones</span><strong className="text-slate-800 dark:text-slate-100">{rooms.filter((room) => room.regionKind === 'semantic-zone').length}</strong></div>
               <div><span className="block text-[10px] text-slate-400">IFC space anchors</span><strong className="text-slate-800 dark:text-slate-100">{analysis.stats?.semanticSpaceCount ?? 0}</strong></div>
               <div><span className="block text-[10px] text-slate-400">Existing IFC ceilings</span><strong className="text-slate-800 dark:text-slate-100">{analysis.stats?.candidateCeilingCount ?? 0}</strong></div>
               <div><span className="block text-[10px] text-slate-400">IFC length unit</span><strong className="text-slate-800 dark:text-slate-100">{analysis.units?.sourceLengthUnit || 'Unknown'}</strong></div>
+              <div><span className="block text-[10px] text-slate-400">Floor coverage</span><strong className="text-slate-800 dark:text-slate-100">{Number.isFinite(Number(analysis.stats?.roomFootprintCoverageRatio ?? analysis.stats?.roomCoverageRatio)) ? `${Math.round(Number(analysis.stats?.roomFootprintCoverageRatio ?? analysis.stats?.roomCoverageRatio) * 100)}%` : '—'}</strong></div>
               <div><span className="block text-[10px] text-slate-400">Analysis cache</span><strong className="text-slate-800 dark:text-slate-100">{analysis.stats?.cacheHit ? 'Reused' : 'Fresh'}</strong></div>
             </div>
           )}
@@ -680,6 +702,15 @@ export const CeilingDesignerModal = ({
             <div className="flex items-start gap-2 rounded-xl border border-sky-200 bg-sky-50 p-3 text-xs text-sky-800 dark:border-sky-500/25 dark:bg-sky-500/10 dark:text-sky-200">
               <Info className="mt-0.5 h-4 w-4 shrink-0" />
               <span>No existing IFC ceiling elements were found. You can still create a new ceiling from a validated room boundary below.</span>
+            </div>
+          )}
+          {analysis && Number.isFinite(Number(analysis.stats?.roomFootprintCoverageRatio ?? analysis.stats?.roomCoverageRatio))
+            && Number(analysis.stats?.roomFootprintCoverageRatio ?? analysis.stats?.roomCoverageRatio) < 0.95 && (
+            <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>
+                {Math.round((1 - Number(analysis.stats?.roomFootprintCoverageRatio ?? analysis.stats?.roomCoverageRatio)) * 100)}% of walkable floor cells are not assigned to a validated room boundary. They will not receive a ceiling automatically. Select the affected imported room in the 2D editor and use <strong>Edit / expand boundary</strong> to extend its outline; only then will the floor map and ceiling footprint include that area.
+              </span>
             </div>
           )}
 

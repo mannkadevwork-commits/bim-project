@@ -4,6 +4,7 @@ import {
   createEmptySketchDocument,
   createManualSketchRoom,
   createSketchDocumentFromDetectedRooms,
+  getRoomBoundaryDraftPoints,
   deleteManualSketchRoom,
   normalizeSketchDocument,
   polygonArea,
@@ -21,6 +22,19 @@ const rectangle = [
   { x: 4, z: 3 },
   { x: 0, z: 3 },
 ];
+
+test('room boundary draft resolver safely handles the initial null editor state', () => {
+  assert.deepEqual(getRoomBoundaryDraftPoints(null, null), []);
+  assert.deepEqual(getRoomBoundaryDraftPoints(null, { roomId: 'room-a', points: rectangle }), []);
+
+  const room = { id: 'room-a', boundary: { outer: rectangle } };
+  assert.deepEqual(getRoomBoundaryDraftPoints(room, null), rectangle);
+
+  const changed = rectangle.map((point, index) => index === 1 ? { x: 5, z: 0 } : point);
+  assert.deepEqual(getRoomBoundaryDraftPoints(room, { roomId: 'room-a', points: changed }), changed);
+  assert.deepEqual(getRoomBoundaryDraftPoints(room, { roomId: 'another-room', points: changed }), rectangle);
+  assert.deepEqual(getRoomBoundaryDraftPoints(room, { roomId: 'room-a', points: null }), rectangle);
+});
 
 test('normalizes the schema and drops malformed room/wall/opening records', () => {
   const document = normalizeSketchDocument({
@@ -153,6 +167,27 @@ test('removes a selected boundary vertex but never allows fewer than three point
 });
 
 
+test('vertex editing an imported room preserves its stable ID, IFC host link and override state', () => {
+  const detected = [{ id: 'ifc-bedroom', levelId: 'L1', label: 'Bedroom', boundary: { outer: rectangle, holes: [] } }];
+  const seeded = createSketchDocumentFromDetectedRooms(detected, [{ id: 'L1', label: 'Level 1', elevationY: 0 }], createEmptySketchDocument());
+  const room = seeded.rooms[0];
+  const updated = updateSketchRoomBoundary(seeded, room.id, [
+    { x: 0, z: 0 }, { x: 4.5, z: 0 }, { x: 4.5, z: 3 }, { x: 0, z: 3 },
+  ]);
+  assert.equal(updated.validation.valid, true);
+  const inserted = insertSketchRoomBoundaryPoint(updated.document, room.id, 1);
+  assert.equal(inserted.validation.valid, true);
+  assert.equal(inserted.document.rooms[0].id, room.id);
+  assert.equal(inserted.document.rooms[0].sourceRoomId, 'ifc-bedroom');
+  assert.equal(inserted.document.rooms[0].isBoundaryOverride, true);
+  const removed = removeSketchRoomBoundaryPoint(inserted.document, room.id, inserted.insertedIndex);
+  assert.equal(removed.validation.valid, true);
+  assert.equal(removed.document.rooms[0].id, room.id);
+  assert.equal(removed.document.rooms[0].sourceRoomId, 'ifc-bedroom');
+  assert.equal(removed.document.rooms[0].isBoundaryOverride, true);
+  assert.equal(polygonArea(removed.document.rooms[0].boundary.outer), 13.5);
+});
+
 test('redrawing an imported IFC room preserves its persistent ID and metadata source link', () => {
   const detected = [{ id: 'ifc-room-stable', levelId: '1F', label: 'Old detected name', boundary: { outer: rectangle, holes: [] } }];
   const seeded = createSketchDocumentFromDetectedRooms(detected, [{ id: '1F', label: 'Level 1', elevationY: 0 }], createEmptySketchDocument());
@@ -229,4 +264,72 @@ test('does not overwrite unrelated room-property names during wall-only sketch e
   }] });
   const roomProperties = syncRoomPropertiesFromSketchDocument({ 'ifc-room-1': { name: 'Custom saved name', type: 'bedroom' } }, previous, next);
   assert.equal(roomProperties['ifc-room-1'].name, 'Custom saved name');
+});
+
+test('a 2D wall-loop correction updates the existing imported room in place', () => {
+  const detected = [{
+    id: 'ifc-bedroom', levelId: 'L1', label: 'Bedroom',
+    boundary: { outer: rectangle, holes: [] }, areaM2: 12,
+    boundaryWallGlobalIds: ['north', 'east', 'south', 'west'],
+  }];
+  const seeded = createSketchDocumentFromDetectedRooms(detected, [{ id: 'L1', label: 'Level 1', elevationY: 0 }], createEmptySketchDocument());
+  const stableRoomId = seeded.rooms[0].id;
+  const corrected = [
+    { x: 0.1, z: 0.1 }, { x: 4.2, z: 0.1 },
+    { x: 4.2, z: 3.1 }, { x: 0.1, z: 3.1 },
+  ];
+  const result = createManualSketchRoom(seeded, corrected, 'L1', {
+    name: 'Master Bedroom',
+    type: 'bedroom',
+    sourceRoomId: 'ifc-bedroom',
+    generateGeometry: true,
+    geometryMode: 'floor-only',
+    boundaryWallGlobalIds: ['north', 'east', 'south', 'west'],
+    metadata: {
+      authoringMode: 'ifc-wall-loop',
+      physicalRoomSourceId: 'ifc-bedroom',
+      physicalRoomId: 'ifc-bedroom',
+      physicalRoomBoundary: { outer: rectangle, holes: [] },
+      roomInteriorPoint: { x: 2, z: 1.5 },
+    },
+  });
+
+  assert.equal(result.replacedRoom, true);
+  assert.equal(result.document.rooms.length, 1, 'editing a detected room must not append a duplicate 2D room');
+  assert.equal(result.room.id, stableRoomId, 'the canonical room GUID must remain stable');
+  assert.equal(result.room.source, 'ifc-detected', 'the room retains its IFC identity');
+  assert.equal(result.room.sourceRoomId, 'ifc-bedroom');
+  assert.equal(result.room.isBoundaryOverride, true);
+  assert.equal(result.room.name, 'Master Bedroom');
+  assert.deepEqual(result.room.boundary.outer, corrected);
+  assert.deepEqual(result.room.metadata.physicalRoomBoundary.outer, rectangle);
+});
+
+
+test('a small named region inside a detected host remains a child instead of replacing the whole imported room', () => {
+  const hostBoundary = [
+    { x: 0, z: 0 }, { x: 10, z: 0 }, { x: 10, z: 8 }, { x: 0, z: 8 },
+  ];
+  const seeded = createSketchDocumentFromDetectedRooms([{
+    id: 'open-plan-host', levelId: 'L1', label: 'Living / Dining',
+    boundary: { outer: hostBoundary, holes: [] }, areaM2: 80,
+  }], [{ id: 'L1' }], createEmptySketchDocument());
+  const created = createManualSketchRoom(seeded, [
+    { x: 1, z: 1 }, { x: 3, z: 1 }, { x: 3, z: 3 }, { x: 1, z: 3 },
+  ], 'L1', {
+    name: 'Study Nook', type: 'study',
+    metadata: {
+      authoringMode: 'ifc-area-region',
+      physicalRoomSourceId: 'open-plan-host',
+      physicalRoomId: 'open-plan-host',
+      roomInteriorPoint: { x: 2, z: 2 },
+    },
+  });
+
+  assert.equal(created.replacedRoom, false);
+  assert.equal(created.document.rooms.length, 2);
+  assert.equal(created.document.rooms.find((room) => room.sourceRoomId === 'open-plan-host').boundary.outer.length, 4);
+  assert.equal(created.room.sourceRoomId, null);
+  assert.equal(created.room.metadata.physicalRoomSourceId, 'open-plan-host');
+  assert.equal(created.room.isBoundaryOverride, false);
 });
