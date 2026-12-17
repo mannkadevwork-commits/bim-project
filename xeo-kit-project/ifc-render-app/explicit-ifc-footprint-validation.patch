@@ -1,0 +1,149 @@
+diff --git a/xeo-kit-project/ifc-render-app/compiler/navigation/RoomPlanarGraph.ts b/xeo-kit-project/ifc-render-app/compiler/navigation/RoomPlanarGraph.ts
+--- a/xeo-kit-project/ifc-render-app/compiler/navigation/RoomPlanarGraph.ts
++++ b/xeo-kit-project/ifc-render-app/compiler/navigation/RoomPlanarGraph.ts
+@@ -625,4 +625,5 @@ function applyExplicitSpaceGeometry(
+   faces: PlanarRoomFace[],
+   semanticSpaces: SemanticRoomPoint[],
+   minFaceAreaM2: number,
++  allowStandaloneExplicit = false,
+ ): Set<string> {
+@@ -644,4 +645,9 @@ function applyExplicitSpaceGeometry(
+       .sort((a, b) => a.centerDistance - b.centerDistance);
+     const candidate = overlappingFaces[0]?.face;
+ 
++    // Do not fabricate a standalone physical room from an uncorroborated IFC
++    // footprint when wall geometry exists but the planar wall graph is open.
++    // Such body envelopes can be triangular or incomplete. Keep them as
++    // unmatched semantic metadata and let the wall-constrained grid decide.
++    if (!candidate && !allowStandaloneExplicit) continue;
+     if (candidate) {
+@@ -707,1 +712,1 @@ export function reconstructRoomsFromWallFootprints(options: {
+-    const explicitGeometryAssignments = applyExplicitSpaceGeometry(faces, options.semanticSpaces || [], minFaceAreaM2);
++    const explicitGeometryAssignments = applyExplicitSpaceGeometry(faces, options.semanticSpaces || [], minFaceAreaM2, axes.length === 0);
+@@ -739,1 +744,1 @@ export function reconstructRoomsFromWallFootprints(options: {
+-  const explicitGeometryAssignments = applyExplicitSpaceGeometry(faces, options.semanticSpaces || [], minFaceAreaM2);
++  const explicitGeometryAssignments = applyExplicitSpaceGeometry(faces, options.semanticSpaces || [], minFaceAreaM2, false);
+diff --git a/xeo-kit-project/ifc-render-app/compiler/navigation/RoomPlanarGraph.test.ts b/xeo-kit-project/ifc-render-app/compiler/navigation/RoomPlanarGraph.test.ts
+--- a/xeo-kit-project/ifc-render-app/compiler/navigation/RoomPlanarGraph.test.ts
++++ b/xeo-kit-project/ifc-render-app/compiler/navigation/RoomPlanarGraph.test.ts
+@@ -117,4 +118,31 @@ test("uses valid explicit IfcSpace body geometry when there is no closed wall graph", () => {
+   assert.equal(result.faces[0].semanticSpaces[0].label, "Explicit Study");
+ });
++
++test("does not publish a detached explicit triangular IfcSpace envelope as a room when wall geometry exists", () => {
++  const walls = [
++    wallSegment("bottom", 0, 0, 6, 0),
++    wallSegment("right", 6, 0, 6, 4),
++    wallSegment("left", 0, 4, 0, 0),
++  ];
++  const result = reconstructRoomsFromWallFootprints({
++    walls,
++    semanticSpaces: [{
++      key: "bad-room-envelope",
++      label: "Bedroom",
++      x: 1.5,
++      y: 1.5,
++      hasGeometryRepresentation: true,
++      explicitPolygon: [
++        { x: 0.2, y: 0.2 },
++        { x: 5.8, y: 0.2 },
++        { x: 0.2, y: 3.8 },
++      ],
++      explicitPolygonSource: "ifc-space-body-envelope",
++    }],
++  });
++
++  assert.equal(result.faces.length, 0, "an uncorroborated triangular envelope must not become a physical room");
++  assert.deepEqual(result.unmatchedSemanticSpaces, ["Bedroom"]);
++});
+ 
+ test("keeps a small explicit semantic zone inside one physical wall-bounded room", () => {
+diff --git a/xeo-kit-project/ifc-render-app/compiler/navigation/RoomTopologyReconstructor.ts b/xeo-kit-project/ifc-render-app/compiler/navigation/RoomTopologyReconstructor.ts
+--- a/xeo-kit-project/ifc-render-app/compiler/navigation/RoomTopologyReconstructor.ts
++++ b/xeo-kit-project/ifc-render-app/compiler/navigation/RoomTopologyReconstructor.ts
+@@ -262,0 +263,24 @@
++function explicitPolygonMatchesWallConstrainedRegion(
++  grid: RoomFloorGrid,
++  cells: number[],
++  polygon: RoomPlanPoint[],
++): boolean {
++  if (!Array.isArray(polygon) || polygon.length < 3 || !cells.length) return false;
++  const explicitArea = polygonArea(polygon);
++  const walkableArea = cells.length * grid.cellSize * grid.cellSize;
++  if (!Number.isFinite(explicitArea) || explicitArea < 0.35 || walkableArea < 0.35) return false;
++  const areaRatio = Math.min(explicitArea, walkableArea) / Math.max(explicitArea, walkableArea);
++  if (areaRatio < 0.62) return false;
++
++  // Sample no more than 4,000 walkable cells. This rejects an IfcSpace body
++  // envelope that covers only a triangular wedge of a larger enclosed room.
++  const stride = Math.max(1, Math.ceil(cells.length / 4000));
++  let tested = 0;
++  let covered = 0;
++  for (let index = 0; index < cells.length; index += stride) {
++    if (pointInPlanPolygon(gridCellCenter(grid, cells[index]), polygon)) covered += 1;
++    tested += 1;
++  }
++  return tested > 0 && covered / tested >= 0.78;
++}
++
+@@ -368,9 +394,13 @@
+     }
+     const holes = loops.slice(1).filter((loop) => pointInPlanPolygon(polygonCentroid(loop), outer));
+     const explicitPolygon = (options.explicitSpacePolygons?.[seed.anchor.key] || seed.anchor.explicitPolygon || []) as RoomPlanPoint[];
+-    const polygon = explicitPolygon.length >= 3 ? explicitPolygon : outer;
++    const useExplicitPolygon = explicitPolygonMatchesWallConstrainedRegion(grid, cells, explicitPolygon);
++    if (explicitPolygon.length >= 3 && !useExplicitPolygon) {
++      warnings.push(`IfcSpace "${seed.anchor.label}" explicit footprint disagreed with its wall-constrained floor region; the wall-derived boundary was retained.`);
++    }
++    const polygon = useExplicitPolygon ? explicitPolygon : outer;
+     const componentId = topology.componentByCell[seed.seedIndex];
+     const componentSeedCount = seedsByComponent.get(componentId)?.length || 0;
+-    const source: ReconstructedRoomFootprint["source"] = explicitPolygon.length >= 3
++    const source: ReconstructedRoomFootprint["source"] = useExplicitPolygon
+       ? "ifc-space-solid-v1"
+       : componentSeedCount > 1
+@@ -397,7 +431,7 @@
+     regions.push({
+       anchor,
+       polygon,
+-      holes: explicitPolygon.length >= 3 ? [] : holes,
++      holes: useExplicitPolygon ? [] : holes,
+       cells,
+-      areaM2: explicitPolygon.length >= 3 ? polygonArea(explicitPolygon) : areaM2,
++      areaM2: useExplicitPolygon ? polygonArea(explicitPolygon) : areaM2,
+       source,
+diff --git a/xeo-kit-project/ifc-render-app/compiler/navigation/RoomTopologyReconstructor.test.ts b/xeo-kit-project/ifc-render-app/compiler/navigation/RoomTopologyReconstructor.test.ts
+--- a/xeo-kit-project/ifc-render-app/compiler/navigation/RoomTopologyReconstructor.test.ts
++++ b/xeo-kit-project/ifc-render-app/compiler/navigation/RoomTopologyReconstructor.test.ts
+@@ -212,0 +213,31 @@ test("prefers semantic zones when they add room stops without sacrificing floor coverage", () => {
++test("rejects a triangular IfcSpace footprint when the wall-constrained room is rectangular", () => {
++  const grid = createGrid(6, 4);
++  // A closed rectangular wall shell leaves one rectangular walkable face.
++  blockRect(grid, 0, 0, 0.2, 4);
++  blockRect(grid, 5.8, 0, 6, 4);
++  blockRect(grid, 0, 0, 6, 0.2);
++  blockRect(grid, 0, 3.8, 6, 4);
++
++  const result = reconstructRoomsFromWallTopology({
++    floorPolygon: [
++      { x: 0, y: 0 }, { x: 6, y: 0 }, { x: 6, y: 4 }, { x: 0, y: 4 },
++    ],
++    anchors: [{
++      key: "bedroom",
++      label: "Bedroom",
++      x: 1.5,
++      y: 1.5,
++      explicitPolygon: [
++        { x: 0.2, y: 0.2 }, { x: 5.8, y: 0.2 }, { x: 0.2, y: 3.8 },
++      ],
++    }],
++    grid,
++    maxAnchorSnapMeters: 0.25,
++  });
++
++  assert.equal(result.regions.length, 1);
++  assert.equal(result.regions[0].source, "ifc-wall-topology-face-v1");
++  assert.ok(result.regions[0].areaM2 > 18, "the wall-derived boundary should retain the full rectangular room");
++  assert.ok(result.regions[0].polygon.length >= 4);
++  assert.ok(result.warnings.some((warning) => warning.includes("wall-constrained floor region")));
++});

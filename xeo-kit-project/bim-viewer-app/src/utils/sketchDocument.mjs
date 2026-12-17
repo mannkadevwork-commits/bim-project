@@ -262,7 +262,8 @@ export function createSketchDocumentFromDetectedRooms(detectedRooms, levels, exi
   const currentIds = new Set(current.rooms.map((room) => room.id));
   const claimedRoomIds = new Set();
   const detected = (Array.isArray(detectedRooms) ? detectedRooms : []).filter((room) => (
-    room?.id && room?.levelId && Array.isArray(room.boundary?.outer) && room.boundary.outer.length >= 3
+    room?.id && room?.levelId && room.regionKind !== 'semantic-zone'
+    && Array.isArray(room.boundary?.outer) && room.boundary.outer.length >= 3
   ));
   const nextRooms = [...current.rooms];
 
@@ -364,6 +365,68 @@ export function polygonArea(points) {
   return Math.abs(twiceArea) / 2;
 }
 
+function pointInRing(point, ring) {
+  if (!point || !Array.isArray(ring) || ring.length < 3) return false;
+  let inside = false;
+  for (let index = 0, previous = ring.length - 1; index < ring.length; previous = index++) {
+    const a = ring[index];
+    const b = ring[previous];
+    const on = Math.abs(orientation(a, b, point)) <= 1e-8
+      && point.x >= Math.min(a.x, b.x) - 1e-8
+      && point.x <= Math.max(a.x, b.x) + 1e-8
+      && point.z >= Math.min(a.z, b.z) - 1e-8
+      && point.z <= Math.max(a.z, b.z) + 1e-8;
+    if (on) return true;
+    const crosses = ((a.z > point.z) !== (b.z > point.z))
+      && point.x < ((b.x - a.x) * (point.z - a.z)) / ((b.z - a.z) || Number.EPSILON) + a.x;
+    if (crosses) inside = !inside;
+  }
+  return inside;
+}
+
+function polygonCoverageRatio(subjectRing, containerRing) {
+  if (!Array.isArray(subjectRing) || subjectRing.length < 3 || !Array.isArray(containerRing) || containerRing.length < 3) return 0;
+  const xs = subjectRing.map((point) => point.x);
+  const zs = subjectRing.map((point) => point.z);
+  const minX = Math.min(...xs); const maxX = Math.max(...xs);
+  const minZ = Math.min(...zs); const maxZ = Math.max(...zs);
+  const samples = [];
+  const divisions = 20;
+  for (let ix = 0; ix < divisions; ix += 1) {
+    for (let iz = 0; iz < divisions; iz += 1) {
+      const point = {
+        x: minX + ((ix + 0.5) / divisions) * (maxX - minX),
+        z: minZ + ((iz + 0.5) / divisions) * (maxZ - minZ),
+      };
+      if (pointInRing(point, subjectRing)) samples.push(point);
+    }
+  }
+  const centre = getPolygonCentroid(subjectRing);
+  if (centre && pointInRing(centre, subjectRing)) samples.push(centre);
+  subjectRing.forEach((vertex) => {
+    const inset = { x: vertex.x * 0.82 + centre.x * 0.18, z: vertex.z * 0.82 + centre.z * 0.18 };
+    if (pointInRing(inset, subjectRing)) samples.push(inset);
+  });
+  if (!samples.length) return 0;
+  return samples.reduce((count, point) => count + (pointInRing(point, containerRing) ? 1 : 0), 0) / samples.length;
+}
+
+function shouldReplaceRoomBoundary(existingBoundary, nextRing) {
+  const existingRing = normalizeRing(existingBoundary?.outer);
+  const targetRing = normalizeRing(nextRing);
+  const existingArea = polygonArea(existingRing);
+  const targetArea = polygonArea(targetRing);
+  if (existingArea <= 0 || targetArea <= 0) return false;
+  const relativeArea = Math.min(existingArea, targetArea) / Math.max(existingArea, targetArea);
+  if (relativeArea < 0.55) return false;
+  const existingInsideNext = polygonCoverageRatio(existingRing, targetRing);
+  const nextInsideExisting = polygonCoverageRatio(targetRing, existingRing);
+  // Replace when this is a near-complete room correction, or when the new
+  // boundary expands to cover detector fragments. A small new zone inside a
+  // much larger open-plan host is a child region, not a host replacement.
+  return existingInsideNext >= 0.72 || nextInsideExisting >= 0.90;
+}
+
 function orientation(a, b, c) {
   return (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
 }
@@ -410,6 +473,20 @@ export function validateRoomBoundary(points) {
     }
   }
   return { valid: true, areaM2: polygonArea(ring) };
+}
+
+/**
+ * Resolve the boundary currently shown for a room without dereferencing an
+ * absent/stale draft. The editor renders before a room is selected, so the
+ * draft and selected room can both be null during the initial React render.
+ */
+export function getRoomBoundaryDraftPoints(room, draft) {
+  const savedPoints = Array.isArray(room?.boundary?.outer) ? room.boundary.outer : [];
+  if (!room || !draft || String(draft.roomId ?? '') !== String(room.id ?? '')
+    || !Array.isArray(draft.points)) {
+    return savedPoints;
+  }
+  return draft.points;
 }
 
 export function updateSketchRoomBoundary(document, roomId, points) {
@@ -469,31 +546,113 @@ export function createManualSketchRoom(document, points, levelId = 'level_0', me
   const validation = validateRoomBoundary(points);
   if (!validation.valid) return { document: normalizeSketchDocument(document), room: null, validation };
   const current = normalizeSketchDocument(document);
+  const roomMetadata = metadata?.metadata && typeof metadata.metadata === 'object'
+    ? metadata.metadata
+    : {};
+  const authoringMode = safeText(roomMetadata.authoringMode, 64);
+  const replacementModes = new Set(['ifc-wall-loop', 'ifc-area-region', 'ifc-boundary-edit']);
+  const sourceRoomId = safeText(metadata?.sourceRoomId, 256)
+    || safeText(roomMetadata.physicalRoomSourceId, 256)
+    || safeText(roomMetadata.physicalRoomId, 256)
+    || null;
+  const replacementCandidate = sourceRoomId && replacementModes.has(authoringMode)
+    ? current.rooms.find((room) => (
+      String(room.id) === String(sourceRoomId)
+      || String(room.sourceRoomId || '') === String(sourceRoomId)
+    ))
+    : null;
+  const replacementTarget = replacementCandidate && (
+    authoringMode === 'ifc-wall-loop'
+    || authoringMode === 'ifc-boundary-edit'
+    || shouldReplaceRoomBoundary(replacementCandidate.boundary, points)
+  ) ? replacementCandidate : null;
+  const boundary = { outer: normalizeRing(points), holes: [] };
+  const boundaryWallIds = Array.isArray(metadata?.boundaryWallIds)
+    ? [...new Set(metadata.boundaryWallIds.map((id) => String(id || '').trim()).filter(Boolean))]
+    : null;
+  const boundaryWallGlobalIds = Array.isArray(metadata?.boundaryWallGlobalIds)
+    ? [...new Set(metadata.boundaryWallGlobalIds.map((id) => String(id || '').trim()).filter(Boolean))]
+    : null;
+
+  // Existing imported IFC rooms keep their stable sketch ID and sourceRoomId.
+  // A 2D correction changes the canonical polygon in place; it does not add a
+  // second room on top of the old detected room. Split Area is deliberately
+  // excluded because it creates child regions rather than replacing a room.
+  if (replacementTarget) {
+    const updatedRoom = {
+      ...replacementTarget,
+      sourceRoomId: replacementTarget.sourceRoomId || sourceRoomId,
+      levelId: String(levelId || replacementTarget.levelId || 'level_0'),
+      name: safeText(metadata?.name, 120) || replacementTarget.name,
+      type: safeText(metadata?.type, 48) || replacementTarget.type,
+      boundary,
+      ...(boundaryWallIds ? { boundaryWallIds } : {}),
+      ...(boundaryWallGlobalIds ? { boundaryWallGlobalIds } : {}),
+      isBoundaryOverride: true,
+      generateGeometry: typeof metadata?.generateGeometry === 'boolean'
+        ? metadata.generateGeometry
+        : replacementTarget.generateGeometry,
+      wallHeight: Number.isFinite(Number(metadata?.wallHeight)) ? Number(metadata.wallHeight) : replacementTarget.wallHeight,
+      wallThickness: Number.isFinite(Number(metadata?.wallThickness)) ? Number(metadata.wallThickness) : replacementTarget.wallThickness,
+      floorThickness: Number.isFinite(Number(metadata?.floorThickness)) ? Number(metadata.floorThickness) : replacementTarget.floorThickness,
+      geometryMode: metadata?.geometryMode === 'floor-only' ? 'floor-only' : replacementTarget.geometryMode,
+      displayStyle: metadata?.displayStyle ? normalizeDisplayStyle(metadata.displayStyle) : replacementTarget.displayStyle,
+      metadata: {
+        ...(replacementTarget.metadata || {}),
+        ...roomMetadata,
+        roomDefinitionVersion: 2,
+        boundaryEditedIn2D: true,
+        boundaryRevision: Math.max(1, Number(replacementTarget.metadata?.boundaryRevision) || 0) + 1,
+      },
+      revision: replacementTarget.revision + 1,
+    };
+    const rooms = current.rooms.map((room) => room.id === replacementTarget.id ? updatedRoom : room);
+    const nextDocument = normalizeSketchDocument({
+      ...current,
+      rooms,
+      revision: current.revision + 1,
+      updatedAt: new Date().toISOString(),
+    });
+    return {
+      document: nextDocument,
+      room: nextDocument.rooms.find((room) => room.id === replacementTarget.id) || updatedRoom,
+      validation,
+      replacedRoom: true,
+    };
+  }
+
+  // No stable imported host was resolved: create a new canonical manual room.
   const roomCount = current.rooms.filter((room) => room.source === 'manual').length;
   const room = {
     id: createSketchId('room'),
-    sourceRoomId: safeText(metadata?.sourceRoomId, 256) || null,
+    sourceRoomId: replacementCandidate ? null : sourceRoomId,
     levelId: String(levelId || 'level_0'),
     source: 'manual',
     name: safeText(metadata?.name, 120) || `New Room ${roomCount + 1}`,
     type: safeText(metadata?.type, 48) || 'customized',
-    boundary: { outer: normalizeRing(points), holes: [] },
-    boundaryWallIds: Array.isArray(metadata?.boundaryWallIds) ? [...new Set(metadata.boundaryWallIds.map((id) => String(id || '').trim()).filter(Boolean))] : [],
-    boundaryWallGlobalIds: Array.isArray(metadata?.boundaryWallGlobalIds) ? [...new Set(metadata.boundaryWallGlobalIds.map((id) => String(id || '').trim()).filter(Boolean))] : [],
-    isBoundaryOverride: true,
+    boundary,
+    boundaryWallIds: boundaryWallIds || [],
+    boundaryWallGlobalIds: boundaryWallGlobalIds || [],
+    isBoundaryOverride: false,
     generateGeometry: metadata?.generateGeometry === true,
     wallHeight: Number.isFinite(Number(metadata?.wallHeight)) ? Number(metadata.wallHeight) : 3,
     wallThickness: Number.isFinite(Number(metadata?.wallThickness)) ? Number(metadata.wallThickness) : 0.15,
     floorThickness: Number.isFinite(Number(metadata?.floorThickness)) ? Number(metadata.floorThickness) : 0.12,
     geometryMode: metadata?.geometryMode === 'floor-only' ? 'floor-only' : 'floor-and-walls',
     displayStyle: normalizeDisplayStyle(metadata?.displayStyle),
-    ...(metadata?.metadata && typeof metadata.metadata === 'object' ? { metadata: { ...metadata.metadata } } : {}),
+    ...(Object.keys(roomMetadata).length ? { metadata: { ...roomMetadata, roomDefinitionVersion: 2 } } : {}),
     revision: 1,
   };
   return {
-    document: normalizeSketchDocument({ ...current, rooms: [...current.rooms, room], revision: current.revision + 1, updatedAt: new Date().toISOString() }),
+    document: normalizeSketchDocument({
+      ...current,
+      rooms: [...current.rooms, room],
+      revision: current.revision + 1,
+      updatedAt: new Date().toISOString(),
+    }),
     room,
     validation,
+    replacedRoom: false,
   };
 }
 

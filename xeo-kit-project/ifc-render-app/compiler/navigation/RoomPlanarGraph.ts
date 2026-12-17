@@ -626,6 +626,7 @@ function applyExplicitSpaceGeometry(
   faces: PlanarRoomFace[],
   semanticSpaces: SemanticRoomPoint[],
   minFaceAreaM2: number,
+  allowStandaloneExplicit = false,
 ): Set<string> {
   const assigned = new Set<string>();
   for (const space of semanticSpaces) {
@@ -644,6 +645,11 @@ function applyExplicitSpaceGeometry(
       .sort((a, b) => a.centerDistance - b.centerDistance);
     const candidate = overlappingFaces[0]?.face;
 
+    // Do not fabricate a standalone physical room from an uncorroborated IFC
+    // footprint when wall geometry exists but the planar wall graph is open.
+    // Such body envelopes can be triangular or incomplete. Keep them as
+    // unmatched semantic metadata and let the wall-constrained grid decide.
+    if (!candidate && !allowStandaloneExplicit) continue;
     if (candidate) {
       const areaRatio = explicitArea / Math.max(0.001, candidate.areaM2);
       // When the explicit polygon represents essentially the same enclosed
@@ -704,7 +710,7 @@ export function reconstructRoomsFromWallFootprints(options: {
   if (axes.length < 3) {
     warnings.push(`Only ${axes.length} usable wall axes were extracted. At least three are required to construct enclosed room faces.`);
     const faces: PlanarRoomFace[] = [];
-    const explicitGeometryAssignments = applyExplicitSpaceGeometry(faces, options.semanticSpaces || [], minFaceAreaM2);
+    const explicitGeometryAssignments = applyExplicitSpaceGeometry(faces, options.semanticSpaces || [], minFaceAreaM2, axes.length === 0);
     const unmatchedSemanticSpaces = associateSemanticSpaces(
       faces,
       options.semanticSpaces || [],
@@ -736,10 +742,10 @@ export function reconstructRoomsFromWallFootprints(options: {
   const faces = extractFaces(nodes, edges, minFaceAreaM2);
   const wallGraphFaceCount = faces.length;
 
-  const explicitGeometryAssignments = applyExplicitSpaceGeometry(faces, options.semanticSpaces || [], minFaceAreaM2);
+  const explicitGeometryAssignments = applyExplicitSpaceGeometry(faces, options.semanticSpaces || [], minFaceAreaM2, false);
   if (!wallGraphFaceCount && !faces.length) warnings.push("The wall planar graph did not contain any closed interior faces, and no valid explicit IfcSpace geometry could recover a room. Inspect disconnected wall ends, missing partitions and floor-level assignment.");
   else if (!wallGraphFaceCount && faces.some((face) => face.geometrySource === "ifc-space-step-profile")) warnings.push("No closed wall-graph faces were found; explicit IFC STEP IfcSpace profiles supplied the room footprints. Verify alignment with room-bounding walls before editing.");
-  else if (!wallGraphFaceCount && faces.some((face) => face.geometrySource === "ifc-space-body-envelope")) warnings.push("No closed wall-graph faces were found; room geometry was recovered from convex envelopes of IfcSpace body meshes. Treat these fallback outlines as low-confidence and review them before editing.");
+  else if (!wallGraphFaceCount && faces.some((face) => face.geometrySource === "ifc-space-body-envelope")) warnings.push("No closed wall-graph faces were found; room geometry was recovered from convex envelopes of IfcSpace body meshes. Treat these outlines as low-confidence and review them before editing.");
   faces.sort((a, b) => a.center.y - b.center.y || a.center.x - b.center.x || b.areaM2 - a.areaM2);
   const unmatchedSemanticSpaces = associateSemanticSpaces(
     faces,
