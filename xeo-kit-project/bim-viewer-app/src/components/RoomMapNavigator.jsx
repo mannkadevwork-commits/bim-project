@@ -19,11 +19,8 @@ const roomName = (room, roomProperties, index = 0) => (
 
 const isTwoDAuthoredRoom = (room) => (
   room?.navigationSource === '2d-authored'
-  || room?.navigationSource === 'ifc-boundary-override'
   || room?.source === 'manual'
-  || room?.source === '2d-authored'
-  || room?.isBoundaryOverride === true
-  || ['split-area', 'ifc-wall-loop', 'ifc-area-region', 'ifc-boundary-edit'].includes(room?.metadata?.authoringMode)
+  || room?.metadata?.authoringMode === 'split-area'
 );
 
 const ringPath = (points = []) => {
@@ -71,8 +68,6 @@ export const RoomMapNavigator = ({
   const [manualLevelId, setManualLevelId] = useState('');
   const [hoveredRoomId, setHoveredRoomId] = useState(null);
   const [roomSearch, setRoomSearch] = useState('');
-  const [entryViewPreset, setEntryViewPreset] = useState('auto');
-  const [entryEyeHeight, setEntryEyeHeight] = useState('1.55');
   const [refreshVersion, setRefreshVersion] = useState(0);
   const [planState, setPlanState] = useState({ status: 'idle', plan: null, error: '' });
 
@@ -140,11 +135,10 @@ export const RoomMapNavigator = ({
     };
   }, [jobId, expectedSourceSha256, refreshVersion]);
 
-  const enterRoomWithCamera = (room) => onSelectRoom?.(room, {
-    cameraMode: 'room-lock',
-    viewPreset: entryViewPreset,
-    eyeHeight: Number(entryEyeHeight) || 1.55,
-  });
+  // Selecting a room opens its editing workspace first. Walking is an explicit
+  // action from the room workspace, so map selection never unexpectedly drops
+  // the user into first-person navigation.
+  const enterRoomWithCamera = (room) => onSelectRoom?.(room, { cameraMode: 'focus' });
   const activeName = activeRoom ? roomName(activeRoom, roomProperties) : 'Choose a room';
   const shell = isDarkMode
     ? 'border-slate-700/80 bg-[#101a2b] text-slate-100'
@@ -332,8 +326,8 @@ export const RoomMapNavigator = ({
             <p className={`text-[8px] ${muted}`}>
               {activeRoom
                 ? (roomCameraMode === 'locked'
-                  ? `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Inside room · drag to look · WASD to move · scroll to walk`
-                  : `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Free camera · building visible`)
+                  ? `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Walk mode · drag to look · WASD to move · scroll to walk`
+                  : `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Room focus · orbit and pan stay room-scoped`)
                 : (visibleRooms.length ? 'Choose any imported IFC room or 2D region to edit it' : 'No rooms detected on this floor')}
             </p>
           </div>
@@ -342,8 +336,8 @@ export const RoomMapNavigator = ({
           )}
         </div>
         <div className={`grid grid-cols-2 gap-1 rounded-lg p-1 ${isDarkMode ? 'bg-slate-950/70' : 'bg-slate-100'}`}>
-          <button type="button" onClick={() => onRoomCameraModeChange?.('locked')} disabled={!activeRoom} className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[9px] font-bold disabled:opacity-40 ${roomCameraMode === 'locked' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Keep the camera inside the selected room boundary"><LockKeyhole className="h-3.5 w-3.5" /> Room lock</button>
-          <button type="button" onClick={() => onRoomCameraModeChange?.('free')} className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[9px] font-bold ${roomCameraMode === 'free' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Release the room boundary and show the full building without moving the camera"><Orbit className="h-3.5 w-3.5" /> Free view</button>
+          <button type="button" onClick={() => onRoomCameraModeChange?.('locked')} disabled={!activeRoom} className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[9px] font-bold disabled:opacity-40 ${roomCameraMode === 'locked' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Enter first-person Walk mode and keep camera movement inside the selected room"><LockKeyhole className="h-3.5 w-3.5" /> Walk · locked</button>
+          <button type="button" onClick={() => onRoomCameraModeChange?.('free')} className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[9px] font-bold ${roomCameraMode === 'free' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Orbit around the selected room. The focus point stays within its boundary; choose Ghost or Building for more context"><Orbit className="h-3.5 w-3.5" /> Focus view</button>
         </div>
       </div>
     </section>

@@ -738,6 +738,16 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     projectStateHydratedRef
   );
 
+  // Keep the latest camera actions available to effects without depending on
+  // the hook's per-render actions wrapper object.
+  const roomCameraActionsRef = useRef({});
+  roomCameraActionsRef.current = {
+    selectRoom: engineActions.selectRoom,
+    focusRoomForEditing: engineActions.camera?.focusRoomForEditing,
+    updateRoomFocusRoom: engineActions.camera?.updateRoomFocusRoom,
+    setRoomBoundaryLock: engineActions.camera?.setRoomBoundaryLock,
+  };
+
   // Keep source IFC wall visibility and authored parametric replacements in one
   // project-history transaction. Undo therefore restores both the native wall
   // and the sketch document instead of leaving two coincident wall meshes.
@@ -916,14 +926,20 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
       return true;
     }
 
-    // Free view keeps the current camera pose and selected room, releases the
-    // room boundary clamp, and restores the complete building so navigation
-    // outside the room remains useful. It does not force a camera trip to the
-    // building overview.
+    // Focus view is the room-editing orbit: the look target remains inside the
+    // selected polygon and camera distance stays at a room-sized scale. Context
+    // visibility is controlled separately by Room / Ghost / Building buttons.
+    if (!room) return false;
     engineActions.camera.setRoomBoundaryLock?.(false);
+    engineActions.selectRoom?.(room);
+    activeRoomContextRef.current = room;
+    setActiveRoomContext(room);
     setRoomCameraMode('free');
-    setRoomVisibilityMode('full-building');
-    return true;
+    setRoomVisibilityMode('room-only');
+    const focused = engineActions.camera.focusRoomForEditing?.(room, { duration: 0.75 });
+    setIsRoomFocusEditing(Boolean(focused));
+    setCameraProjection('perspective');
+    return Boolean(focused);
   }, [activeRoomContext, engineState.selectedRoom, engineActions, selectRoomInEditor]);
 
   useEffect(() => {
@@ -935,17 +951,22 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
         === String(engineState.selectedRoom.id);
       activeRoomContextRef.current = engineState.selectedRoom;
       setActiveRoomContext(engineState.selectedRoom);
-      setIsRoomFocusEditing(true);
-      // Room-map selection sets the requested camera mode before the engine's
-      // selectedRoom state updates. Do not overwrite Room lock with Free view
-      // during that same selection cycle. Viewport selections still default to
-      // free/orbit mode.
+      // The room navigator owns the requested mode. In particular, selecting
+      // a room for Walk must not be re-labelled as orbit editing by this effect.
       if (!wasSelectedFromRoomNavigator) {
         setRoomCameraMode('free');
         setRoomVisibilityMode('room-only');
+        if (engineState.navMode === 'firstPerson') {
+          setIsRoomFocusEditing(false);
+        } else {
+          const focused = roomCameraActionsRef.current.focusRoomForEditing?.(engineState.selectedRoom, { duration: 0.85 });
+          setIsRoomFocusEditing(Boolean(focused));
+        }
       }
     }
-  }, [engineState.selectedRoom]);
+  // The selected room and navigation mode are the actual state dependencies;
+  // camera actions are read through the latest-action ref above.
+  }, [engineState.selectedRoom, engineState.navMode]);
 
   // Keep the selected 3D room, room-only visibility filter and boundary lock in
   // sync with the latest 2D sketch document. This matters when a user redraws a
@@ -958,12 +979,13 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     if (activeRoomContextRef.current !== updatedRoom) {
       activeRoomContextRef.current = updatedRoom;
       setActiveRoomContext(updatedRoom);
-      if (String(engineState.selectedRoom?.id || '') === activeId) engineActions.selectRoom?.(updatedRoom);
-      if (roomCameraMode === 'locked') engineActions.camera.setRoomBoundaryLock?.(true, updatedRoom);
+      if (String(engineState.selectedRoom?.id || '') === activeId) roomCameraActionsRef.current.selectRoom?.(updatedRoom);
+      if (roomCameraMode === 'locked') roomCameraActionsRef.current.setRoomBoundaryLock?.(true, updatedRoom);
+      else if (isRoomFocusEditing) roomCameraActionsRef.current.updateRoomFocusRoom?.(updatedRoom);
       // The activeRoomContext update below drives the existing reversible
       // RoomVisibilityController effect with this latest boundary.
     }
-  }, [roomNavigationModel.rooms, engineState.selectedRoom, engineActions, roomCameraMode, roomVisibilityMode]);
+  }, [roomNavigationModel.rooms, engineState.selectedRoom, roomCameraMode, roomVisibilityMode, isRoomFocusEditing]);
 
   useEffect(() => {
     if (roomCameraMode === 'locked' && engineState.navMode !== 'firstPerson') {
@@ -2431,6 +2453,20 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           onDrop={handleDrop}
           style={{ width: '100%', height: '100%', display: 'block', outline: 'none', touchAction: 'none' }}
         />
+        {activeRoomContext && isRoomFocusEditing && engineState.navMode !== 'firstPerson' && !showSketchEditor && (
+          <div className="absolute top-[76px] left-1/2 z-30 -translate-x-1/2 pointer-events-none">
+            <div className={`rounded-xl border px-3 py-2 shadow-xl backdrop-blur-xl ${isDarkMode ? 'border-orange-400/25 bg-slate-950/88 text-slate-100' : 'border-orange-200 bg-white/95 text-slate-800'}`}>
+              <div className="flex items-center justify-center gap-2 text-[10px] font-extrabold tracking-wide">
+                <span className="h-1.5 w-1.5 rounded-full bg-orange-400" />
+                ROOM FOCUS · {activeRoomLabel || 'SELECTED ROOM'}
+                <span className="rounded px-1.5 py-0.5 text-[8px] font-bold bg-orange-500/15 text-orange-500">ORBIT EDIT</span>
+              </div>
+              <p className={`mt-1 text-center text-[9px] ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+                Orbit to inspect · Pan stays within the room · Scroll to zoom · Walk to enter at eye level
+              </p>
+            </div>
+          </div>
+        )}
         {activeRoomContext && engineState.navMode === 'firstPerson' && (
           <div className="absolute top-[76px] left-1/2 z-30 -translate-x-1/2 pointer-events-none">
             <div className={`rounded-xl border px-3 py-2 shadow-xl backdrop-blur-xl ${isDarkMode ? 'border-cyan-500/25 bg-slate-950/85 text-slate-100' : 'border-sky-200 bg-white/95 text-slate-800'}`}>

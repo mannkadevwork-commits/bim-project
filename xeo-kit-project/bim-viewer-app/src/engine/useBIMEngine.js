@@ -2767,10 +2767,14 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
   useEffect(() => {
     if (viewerRef.current) {
       const control = viewerRef.current.cameraControl;
+      const roomFocusEditing = cameraManagerRef.current?.isRoomFocusEditing?.() === true;
       control.navMode = navMode;
       control.active = true;
-      control.followPointer = navMode === 'orbit';
-      control.smartPivot = navMode === 'orbit';
+      // Orbit mode normally follows the pointer and uses SDK smart pivots.
+      // Room Focus deliberately disables both so the selected room remains the
+      // stable pivot; the CameraManager also constrains that pivot to the room.
+      control.followPointer = navMode === 'orbit' && !roomFocusEditing;
+      control.smartPivot = navMode === 'orbit' && !roomFocusEditing;
       if (navMode === 'firstPerson') control.constrainVertical = true;
     }
   }, [navMode]);
@@ -3164,6 +3168,14 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
           setNavMode(isPlan ? 'planView' : 'orbit');
           return cameraManagerRef.current?.focusRoom(room, mode, duration);
         },
+        // Room Focus is the orbit-editing camera; Walk remains a separate
+        // first-person mode with its own polygon movement clamp.
+        focusRoomForEditing: (room, options = {}) => {
+          if (!room?.id) return false;
+          setNavMode('orbit');
+          return cameraManagerRef.current?.focusRoomForEditing(room, options) || false;
+        },
+        updateRoomFocusRoom: (room) => cameraManagerRef.current?.updateRoomFocusRoom(room) || false,
         enterRoom: (room, options = {}) => {
           if (!room?.id) return false;
           setNavMode('firstPerson');
