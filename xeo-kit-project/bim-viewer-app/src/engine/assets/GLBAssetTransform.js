@@ -349,6 +349,82 @@ export const getGLBPlacementTarget = (model) => {
 };
 
 /**
+ * Resolve the renderer-facing root TRS from the canonical semantic GLB state.
+ *
+ * The hybrid Three.js renderer must not prefer SceneModel.worldMatrix/model.matrix
+ * when a normalized GLB has a canonical transform. The resize path writes a
+ * matrix while placement/restore writes TRS + _glbTransformState; depending on
+ * which path last touched the SceneModel, its exposed matrix can lag behind the
+ * saved semantic transform. Returning a renderer TRS derived from the semantic
+ * pivot gives both paths the same visible result without changing Xeokit's
+ * interaction model or the persisted project schema.
+ */
+export const getGLBCanonicalRendererTransform = (model) => {
+  const state = model?._glbTransformState;
+  const normalization = getGLBNormalization(model);
+  const isVector3 = (value) => (
+    (Array.isArray(value) || ArrayBuffer.isView(value)) &&
+    value.length === 3 &&
+    Array.from(value).every(Number.isFinite)
+  );
+
+  if (
+    state?.version !== GLB_TRANSFORM_VERSION ||
+    !normalization ||
+    !isVector3(normalization.pivotLocal) ||
+    !isVector3(state.target) ||
+    !isVector3(state.rotation) ||
+    !isVector3(state.scale)
+  ) {
+    return null;
+  }
+
+  const target = sanitizePosition(state.target);
+  const rotation = sanitizeRotation(state.rotation);
+  const scale = sanitizeScale(state.scale);
+  const pivotLocal = vector3(normalization.pivotLocal, [0, 0, 0]);
+  const transformedPivot = transformLocalPoint(pivotLocal, rotation, scale);
+
+  return {
+    position: [
+      target[0] - transformedPivot[0],
+      target[1] - transformedPivot[1],
+      target[2] - transformedPivot[2],
+    ],
+    rotation,
+    scale,
+    target,
+    pivotLocal,
+    version: GLB_TRANSFORM_VERSION,
+    source: 'canonical-glb-transform',
+  };
+};
+
+/**
+ * Select the transform representation that the hybrid GLB renderer should use.
+ * Canonical v3 state wins over SDK matrices; legacy assets retain the existing
+ * worldMatrix -> matrix -> TRS fallback order.
+ */
+export const resolveGLBRendererTransform = (model) => {
+  const canonical = getGLBCanonicalRendererTransform(model);
+  if (canonical) return { kind: 'canonical', ...canonical };
+
+  const worldMatrix = matrix16(model?.worldMatrix);
+  if (worldMatrix) return { kind: 'matrix', matrix: worldMatrix, source: 'worldMatrix' };
+
+  const localMatrix = matrix16(model?.matrix);
+  if (localMatrix) return { kind: 'matrix', matrix: localMatrix, source: 'matrix' };
+
+  return {
+    kind: 'trs',
+    position: sanitizePosition(model?.position),
+    rotation: sanitizeRotation(model?.rotation),
+    scale: sanitizeScale(model?.scale),
+    source: 'model-trs',
+  };
+};
+
+/**
  * Apply the canonical GLB placement contract.
  * `targetPosition` is the semantic world position of the normalized pivot.
  */

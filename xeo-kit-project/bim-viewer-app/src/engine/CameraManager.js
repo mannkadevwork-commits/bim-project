@@ -1,4 +1,4 @@
-import { clampCameraEyeToRoom, getRoomInteriorCameraPose, getRoomOverviewCameraPose, resolveRoomCameraMovement } from './roomCameraGeometry.js';
+import { findRoomInteriorPoint, getRoomInteriorCameraPose, getRoomOverviewCameraPose, resolveRoomCameraMovement } from './roomCameraGeometry.js';
 
 const PRESETS = {
   top: { direction: [0, 1, 0], up: [0, 0, -1], projection: 'ortho' },
@@ -60,6 +60,12 @@ export class CameraManager {
     this.applyingRoomBoundaryClamp = false;
     this.lastSafeRoomEye = null;
     this.savedRoomControlSettings = null;
+    this.roomFocusBoundaryRoom = null;
+    this.roomFocusBoundarySubscription = null;
+    this.applyingRoomFocusClamp = false;
+    this.lastSafeRoomFocusLook = null;
+    this.roomFocusRadius = 0;
+    this.savedRoomFocusControlSettings = null;
 
     if (this.flight) {
       this.flight.duration = this.defaultDuration;
@@ -94,26 +100,187 @@ export class CameraManager {
    * target while the user rotates, pans and zooms around a room or selected item.
    * Walk mode remains a separate first-person interaction.
    */
-  setRoomFocusEditing(active) {
+  setRoomFocusEditing(active, room = this.activeRoom) {
     this.roomFocusEditing = Boolean(active);
     this.setRoomBoundaryLock(false);
     this.configureRoomNavigation(false);
-    if (!this.control) return this.roomFocusEditing;
+
+    this.setRoomFocusBoundaryLock(false);
+    if (this.roomFocusEditing && room?.id) this.activeRoom = room;
+    if (!this.control) {
+      if (!this.roomFocusEditing) this.setRoomFocusBoundaryLock(false);
+      return this.roomFocusEditing;
+    }
 
     this.control.active = true;
     if (this.roomFocusEditing) {
       this.control.navMode = 'orbit';
       this.control.followPointer = false;
       this.control.smartPivot = false;
-    } else if (this.control.navMode === 'orbit') {
-      this.control.followPointer = true;
-      this.control.smartPivot = true;
-    }
-    if (!this.roomFocusEditing) {
+      this.saveAndApplyRoomFocusControlProfile();
+    } else {
+      this.setRoomFocusBoundaryLock(false);
+      this.restoreRoomFocusControlProfile();
+      if (this.control.navMode === 'orbit') {
+        this.control.followPointer = true;
+        this.control.smartPivot = true;
+      }
       this.focusTarget = null;
       this.activeRoom = null;
+      this.roomFocusRadius = 0;
     }
     return this.roomFocusEditing;
+  }
+
+  saveAndApplyRoomFocusControlProfile() {
+    const control = this.control;
+    if (!control) return;
+    const keys = [
+      'keyboardDollyRate', 'keyboardPanRate', 'keyboardRotationRate',
+      'dragRotationRate', 'dollyInertia', 'panInertia', 'rotationInertia',
+      'followPointer', 'smartPivot',
+    ];
+    if (!this.savedRoomFocusControlSettings) {
+      this.savedRoomFocusControlSettings = Object.fromEntries(keys.map((key) => [key, control[key]]));
+    }
+    // A smaller, predictable orbit profile is easier to use in a 3–5 m room.
+    // Wheel zoom remains handled by zoomToPointer so it can respect room bounds.
+    control.keyboardDollyRate = 3.2;
+    control.keyboardPanRate = 1.6;
+    control.keyboardRotationRate = 58;
+    control.dragRotationRate = 210;
+    control.dollyInertia = 0;
+    control.panInertia = 0.08;
+    control.rotationInertia = 0.06;
+    control.followPointer = false;
+    control.smartPivot = false;
+  }
+
+  restoreRoomFocusControlProfile() {
+    if (!this.control || !this.savedRoomFocusControlSettings) return;
+    for (const [key, value] of Object.entries(this.savedRoomFocusControlSettings)) {
+      if (value !== undefined) this.control[key] = value;
+    }
+    this.savedRoomFocusControlSettings = null;
+  }
+
+  getRoomFocusDistanceLimits() {
+    const radius = Math.max(0.75, Number(this.roomFocusRadius || this.focusTarget?.radius || 2.5));
+    return {
+      min: Math.max(0.7, Math.min(1.35, radius * 0.38)),
+      max: Math.max(5.8, radius * 2.85),
+    };
+  }
+
+  clampRoomFocusEye(look, desiredEye) {
+    if (!Array.isArray(look) || !Array.isArray(desiredEye)) return desiredEye;
+    const vector = desiredEye.slice(0, 3).map((value, index) => Number(value) - Number(look[index]));
+    if (!vector.every(Number.isFinite)) return desiredEye;
+    const distance = Math.hypot(...vector);
+    if (!Number.isFinite(distance) || distance < 1e-6) return desiredEye;
+    const limits = this.getRoomFocusDistanceLimits();
+    const nextDistance = Math.max(limits.min, Math.min(limits.max, distance));
+    const scale = nextDistance / distance;
+    return look.slice(0, 3).map((value, index) => Number(value) + vector[index] * scale);
+  }
+
+  /**
+   * Locks the orbit pivot (camera look point), not the orbit eye, to the active
+   * room polygon. The eye is intentionally allowed above/outside the footprint
+   * so users can inspect walls and furniture from a useful three-quarter view.
+   * Pan is clipped to the room; zoom distance is kept within a room-sized range.
+   */
+  setRoomFocusBoundaryLock(enabled, room = this.activeRoom) {
+    if (this.roomFocusBoundarySubscription && this.camera?.off) {
+      this.camera.off(this.roomFocusBoundarySubscription);
+    }
+    this.roomFocusBoundarySubscription = null;
+    this.roomFocusBoundaryRoom = null;
+    this.lastSafeRoomFocusLook = null;
+    this.applyingRoomFocusClamp = false;
+
+    if (!enabled) return true;
+    if (!this.roomFocusEditing || this.control?.navMode !== 'orbit' || !this.camera?.on
+      || !room?.id || !Array.isArray(room?.boundary?.outer) || room.boundary.outer.length < 3) return false;
+
+    this.activeRoom = room;
+    this.roomFocusBoundaryRoom = room;
+    const interior = findRoomInteriorPoint(room, 48, { avoidFurniture: false });
+    if (!interior) return false;
+
+    const floorY = Number.isFinite(Number(room.floorY)) ? Number(room.floorY) : 0;
+    const ceilingY = Number.isFinite(Number(room.recommendedCeilingY)) ? Number(room.recommendedCeilingY) : floorY + 2.8;
+    const fallbackLook = [interior.x, floorY + Math.max(0.8, Math.min(ceilingY - floorY - 0.2, (ceilingY - floorY) * 0.42)), interior.z];
+    const currentLook = Array.from(this.camera.look || fallbackLook).slice(0, 3).map(Number);
+    const seedLook = this.lastSafeRoomFocusLook || fallbackLook;
+    const initialLook = resolveRoomCameraMovement(room, seedLook, currentLook, { margin: 0.14, samples: 48 }) || fallbackLook;
+    const currentEye = Array.from(this.camera.eye || []).slice(0, 3).map(Number);
+    if (currentEye.length === 3 && currentEye.every(Number.isFinite)) {
+      const shift = initialLook.map((value, index) => value - currentLook[index]);
+      this.applyingRoomFocusClamp = true;
+      try {
+        this.camera.look = initialLook;
+        this.camera.eye = currentEye.map((value, index) => value + shift[index]);
+        this.camera.eye = this.clampRoomFocusEye(initialLook, this.camera.eye);
+      } finally {
+        this.applyingRoomFocusClamp = false;
+      }
+    }
+    this.lastSafeRoomFocusLook = [...initialLook];
+    if (this.focusTarget) this.focusTarget.center = [...initialLook];
+
+    const applyFocusClamp = () => {
+      if (this.applyingRoomFocusClamp || !this.roomFocusEditing || !this.roomFocusBoundaryRoom || !this.camera) return;
+      if (this.control?.navMode !== 'orbit') return;
+      const active = this.roomFocusBoundaryRoom;
+      const look = Array.from(this.camera.look || []).slice(0, 3).map(Number);
+      const eye = Array.from(this.camera.eye || []).slice(0, 3).map(Number);
+      if (look.length !== 3 || eye.length !== 3 || !look.every(Number.isFinite) || !eye.every(Number.isFinite)) return;
+
+      const previousLook = this.lastSafeRoomFocusLook || fallbackLook;
+      const resolvedLook = resolveRoomCameraMovement(active, previousLook, look, { margin: 0.14, samples: 48 });
+      if (!resolvedLook || !resolvedLook.every(Number.isFinite)) return;
+      const nextEyeFromPan = eye.map((value, index) => value + (resolvedLook[index] - look[index]));
+      const boundedEye = this.clampRoomFocusEye(resolvedLook, nextEyeFromPan);
+      const lookMoved = Math.hypot(...resolvedLook.map((value, index) => value - look[index])) > 0.001;
+      const eyeMoved = Math.hypot(...boundedEye.map((value, index) => value - eye[index])) > 0.001;
+      this.lastSafeRoomFocusLook = [...resolvedLook];
+      // Keep wheel zoom and camera presets centred on the latest valid pivot
+      // after the user pans; otherwise the camera jumps back to the old centre.
+      if (this.focusTarget) this.focusTarget.center = [...resolvedLook];
+      if (!lookMoved && !eyeMoved) return;
+
+      this.applyingRoomFocusClamp = true;
+      try {
+        if (lookMoved) this.camera.look = resolvedLook;
+        if (eyeMoved) this.camera.eye = boundedEye;
+      } finally {
+        this.applyingRoomFocusClamp = false;
+      }
+    };
+
+    this.roomFocusBoundarySubscription = this.camera.on('viewMatrix', applyFocusClamp);
+    return Boolean(this.roomFocusBoundarySubscription);
+  }
+
+  updateRoomFocusRoom(room) {
+    if (!room?.id || !this.roomFocusEditing) return false;
+    this.activeRoom = room;
+    const pose = getRoomOverviewCameraPose(room, { fov: this.camera?.perspective?.fov || 54, padding: 1.22 });
+    if (pose) {
+      this.roomFocusRadius = pose.radius;
+      if (this.focusTarget?.kind === 'room' || String(this.focusTarget?.id || '') === String(room.id)) {
+        this.focusTarget = {
+          ...this.focusTarget,
+          kind: 'room',
+          id: String(room.id),
+          center: [...pose.look],
+          aabb: pose.aabb,
+          radius: pose.radius,
+        };
+      }
+    }
+    return this.setRoomFocusBoundaryLock(true, room);
   }
 
   /**
@@ -287,8 +454,9 @@ export class CameraManager {
     const pose = getRoomOverviewCameraPose(room, { fov, padding: 1.22 });
     if (!pose) return false;
 
-    this.setRoomFocusEditing(true);
+    this.setRoomFocusEditing(true, room);
     this.activeRoom = room;
+    this.roomFocusRadius = pose.radius;
     this.camera.projection = 'perspective';
     if (this.camera.perspective) this.camera.perspective.fov = pose.fov;
     this.focusTarget = {
@@ -305,6 +473,10 @@ export class CameraManager {
       projection: 'perspective',
       duration,
       fit: false,
+    }, () => {
+      if (this.roomFocusEditing && String(this.activeRoom?.id || '') === String(room.id)) {
+        this.setRoomFocusBoundaryLock(true, room);
+      }
     });
     return pose;
   }
@@ -315,11 +487,15 @@ export class CameraManager {
     const bounds = Array.from(aabb).slice(0, 6).map(Number);
     if (!bounds.every(Number.isFinite)) return false;
 
-    const center = [
+    const requestedCenter = [
       (bounds[0] + bounds[3]) / 2,
       (bounds[1] + bounds[4]) / 2,
       (bounds[2] + bounds[5]) / 2,
     ];
+    const currentLookForFocus = Array.from(this.camera.look || requestedCenter).slice(0, 3).map(Number);
+    const center = this.activeRoom
+      ? (resolveRoomCameraMovement(this.activeRoom, this.lastSafeRoomFocusLook || currentLookForFocus, requestedCenter, { margin: 0.14, samples: 48 }) || requestedCenter)
+      : requestedCenter;
     const halfDiagonal = Math.hypot(
       bounds[3] - bounds[0],
       bounds[4] - bounds[1],
@@ -346,11 +522,11 @@ export class CameraManager {
       center[1] + direction[1] * distance,
       center[2] + direction[2] * distance,
     ];
-    const nextEye = this.activeRoom
-      ? (clampCameraEyeToRoom(this.activeRoom, center, desiredEye, { margin: Math.min(0.24, radius * 0.16) }) || desiredEye)
+    const nextEye = this.roomFocusEditing && this.activeRoom
+      ? this.clampRoomFocusEye(center, desiredEye)
       : desiredEye;
 
-    this.setRoomFocusEditing(true);
+    this.setRoomFocusEditing(true, this.activeRoom);
     this.camera.projection = 'perspective';
     this.focusTarget = {
       kind: targetKind,
@@ -359,6 +535,7 @@ export class CameraManager {
       aabb: bounds,
       radius,
     };
+    this.setRoomFocusBoundaryLock(false);
     this.flight.flyTo({
       eye: nextEye,
       look: center,
@@ -366,6 +543,8 @@ export class CameraManager {
       projection: 'perspective',
       duration,
       fit: false,
+    }, () => {
+      if (this.roomFocusEditing && this.activeRoom) this.setRoomFocusBoundaryLock(true, this.activeRoom);
     });
     return true;
   }
@@ -615,19 +794,17 @@ export class CameraManager {
 
     if (!Number.isFinite(distance) || distance < 0.001) return false;
 
-    const minimumFocusDistance = this.roomFocusEditing && this.focusTarget?.radius
-      ? Math.max(0.65, this.focusTarget.radius * 1.12)
-      : 0.05;
+    const focusLimits = this.roomFocusEditing ? this.getRoomFocusDistanceLimits() : { min: 0.05, max: Infinity };
     const effectiveFactor = direction > 0
-      ? Math.max(factor, minimumFocusDistance / distance)
-      : factor;
+      ? Math.max(factor, focusLimits.min / distance)
+      : Math.min(factor, focusLimits.max / distance);
     const desiredEye = [
       look[0] + vx * effectiveFactor,
       look[1] + vy * effectiveFactor,
       look[2] + vz * effectiveFactor,
     ];
-    const nextEye = this.roomFocusEditing && this.activeRoom && this.focusTarget?.center
-      ? (clampCameraEyeToRoom(this.activeRoom, this.focusTarget.center, desiredEye, { margin: 0.18 }) || desiredEye)
+    const nextEye = this.roomFocusEditing && this.focusTarget?.center
+      ? this.clampRoomFocusEye(look, desiredEye)
       : desiredEye;
 
     this.flight?.flyTo({
@@ -688,8 +865,8 @@ export class CameraManager {
       targetCenter[1] + direction[1] * distance,
       targetCenter[2] + direction[2] * distance,
     ];
-    const eye = preserveRoomFocus && this.activeRoom
-      ? (clampCameraEyeToRoom(this.activeRoom, targetCenter, desiredEye, { margin: 0.18 }) || desiredEye)
+    const eye = preserveRoomFocus
+      ? this.clampRoomFocusEye(targetCenter, desiredEye)
       : desiredEye;
 
     this.flight.flyTo({
@@ -748,10 +925,8 @@ export class CameraManager {
       ? Math.exp(zoomExponent)   // zoom out
       : Math.exp(-zoomExponent); // zoom in
 
-    const minDist = this.roomFocusEditing && this.focusTarget?.radius
-      ? Math.max(0.65, this.focusTarget.radius * 1.12)
-      : 0.05;
-    const newDist = Math.max(dist * factor, minDist);
+    const focusLimits = this.roomFocusEditing ? this.getRoomFocusDistanceLimits() : { min: 0.05, max: Infinity };
+    const newDist = Math.max(focusLimits.min, Math.min(focusLimits.max, dist * factor));
     const scale = newDist / dist;
 
     const desiredEye = [
@@ -759,8 +934,8 @@ export class CameraManager {
       target[1] + dy * scale,
       target[2] + dz * scale,
     ];
-    camera.eye = this.roomFocusEditing && this.activeRoom
-      ? (clampCameraEyeToRoom(this.activeRoom, target, desiredEye, { margin: 0.18 }) || desiredEye)
+    camera.eye = this.roomFocusEditing
+      ? this.clampRoomFocusEye(target, desiredEye)
       : desiredEye;
 
     // For ortho projection also scale the ortho frustum width.

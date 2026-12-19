@@ -380,3 +380,92 @@ test('switching to an orbit camera preset disposes the room boundary lock', () =
   assert.equal(manager.isRoomBoundaryLocked(), false);
   assert.equal(camera.listenerCount, 0);
 });
+
+test('room focus orbit keeps its pan target inside the room and preserves camera direction', async () => {
+  const { isPointInsideRoomFootprint } = await import('./roomCameraGeometry.js');
+  const { viewer, flights, camera, cameraControl } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room, { duration: 0.1 });
+
+  assert.equal(cameraControl.navMode, 'orbit');
+  assert.equal(camera.listenerCount, 0, 'the focus boundary is installed after the entry flight');
+  flights.at(-1).onComplete();
+  assert.equal(camera.listenerCount, 1);
+
+  const initialLook = [...camera.look];
+  const initialVector = camera.eye.map((value, index) => value - camera.look[index]);
+  const attemptedPan = [initialLook[0] + 30, initialLook[1], initialLook[2]];
+  const panDelta = attemptedPan.map((value, index) => value - initialLook[index]);
+  camera.look = attemptedPan;
+  camera.eye = camera.eye.map((value, index) => value + panDelta[index]);
+  camera.emit('viewMatrix');
+
+  assert.equal(isPointInsideRoomFootprint(room, { x: camera.look[0], z: camera.look[2] }), true);
+  assert.deepEqual(manager.focusTarget.center, [...camera.look], 'wheel zoom and view presets should follow the latest panned pivot');
+  const correctedVector = camera.eye.map((value, index) => value - camera.look[index]);
+  correctedVector.forEach((value, index) => {
+    assert.ok(Math.abs(value - initialVector[index]) < 1e-5, 'clamping pan must translate eye and look together');
+  });
+});
+
+test('room focus orbit limits zoom-out distance without forcing the orbit eye inside the floor polygon', async () => {
+  const { isPointInsideRoomFootprint } = await import('./roomCameraGeometry.js');
+  const { viewer, flights, camera } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room, { duration: 0.1 });
+  flights.at(-1).onComplete();
+
+  const look = [...camera.look];
+  const direction = camera.eye.map((value, index) => value - look[index]);
+  const originalDistance = Math.hypot(...direction);
+  camera.eye = look.map((value, index) => value + direction[index] * 8);
+  camera.emit('viewMatrix');
+
+  const distance = Math.hypot(...camera.eye.map((value, index) => value - camera.look[index]));
+  assert.ok(distance < originalDistance * 8, 'focus mode must clamp building-scale zoom-out');
+  assert.ok(distance <= manager.getRoomFocusDistanceLimits().max + 1e-4);
+  assert.equal(isPointInsideRoomFootprint(room, { x: camera.look[0], z: camera.look[2] }), true);
+  // A perspective orbit camera may sit above/outside the floor footprint; its
+  // pivot, not its eye, is the object being constrained in Room Focus.
+});
+
+test('updating a focused room polygon rebinds the orbit constraint to the new boundary', async () => {
+  const { isPointInsideRoomFootprint } = await import('./roomCameraGeometry.js');
+  const { viewer, flights, camera } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room, { duration: 0.1 });
+  flights.at(-1).onComplete();
+
+  const expanded = {
+    ...room,
+    boundary: { outer: [
+      { x: -1, z: -1 }, { x: 7, z: -1 }, { x: 7, z: 5 }, { x: -1, z: 5 },
+    ], holes: [] },
+  };
+  assert.equal(manager.updateRoomFocusRoom(expanded), true);
+  assert.equal(camera.listenerCount, 1, 'rebind must replace rather than duplicate the view listener');
+  camera.look = [20, camera.look[1], camera.look[2]];
+  camera.eye = [20 + 4, camera.eye[1], camera.eye[2]];
+  camera.emit('viewMatrix');
+  assert.equal(isPointInsideRoomFootprint(expanded, { x: camera.look[0], z: camera.look[2] }), true);
+  assert.equal(isPointInsideRoomFootprint(expanded, { x: manager.focusTarget.center[0], z: manager.focusTarget.center[2] }), true);
+  assert.equal(manager.activeRoom, expanded);
+});
+
+test('room focus and room walk are separate states; entering walk disposes the orbit constraint', () => {
+  const { viewer, flights, camera, cameraControl } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room, { duration: 0.1 });
+  flights.at(-1).onComplete();
+  assert.equal(manager.isRoomFocusEditing(), true);
+  assert.equal(camera.listenerCount, 1);
+
+  assert.ok(manager.enterRoom(room, { lockBoundary: true }));
+  assert.equal(manager.isRoomFocusEditing(), false);
+  assert.equal(manager.roomFocusBoundarySubscription, null);
+  assert.equal(cameraControl.navMode, 'firstPerson');
+  assert.equal(camera.listenerCount, 0, 'walk entry flight must not retain the orbit constraint');
+  flights.at(-1).onComplete();
+  assert.equal(manager.isRoomBoundaryLocked(), true);
+  assert.equal(camera.listenerCount, 1, 'only the first-person wall clamp should remain');
+});
