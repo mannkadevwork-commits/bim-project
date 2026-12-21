@@ -8,7 +8,7 @@ import {
   normalizeMatrix16,
   resolveGLBSourceUrl,
 } from './threeGLBRendererConfig.mjs';
-import { resolveGLBRendererTransform } from './GLBAssetTransform';
+import { getGLBTransformMatrix } from './GLBAssetTransform.js';
 
 const RESOURCE_TEXTURE_KEYS = new Set([
   'map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap',
@@ -98,11 +98,12 @@ const updateThreeCamera = (threeCamera, xeokitCamera) => {
 };
 
 const copyModelMatrixIfChanged = (group, model, record) => {
-  const transform = resolveGLBRendererTransform(model);
-
-  if (transform.kind === 'matrix') {
-    const matrix = transform.matrix;
-    let changed = record.lastTransformSource !== transform.source || !record.lastMatrix;
+  // The semantic GLB transform is authoritative. Prefer it over Xeokit's
+  // worldMatrix/matrix getters, which can remain stale when TRS setters and a
+  // previous direct matrix resize have both been used on the same SceneModel.
+  const matrix = getGLBTransformMatrix(model) || model?.worldMatrix || model?.matrix;
+  if (matrix && matrix.length === 16) {
+    let changed = !record.lastMatrix;
     if (!changed) {
       for (let i = 0; i < 16; i += 1) {
         if (Math.abs(Number(matrix[i]) - record.lastMatrix[i]) > 1e-7) { changed = true; break; }
@@ -110,45 +111,34 @@ const copyModelMatrixIfChanged = (group, model, record) => {
     }
     if (changed) {
       group.matrix.fromArray(matrix);
-      record.lastMatrix = [...matrix];
-      record.lastTRS = null;
-      record.lastTransformSource = transform.source;
+      record.lastMatrix = Array.from(matrix, Number);
       group.matrixWorldNeedsUpdate = true;
       group.updateMatrixWorld(true);
     }
     return;
   }
 
-  // Normalized GLBs always render from their canonical semantic pivot/rotation/
-  // scale. This avoids a stale SceneModel matrix overriding a correctly restored
-  // saved transform. Legacy GLBs without canonical metadata use the TRS fallback.
-  const signature = [
-    ...transform.position,
-    ...transform.rotation,
-    ...transform.scale,
-  ];
-  const unchanged = record.lastTransformSource === transform.kind
-    && record.lastTRS
-    && signature.every((value, index) => Math.abs(value - record.lastTRS[index]) <= 1e-7);
-  if (unchanged) return;
-
+  // Compatibility fallback for SDK versions without a model matrix getter.
+  const position = model?.position || [0, 0, 0];
+  const rotation = model?.rotation || [0, 0, 0];
+  const signature = [...position, ...rotation, ...(model?.scale || [1, 1, 1])].map(Number);
+  if (record.lastTRS && signature.every((value, index) => Math.abs(value - record.lastTRS[index]) <= 1e-7)) return;
   const q = new THREE.Quaternion().setFromEuler(new THREE.Euler(
-    THREE.MathUtils.degToRad(Number(transform.rotation[0]) || 0),
-    THREE.MathUtils.degToRad(Number(transform.rotation[1]) || 0),
-    THREE.MathUtils.degToRad(Number(transform.rotation[2]) || 0),
+    THREE.MathUtils.degToRad(Number(rotation[0]) || 0),
+    THREE.MathUtils.degToRad(Number(rotation[1]) || 0),
+    THREE.MathUtils.degToRad(Number(rotation[2]) || 0),
     'XYZ',
   ));
   group.matrix.compose(
-    new THREE.Vector3(...transform.position),
+    new THREE.Vector3(Number(position[0]) || 0, Number(position[1]) || 0, Number(position[2]) || 0),
     q,
-    new THREE.Vector3(...transform.scale),
+    new THREE.Vector3(Number(model?.scale?.[0]) || 1, Number(model?.scale?.[1]) || 1, Number(model?.scale?.[2]) || 1),
   );
   record.lastTRS = signature;
-  record.lastMatrix = null;
-  record.lastTransformSource = transform.kind;
   group.matrixWorldNeedsUpdate = true;
   group.updateMatrixWorld(true);
 };
+
 const syncClippingPlanes = (renderer, viewer, state) => {
   const source = Object.values(viewer?.scene?.sectionPlanes || {}).filter((plane) => plane?.active !== false);
   const parts = [];

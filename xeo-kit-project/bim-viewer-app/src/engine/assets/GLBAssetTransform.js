@@ -154,6 +154,56 @@ export const transformPointByMatrix = (point, matrix) => {
 };
 
 /**
+ * Compose the one authoritative GLB local-to-world matrix.
+ *
+ * `targetPosition` is the world position of the normalized semantic pivot,
+ * not the imported SceneModel origin. The root translation is therefore
+ * derived from the same pivot/rotation/scale contract used by placement.
+ *
+ * Matrix layout is column-major (Xeokit + Three.js compatible), and rotation
+ * order matches transformLocalPoint(): scale, then Rx, Ry, and Rz.
+ */
+export const composeGLBTransformMatrix = (targetPosition, rotation, scale, pivotLocal = [0, 0, 0]) => {
+  const target = sanitizePosition(targetPosition);
+  const r = sanitizeRotation(rotation);
+  const s = sanitizeScale(scale);
+  const pivot = vector3(pivotLocal, [0, 0, 0]);
+
+  const rx = r[0] * Math.PI / 180;
+  const ry = r[1] * Math.PI / 180;
+  const rz = r[2] * Math.PI / 180;
+  const cx = Math.cos(rx), sx = Math.sin(rx);
+  const cy = Math.cos(ry), sy = Math.sin(ry);
+  const cz = Math.cos(rz), sz = Math.sin(rz);
+
+  // R = Rz * Ry * Rx. Keep these row/column terms aligned with
+  // transformLocalPoint() so an arbitrary non-zero pivot maps exactly to target.
+  const r00 = cz * cy;
+  const r01 = cz * sy * sx - sz * cx;
+  const r02 = cz * sy * cx + sz * sx;
+  const r10 = sz * cy;
+  const r11 = sz * sy * sx + cz * cx;
+  const r12 = sz * sy * cx - cz * sx;
+  const r20 = -sy;
+  const r21 = cy * sx;
+  const r22 = cy * cx;
+
+  const transformedPivot = transformLocalPoint(pivot, r, s);
+  const rootPosition = [
+    target[0] - transformedPivot[0],
+    target[1] - transformedPivot[1],
+    target[2] - transformedPivot[2],
+  ];
+
+  return [
+    r00 * s[0], r10 * s[0], r20 * s[0], 0,
+    r01 * s[1], r11 * s[1], r21 * s[1], 0,
+    r02 * s[2], r12 * s[2], r22 * s[2], 0,
+    rootPosition[0], rootPosition[1], rootPosition[2], 1,
+  ];
+};
+
+/**
  * Fallback only: once an asset has been loaded without a source descriptor,
  * xeokit's initial AABB is already expressed in the GLB scene coordinate frame.
  * Do not invert model.matrix here: model.matrix represents the external runtime
@@ -349,132 +399,10 @@ export const getGLBPlacementTarget = (model) => {
 };
 
 /**
- * Resolve the renderer-facing root TRS from the canonical semantic GLB state.
- *
- * The hybrid Three.js renderer must not prefer SceneModel.worldMatrix/model.matrix
- * when a normalized GLB has a canonical transform. The resize path writes a
- * matrix while placement/restore writes TRS + _glbTransformState; depending on
- * which path last touched the SceneModel, its exposed matrix can lag behind the
- * saved semantic transform. Returning a renderer TRS derived from the semantic
- * pivot gives both paths the same visible result without changing Xeokit's
- * interaction model or the persisted project schema.
- */
-export const getGLBCanonicalRendererTransform = (model) => {
-  const state = model?._glbTransformState;
-  const normalization = getGLBNormalization(model);
-  const isVector3 = (value) => (
-    (Array.isArray(value) || ArrayBuffer.isView(value)) &&
-    value.length === 3 &&
-    Array.from(value).every(Number.isFinite)
-  );
-
-  if (
-    state?.version !== GLB_TRANSFORM_VERSION ||
-    !normalization ||
-    !isVector3(normalization.pivotLocal) ||
-    !isVector3(state.target) ||
-    !isVector3(state.rotation) ||
-    !isVector3(state.scale)
-  ) {
-    return null;
-  }
-
-  const target = sanitizePosition(state.target);
-  const rotation = sanitizeRotation(state.rotation);
-  const scale = sanitizeScale(state.scale);
-  const pivotLocal = vector3(normalization.pivotLocal, [0, 0, 0]);
-  const transformedPivot = transformLocalPoint(pivotLocal, rotation, scale);
-
-  return {
-    position: [
-      target[0] - transformedPivot[0],
-      target[1] - transformedPivot[1],
-      target[2] - transformedPivot[2],
-    ],
-    rotation,
-    scale,
-    target,
-    pivotLocal,
-    version: GLB_TRANSFORM_VERSION,
-    source: 'canonical-glb-transform',
-  };
-};
-
-/**
- * Select the transform representation that the hybrid GLB renderer should use.
- * Canonical v3 state wins over SDK matrices; legacy assets retain the existing
- * worldMatrix -> matrix -> TRS fallback order.
- */
-export const resolveGLBRendererTransform = (model) => {
-  const canonical = getGLBCanonicalRendererTransform(model);
-  if (canonical) return { kind: 'canonical', ...canonical };
-
-  const worldMatrix = matrix16(model?.worldMatrix);
-  if (worldMatrix) return { kind: 'matrix', matrix: worldMatrix, source: 'worldMatrix' };
-
-  const localMatrix = matrix16(model?.matrix);
-  if (localMatrix) return { kind: 'matrix', matrix: localMatrix, source: 'matrix' };
-
-  return {
-    kind: 'trs',
-    position: sanitizePosition(model?.position),
-    rotation: sanitizeRotation(model?.rotation),
-    scale: sanitizeScale(model?.scale),
-    source: 'model-trs',
-  };
-};
-
-/**
  * Apply the canonical GLB placement contract.
  * `targetPosition` is the semantic world position of the normalized pivot.
  */
 export const applyGLBPlacementTransform = (model, targetPosition, rotation, scale) => {
-  if (!model) return null;
-
-  const target = sanitizePosition(targetPosition);
-  const nextRotation = sanitizeRotation(rotation);
-  const nextScale = sanitizeScale(scale);
-  const pivot = getGLBLocalPivot(model);
-  const transformedPivot = transformLocalPoint(pivot, nextRotation, nextScale);
-
-  model.rotation = [...nextRotation];
-  model.scale = [...nextScale];
-  model.position = [
-    target[0] - transformedPivot[0],
-    target[1] - transformedPivot[1],
-    target[2] - transformedPivot[2],
-  ];
-
-  // Keep one semantic source of truth for GLB transforms. This prevents a
-  // resize path that writes model.matrix from silently fighting the normalized
-  // position/rotation/scale contract used by move and rotate.
-  model._glbTransformState = {
-    target: [...target],
-    rotation: [...nextRotation],
-    scale: [...nextScale],
-    version: GLB_TRANSFORM_VERSION,
-  };
-
-  model._transformPivot = {
-    local: [...pivot],
-    world: [...target],
-    version: GLB_TRANSFORM_VERSION,
-  };
-
-  return model;
-};
-
-/**
- * Resize-only GLB transform path.
- *
- * The working pre-normalization resize implementation wrote the composed
- * matrix directly. Keep that behaviour for live handle drags, but compose the
- * matrix from the canonical GLB rotation/scale/semantic target so resize never
- * resets rotation or fights the TRS setters. This is intentionally separate
- * from applyGLBPlacementTransform: placement/move/rotate keep the normal TRS
- * path, while pointer-driven resize uses one authoritative matrix write.
- */
-export const applyGLBResizeTransform = (model, targetPosition, rotation, scale) => {
   if (!model) return null;
 
   const target = sanitizePosition(targetPosition);
@@ -487,18 +415,17 @@ export const applyGLBResizeTransform = (model, targetPosition, rotation, scale) 
     target[1] - transformedPivot[1],
     target[2] - transformedPivot[2],
   ];
+  const canonicalMatrix = composeGLBTransformMatrix(target, nextRotation, nextScale, pivot);
 
-  const ry = (nextRotation[1] * Math.PI) / 180;
-  const c = Math.cos(ry);
-  const sn = Math.sin(ry);
-
-  // Column-major matrix, matching xeokit's SceneModel.matrix layout.
-  model.matrix = [
-    nextScale[0] * c, 0, -nextScale[0] * sn, 0,
-    0, nextScale[1], 0, 0,
-    nextScale[2] * sn, 0, nextScale[2] * c, 0,
-    rootPosition[0], rootPosition[1], rootPosition[2], 1,
-  ];
+  // Keep TRS available to existing editor/property-panel code, but also write
+  // the exact same canonical transform to SceneModel.matrix. Xeokit's matrix
+  // override takes precedence over TRS; leaving a previous resize matrix or
+  // importer matrix in place makes a live edit look correct while reload uses
+  // a different transform.
+  model.rotation = [...nextRotation];
+  model.scale = [...nextScale];
+  model.position = [...rootPosition];
+  model.matrix = [...canonicalMatrix];
 
   model._glbTransformState = {
     target: [...target],
@@ -514,6 +441,40 @@ export const applyGLBResizeTransform = (model, targetPosition, rotation, scale) 
   };
 
   return model;
+};
+
+/**
+ * Resize is the same canonical transform contract as placement. Keeping this
+ * named entry point preserves existing call sites while ensuring a resize and
+ * a subsequent reload produce byte-for-byte equivalent local matrices.
+ */
+export const applyGLBResizeTransform = (model, targetPosition, rotation, scale) => (
+  applyGLBPlacementTransform(model, targetPosition, rotation, scale)
+);
+
+/**
+ * Return a fresh renderer matrix from the saved canonical GLB transform.
+ * This intentionally takes priority over model.worldMatrix/model.matrix in
+ * the hybrid renderer because those SDK values may represent a stale matrix
+ * override while the semantic transform has already been reconciled.
+ */
+export const getGLBTransformMatrix = (model) => {
+  const state = model?._glbTransformState;
+  const normalization = getGLBNormalization(model);
+  if (
+    state?.version !== GLB_TRANSFORM_VERSION ||
+    !normalization ||
+    !Array.isArray(state.target) || state.target.length !== 3 ||
+    !Array.isArray(state.rotation) || state.rotation.length !== 3 ||
+    !Array.isArray(state.scale) || state.scale.length !== 3
+  ) return null;
+
+  return composeGLBTransformMatrix(
+    state.target,
+    state.rotation,
+    state.scale,
+    normalization.pivotLocal,
+  );
 };
 
 /**
