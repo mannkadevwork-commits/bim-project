@@ -2,12 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   applyGLBPlacementTransform,
+  applyGLBResizeTransform,
   buildGLBNormalization,
+  composeGLBTransformMatrix,
   computeGLBLocalPivot,
   getGLBPlacementTarget,
-  getGLBCanonicalRendererTransform,
-  resolveGLBRendererTransform,
+  getGLBTransformMatrix,
   isGLBNormalizationCompatible,
+  transformPointByMatrix,
+  transformLocalPoint,
 } from './GLBAssetTransform.js';
 
 const sourceDescriptor = {
@@ -137,141 +140,89 @@ test('hosted-window restore rejects legacy source-descriptor pivots and accepts 
 });
 
 
-test('canonical renderer transform restores saved GLB scale even when SceneModel matrices are stale', () => {
-  const target = [5.818689692402394, 0.4304661506414413, -9.297674439998032];
-  const scale = [2.4926205123020893, 2.215, 1.8691407376135254];
-  const model = {
-    position: [0, 0, 0],
-    rotation: [0, 0, 0],
-    scale: [1, 1, 1],
-    // Simulate a stale identity matrix exposed by the SDK after hydration.
-    matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-    worldMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-    _assetMeta: {
-      glbNormalization: {
-        version: 3,
-        pivotMode: 'bottom-center',
-        pivotLocal: [0.000029861927032470703, -0.3404839038848877, 0.0007088780403137207],
-      },
-    },
-  };
+test('canonical placement matrix maps the saved normalized pivot to the semantic target', () => {
+  const target = [3.734, 0.183, -4.976];
+  const rotation = [17, 270.5, -9];
+  const scale = [0.853, 0.973, 2.049];
+  const pivot = [0.62, -0.34, 1.17];
+  const matrix = composeGLBTransformMatrix(target, rotation, scale, pivot);
+  const actualPivotWorld = transformPointByMatrix(pivot, matrix);
 
-  applyGLBPlacementTransform(model, target, [0, 0, 0], scale);
-
-  const resolved = getGLBCanonicalRendererTransform(model);
-  assert.ok(resolved, 'canonical renderer transform should be available after restore');
-  assert.equal(resolved.source, 'canonical-glb-transform');
-  assert.deepEqual(resolved.target, target);
-  assert.deepEqual(resolved.scale, scale);
-  assert.deepEqual(resolved.rotation, [0, 0, 0]);
-
-  const expectedPivotOffset = [
-    model._assetMeta.glbNormalization.pivotLocal[0] * scale[0],
-    model._assetMeta.glbNormalization.pivotLocal[1] * scale[1],
-    model._assetMeta.glbNormalization.pivotLocal[2] * scale[2],
-  ];
-  resolved.position.forEach((value, index) => {
-    assert.ok(Math.abs(value - (target[index] - expectedPivotOffset[index])) < 1e-9);
-  });
-  assert.notDeepEqual(resolved.scale, [1, 1, 1]);
-});
-
-test('canonical renderer transform preserves rotated and non-uniformly scaled GLB placement', () => {
-  const target = [2.5, 1.2, -4.75];
-  const rotation = [12, 90, -7];
-  const scale = [2.4, 1.8, 0.75];
-  const model = {
-    _assetMeta: {
-      glbNormalization: {
-        version: 3,
-        pivotMode: 'bottom-center',
-        pivotLocal: [0.25, -0.4, 0.15],
-      },
-    },
-  };
-
-  applyGLBPlacementTransform(model, target, rotation, scale);
-  const resolved = getGLBCanonicalRendererTransform(model);
-
-  assert.ok(resolved);
-  assert.deepEqual(resolved.target, target);
-  assert.deepEqual(resolved.rotation, rotation);
-  assert.deepEqual(resolved.scale, scale);
-  const reconstructedTarget = [
-    resolved.position[0] + transformLocalPointForTest(resolved.pivotLocal, rotation, scale)[0],
-    resolved.position[1] + transformLocalPointForTest(resolved.pivotLocal, rotation, scale)[1],
-    resolved.position[2] + transformLocalPointForTest(resolved.pivotLocal, rotation, scale)[2],
-  ];
-  reconstructedTarget.forEach((value, index) => {
-    assert.ok(Math.abs(value - target[index]) < 1e-9);
+  actualPivotWorld.forEach((value, index) => {
+    assert.ok(Math.abs(value - target[index]) < 1e-9, `axis ${index}: ${value} != ${target[index]}`);
   });
 });
 
-test('canonical renderer transform is unavailable for legacy models without v3 normalization', () => {
-  const model = { _glbTransformState: { version: 3, target: [1, 2, 3], rotation: [0, 0, 0], scale: [2, 2, 2] } };
-  assert.equal(getGLBCanonicalRendererTransform(model), null);
-});
-
-function transformLocalPointForTest(point, rotation, scale) {
-  // Independent assertion helper matching the public transform contract's
-  // documented Rz * Ry * Rx Euler order.
-  const [x0, y0, z0] = [point[0] * scale[0], point[1] * scale[1], point[2] * scale[2]];
-  const [rx, ry, rz] = rotation.map(value => value * Math.PI / 180);
-  const cx = Math.cos(rx), sx = Math.sin(rx);
-  const cy = Math.cos(ry), sy = Math.sin(ry);
-  const cz = Math.cos(rz), sz = Math.sin(rz);
-  const y1 = y0 * cx - z0 * sx;
-  const z1 = y0 * sx + z0 * cx;
-  const x2 = x0 * cy + z1 * sy;
-  const z2 = -x0 * sy + z1 * cy;
-  return [x2 * cz - y1 * sz, x2 * sz + y1 * cz, z2];
-}
-
-
-test('renderer resolves canonical v3 transform before stale worldMatrix or matrix values', () => {
-  const model = {
-    matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-    worldMatrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-    _assetMeta: {
-      glbNormalization: {
-        version: 3,
-        pivotMode: 'bottom-center',
-        pivotLocal: [0, -0.3404839038848877, 0],
-      },
-    },
-  };
-  applyGLBPlacementTransform(
-    model,
-    [5.818689692402394, 0.4304661506414413, -9.297674439998032],
-    [0, 0, 0],
-    [2.4926205123020893, 2.215, 1.8691407376135254],
+test('canonical matrix rotation order matches the GLB local-point transform contract', () => {
+  const target = [1.25, 0.42, -8.75];
+  const rotation = [17, 270.5, -9];
+  const scale = [0.853, 0.973, 2.049];
+  const pivot = [0.62, -0.34, 1.17];
+  const sample = [-0.2, 0.8, 2.1];
+  const matrix = composeGLBTransformMatrix(target, rotation, scale, pivot);
+  const actual = transformPointByMatrix(sample, matrix);
+  const sampleFromPivot = transformLocalPoint(
+    sample.map((value, index) => value - pivot[index]),
+    rotation,
+    scale,
   );
+  const expected = target.map((value, index) => value + sampleFromPivot[index]);
 
-  const resolved = resolveGLBRendererTransform(model);
-  assert.equal(resolved.kind, 'canonical');
-  assert.equal(resolved.source, 'canonical-glb-transform');
-  assert.deepEqual(resolved.scale, [2.4926205123020893, 2.215, 1.8691407376135254]);
-  assert.notDeepEqual(resolved.position, [0, 0, 0]);
+  actual.forEach((value, index) => {
+    assert.ok(Math.abs(value - expected[index]) < 1e-9, `axis ${index}: ${value} != ${expected[index]}`);
+  });
 });
 
-test('renderer keeps legacy matrix precedence when canonical v3 metadata is unavailable', () => {
-  const worldMatrix = [2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 4, 0, 5, 6, 7, 1];
-  const model = {
-    worldMatrix,
-    matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
-    scale: [1, 1, 1],
+test('placement and resize always write the same canonical matrix, not a stale importer matrix', () => {
+  const target = [5.8186896924, 0.4304661506, -9.2976744399];
+  const rotation = [0, 0, 0];
+  const scale = [2.4926205123, 2.215, 1.8691407376];
+  const normalization = {
+    version: 3,
+    pivotMode: 'bottom-center',
+    pivotLocal: [0.0000298619, -0.3404839039, 0.000708878],
+    dimensions: [1.0039812326, 0.6789566278, 0.5073446035],
+    pivotSource: 'gltf-scene-descriptor',
   };
-  const resolved = resolveGLBRendererTransform(model);
-  assert.equal(resolved.kind, 'matrix');
-  assert.equal(resolved.source, 'worldMatrix');
-  assert.deepEqual(resolved.matrix, worldMatrix);
+  const identity = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const resizedModel = { matrix: identity, _assetMeta: { glbNormalization: normalization } };
+
+  applyGLBResizeTransform(resizedModel, target, rotation, scale);
+  const liveResizeMatrix = [...resizedModel.matrix];
+  const liveScale = [...resizedModel.scale];
+
+  // Simulate project reload: a newly imported SceneModel starts with an
+  // identity/import matrix, then AssetManager restores only the saved semantic
+  // transform and the persisted source normalization.
+  const restoredModel = { matrix: identity, _assetMeta: { glbNormalization: normalization } };
+  applyGLBPlacementTransform(restoredModel, target, rotation, scale);
+
+  assert.deepEqual(restoredModel.scale, liveScale);
+  assert.deepEqual(restoredModel.matrix, liveResizeMatrix);
+  assert.deepEqual(getGLBTransformMatrix(restoredModel), liveResizeMatrix);
+  assert.deepEqual(getGLBPlacementTarget(restoredModel), target);
+
+  const pivotWorld = transformPointByMatrix(normalization.pivotLocal, restoredModel.matrix);
+  pivotWorld.forEach((value, index) => assert.ok(Math.abs(value - target[index]) < 1e-9));
 });
 
-test('renderer falls back to TRS when a legacy model has no usable matrix', () => {
-  const model = { position: [1, 2, 3], rotation: [0, 90, 0], scale: [2, 3, 4] };
-  const resolved = resolveGLBRendererTransform(model);
-  assert.equal(resolved.kind, 'trs');
-  assert.deepEqual(resolved.position, [1, 2, 3]);
-  assert.deepEqual(resolved.rotation, [0, 90, 0]);
-  assert.deepEqual(resolved.scale, [2, 3, 4]);
+test('canonical renderer transform overrides a stale model matrix after restore', () => {
+  const target = [3.734, 0.183, -4.976];
+  const normalization = {
+    version: 3,
+    pivotMode: 'bottom-center',
+    pivotLocal: [0.62, -0.34, 1.17],
+    dimensions: [0.853, 0.973, 2.049],
+    pivotSource: 'gltf-scene-descriptor',
+  };
+  const model = {
+    matrix: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1],
+    _assetMeta: { glbNormalization: normalization },
+  };
+  applyGLBPlacementTransform(model, target, [0, 270.5, 0], [0.853, 0.973, 2.049]);
+
+  const canonical = getGLBTransformMatrix(model);
+  assert.ok(canonical);
+  assert.notDeepEqual(canonical, [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+  assert.deepEqual(model.matrix, canonical);
 });
