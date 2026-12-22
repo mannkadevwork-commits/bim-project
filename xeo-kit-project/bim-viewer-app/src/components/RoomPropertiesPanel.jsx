@@ -72,6 +72,8 @@ export const RoomPropertiesPanel = ({
   onRoomVisibilityModeChange,
   onPlanRoom,
   onOpenCeilingDesigner,
+  onEnableSurfaceSelection,
+  roomPickMode = false,
   onSelectBoundaryWalls,
   roomFurniture = [],
   nativeModelElements = [],
@@ -173,12 +175,15 @@ export const RoomPropertiesPanel = ({
 
         <RoomVisibilityControls mode={roomVisibilityMode} onChange={onRoomVisibilityModeChange} compact isDarkMode={isDarkMode} />
 
-        <div className={`mt-3 grid grid-cols-2 gap-1 rounded-xl p-1 ${isDarkMode ? 'bg-slate-950/55' : 'bg-slate-100'}`}>
+        <div className={`mt-3 grid grid-cols-3 gap-1 rounded-xl p-1 ${isDarkMode ? 'bg-slate-950/55' : 'bg-slate-100'}`}>
           <button type="button" onClick={() => setActiveTab('contents')} aria-pressed={activeTab === 'contents'} className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-[10px] font-bold transition ${activeTab === 'contents' ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white' : muted}`}>
             <Package className="h-3.5 w-3.5" /> Objects <span className="rounded-full bg-slate-500/10 px-1.5 py-0.5 text-[9px]">{itemCount}</span>
           </button>
+          <button type="button" onClick={() => setActiveTab('surfaces')} aria-pressed={activeTab === 'surfaces'} className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-[10px] font-bold transition ${activeTab === 'surfaces' ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white' : muted}`}>
+            <Layers3 className="h-3.5 w-3.5" /> Surfaces
+          </button>
           <button type="button" onClick={() => setActiveTab('room')} aria-pressed={activeTab === 'room'} className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-[10px] font-bold transition ${activeTab === 'room' ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white' : muted}`}>
-            <Settings2 className="h-3.5 w-3.5" /> Room settings
+            <Settings2 className="h-3.5 w-3.5" /> Settings
           </button>
         </div>
       </header>
@@ -216,6 +221,31 @@ export const RoomPropertiesPanel = ({
               onClearSelection={onClearSelection}
               isDarkMode={isDarkMode}
             />
+          </div>
+        ) : activeTab === 'surfaces' ? (
+          <div className="space-y-3">
+            <section className={`rounded-xl border p-3 ${card}`}>
+              <div className="mb-2 flex items-center gap-2 text-[11px] font-bold text-slate-800 dark:text-slate-100"><Layers3 className="h-3.5 w-3.5 text-[#ff914d]" /> Floor finish & tiles</div>
+              <p className={`mb-3 text-[9px] leading-4 ${muted}`}>Select the actual IFC floor/slab in the 3D view, then choose a tile or flooring material in Appearance. Room selection is separate and no longer covers the slab click.</p>
+              <div className="flex items-center justify-between gap-2">
+                <span className={`text-[9px] ${roomPickMode ? 'text-amber-500' : 'text-emerald-500'}`}>{roomPickMode ? 'Room picking is currently intercepting model clicks.' : 'Surface selection is ready.'}</span>
+                <button type="button" onClick={onEnableSurfaceSelection} className="shrink-0 rounded-lg bg-[#ff914d] px-3 py-2 text-[9px] font-bold text-white transition hover:bg-[#ff7a28]">Select floor / slab</button>
+              </div>
+            </section>
+
+            <section className={`rounded-xl border p-3 ${card}`}>
+              <div className="mb-2 flex items-center gap-2 text-[11px] font-bold text-slate-800 dark:text-slate-100"><Grid2X2 className="h-3.5 w-3.5 text-[#ff914d]" /> Room outline</div>
+              <p className={`mb-3 text-[9px] leading-4 ${muted}`}>Open the 2D floor-plan editor to move boundary points, expand the room or correct its shape. The same saved outline drives the 3D floor map and ceiling footprint.</p>
+              <button type="button" onClick={onPlanRoom} className={`flex w-full items-center justify-center gap-2 rounded-lg border px-3 py-2 text-[10px] font-bold ${control} hover:border-[#ff914d]/60`}><Ruler className="h-3.5 w-3.5 text-[#ff914d]" /> Edit room outline in 2D</button>
+            </section>
+
+            <section className={`rounded-xl border p-3 ${card}`}>
+              <div className="mb-2 flex items-center gap-2 text-[11px] font-bold text-slate-800 dark:text-slate-100"><Building2 className="h-3.5 w-3.5 text-[#ff914d]" /> Walls & ceiling</div>
+              <div className="grid grid-cols-2 gap-2">
+                <button type="button" onClick={onSelectBoundaryWalls} disabled={wallCount === 0} className={`rounded-lg border px-2.5 py-2 text-[9px] font-bold disabled:cursor-not-allowed disabled:opacity-40 ${control} hover:border-[#ff914d]/60`}>Select boundary walls</button>
+                <button type="button" onClick={onOpenCeilingDesigner} className="rounded-lg bg-[#ff914d] px-2.5 py-2 text-[9px] font-bold text-white hover:bg-[#ff7a28]">{hasDesignedCeiling ? 'Edit ceiling' : 'Design ceiling'}</button>
+              </div>
+            </section>
           </div>
         ) : (
           <div className="space-y-3">

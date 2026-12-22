@@ -292,9 +292,22 @@ export class RoomVisibilityController {
       const helper = isRoomDiagnosticHelper(entity, meta);
       const isRoomOverlay = entity?._hciRoomSelectionSurface || entity?._hciRoomSelection?.componentKind === 'room-selection-surface';
       const inside = !helper && !isRoomOverlay && this._isEntityInRoom(entity, room, identitySet);
-      this._applyTarget(entity, base, inside || (ghost && !helper && !isRoomOverlay), ghost && !inside);
-      if (helper || isRoomOverlay) {
+      // Room overlays are navigation affordances, not physical building
+      // objects. Keep their almost-transparent footprint alive in room-only
+      // mode so explicit 3D room-pick mode can still use it. Real floor/slab
+      // geometry remains independently visible and pickable underneath.
+      const targetVisible = isRoomOverlay
+        ? base.visible
+        : inside || (ghost && !helper && !isRoomOverlay);
+      this._applyTarget(entity, base, targetVisible, ghost && !inside && !isRoomOverlay);
+      if (helper) {
         writeIfSupported(entity, 'pickable', false);
+        writeIfSupported(entity, 'collidable', false);
+      } else if (isRoomOverlay) {
+        // The room footprint is an optional pick target, not a replacement for
+        // the actual floor/slab. Keep it non-pickable during normal modelling;
+        // explicit Room Pick mode enables it without changing visibility rules.
+        writeIfSupported(entity, 'pickable', entity?._hciRoomPickable === true);
         writeIfSupported(entity, 'collidable', false);
       }
     });
@@ -339,10 +352,17 @@ export class RoomVisibilityController {
       const isMainEntity = normalizeId(target.model?.id) === mainModelId;
       const structurallyHidden = isMainEntity && id && this.isStructurallyHidden(id);
       const helper = isRoomDiagnosticHelper(target, this._meta(target));
+      const roomOverlay = target?._hciRoomSelectionSurface === true
+        || target?._hciRoomSelection?.componentKind === 'room-selection-surface';
       writeIfSupported(target, 'visible', helper ? false : base.visible && !structurallyHidden);
       if (base.opacity != null) writeIfSupported(target, 'opacity', base.opacity);
-      writeIfSupported(target, 'pickable', helper ? false : base.pickable);
-      writeIfSupported(target, 'collidable', helper ? false : base.collidable);
+      // Snapshot state can predate an explicit room-pick toggle. Never restore
+      // a room overlay as pickable from its captured default; its live marker
+      // is the single source of truth for room picking across visibility modes.
+      writeIfSupported(target, 'pickable', helper ? false : roomOverlay
+        ? target?._hciRoomPickable === true
+        : base.pickable);
+      writeIfSupported(target, 'collidable', helper || roomOverlay ? false : base.collidable);
       restored += 1;
     }
     this.snapshots.clear();

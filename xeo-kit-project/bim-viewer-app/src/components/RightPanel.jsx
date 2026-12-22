@@ -42,7 +42,7 @@ const formatElementType = (value) => {
 export const RightPanel = ({
   isOpen, onClose, rightTab, setRightTab,
   selectedObject, selectedRoom = null, roomContext = null, onReturnToRoom, onSetTransformMode, roomFurniture = [], nativeRoomElements = [], onSelectNativeRoomElement, onSelectRoomAsset, onReplaceRoomAsset, onDeleteRoomAsset, roomProperties = {}, onUpdateRoom, onFocusRoom, onWalkRoom, isRoomFocusEditing = false, isRoomWalking = false, roomVisibilityMode = 'room-only', onRoomVisibilityModeChange, onPlanRoom, onOpenRoomCeilingDesigner, onSelectRoomBoundaryWalls, hasDesignedCeiling = false, selectedElements = [], multiSelectMode = false, onToggleMultiSelect, onToggleRoomItemSelection, onSelectRoomItems, onOpenSelectionAppearance, onClearSelection, onDeleteSelected, activeAsset, selectedAssetId,
-  roomMapRooms = [], roomMapLevels = [], roomMapAnalysis = null, roomMapStatus = 'idle', roomMapError = '', roomMapJobId = null, roomMapSourceSha256 = null, activeRoomId = null, roomNavMode = 'orbit', roomCameraMode = 'free', onRoomCameraModeChange, onSelectMapRoom, onExitRoomMode, onPlanMapRoom, onRetryRoomMap,
+  roomMapRooms = [], roomMapLevels = [], roomMapAnalysis = null, roomMapStatus = 'idle', roomMapError = '', roomMapJobId = null, roomMapSourceSha256 = null, activeRoomId = null, roomNavMode = 'orbit', roomCameraMode = 'free', onRoomCameraModeChange, roomPickMode = false, onRoomPickModeChange, onEnableSurfaceSelection, onSelectMapRoom, onExitRoomMode, onPlanMapRoom, onRetryRoomMap,
   customColor, handleCustomColorChange,
   updateSelectedAsset, deleteSelectedAsset, projectState,
   engineState, engineActions, adoptIsolatedAsset, updateStructuralEdit,
@@ -304,6 +304,8 @@ export const RightPanel = ({
                   onPlanRoom={onPlanMapRoom}
                   roomCameraMode={roomCameraMode}
                   onRoomCameraModeChange={onRoomCameraModeChange}
+                  roomPickMode={roomPickMode}
+                  onRoomPickModeChange={onRoomPickModeChange}
                   isDarkMode={isDarkMode}
                 />
               </div>
@@ -326,6 +328,8 @@ export const RightPanel = ({
             onPlanRoom={onPlanMapRoom}
             roomCameraMode={roomCameraMode}
             onRoomCameraModeChange={onRoomCameraModeChange}
+            roomPickMode={roomPickMode}
+            onRoomPickModeChange={onRoomPickModeChange}
             isDarkMode={isDarkMode}
           />
         )
@@ -380,6 +384,8 @@ export const RightPanel = ({
                   onRoomVisibilityModeChange={onRoomVisibilityModeChange}
                   onPlanRoom={onPlanRoom}
                   onOpenCeilingDesigner={onOpenRoomCeilingDesigner}
+                  onEnableSurfaceSelection={onEnableSurfaceSelection}
+                  roomPickMode={roomPickMode}
                   onSelectBoundaryWalls={onSelectRoomBoundaryWalls}
                   roomFurniture={roomFurniture}
                   nativeModelElements={nativeRoomElements}

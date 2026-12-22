@@ -125,6 +125,15 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
   const [selectedObject, setSelectedObject] = useState(null);
   const [selectedRoom, setSelectedRoom] = useState(null);
   const selectedRoomRef = useRef(null);
+  const [roomPickMode, setRoomPickModeState] = useState(false);
+  const roomPickModeRef = useRef(false);
+  const updateRoomPickMode = (enabled) => {
+    const next = Boolean(enabled);
+    roomPickModeRef.current = next;
+    setRoomPickModeState(next);
+    roomSelectionControllerRef.current?.setPickMode?.(next);
+    return next;
+  };
   const [selectedAssetId, setSelectedAssetId] = useState(null);
   const [selectedElements, setSelectedElements] = useState([]);
   const [multiSelectMode, setMultiSelectMode] = useState(false);
@@ -1528,6 +1537,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
     lightFixtureControllerRef.current = createLightFixtureController(viewer);
     roomCeilingControllerRef.current = createRoomCeilingController(viewer);
     roomSelectionControllerRef.current = createRoomSelectionController(viewer);
+    roomSelectionControllerRef.current.setPickMode?.(roomPickModeRef.current);
     sketchGeometryControllerRef.current = createSketchGeometryController(viewer);
     initializeIFCEngine();
 
@@ -1643,6 +1653,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
           groupedProperties,
           isAsset: true,
           isWall: /ifcwall|ifccurtainwall/i.test(String(resolvedType || '')),
+          isFloorSlab: /ifc(?:slab|floor|covering)/i.test(String(resolvedType || '')),
         };
       }
 
@@ -1685,6 +1696,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
         groupedProperties,
         isAsset: false,
         isWall: /ifcwall|ifccurtainwall/i.test(String(type || '')),
+        isFloorSlab: /ifc(?:slab|floor|covering)/i.test(String(type || '')),
       };
     };
 
@@ -1858,6 +1870,9 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       if (entity?._hciRoomSelection?.roomId) {
         const room = roomSelectionControllerRef.current?.getRoom(entity._hciRoomSelection.roomId);
         if (room) {
+          // One room pick is enough. Return to surface-first selection so the
+          // next click can target the room's real slab/floor or an object.
+          updateRoomPickMode(false);
           clearSelection();
           selectedRoomRef.current = room;
           setSelectedRoom(room);
@@ -3103,6 +3118,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       navMode,
       selectedObject,
       selectedRoom,
+      roomPickMode,
       selectedAssetId,
       selectedElements,
       multiSelectMode,
@@ -3131,6 +3147,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       setSelectedObject,
       selectRoom: (room) => {
         if (!room?.id) return false;
+        updateRoomPickMode(false);
         clearSelection();
         selectedRoomRef.current = room;
         setSelectedRoom(room);
@@ -3140,6 +3157,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
         return true;
       },
       syncRooms: (rooms) => roomSelectionControllerRef.current?.sync(rooms) || 0,
+      setRoomPickMode: (enabled) => updateRoomPickMode(enabled),
       selectRoomBoundaryWalls: (room) => selectRoomBoundaryWallsRef.current?.(room) || 0,
       selectPlacedAsset: (instanceId) => selectPlacedAssetRef.current?.(instanceId) || false,
       selectNativeElement: (globalId) => selectNativeElementRef.current?.(globalId) || false,

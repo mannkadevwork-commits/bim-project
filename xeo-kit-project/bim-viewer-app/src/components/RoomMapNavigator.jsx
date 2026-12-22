@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Loader2, LockKeyhole, MapPinned, Orbit, RefreshCw, Scan, Search } from 'lucide-react';
+import { AlertTriangle, Loader2, LockKeyhole, MapPinned, MousePointerClick, Orbit, RefreshCw, Scan, Search } from 'lucide-react';
 import { API_BASE_URL } from '../engine/utils/constants';
 import { loadCanonicalIfcFloorPlanPreview } from '../utils/ifcFloorPlanPreview';
 import { buildIfcFloorMapModel, getIfcPlanForLevel, projectIfcFloorMapPoint } from '../utils/ifcSketchPlan.mjs';
@@ -63,6 +63,8 @@ export const RoomMapNavigator = ({
   onPlanRoom,
   roomCameraMode = 'free',
   onRoomCameraModeChange,
+  roomPickMode = false,
+  onRoomPickModeChange,
   isDarkMode = true,
 }) => {
   const [manualLevelId, setManualLevelId] = useState('');
@@ -169,17 +171,38 @@ export const RoomMapNavigator = ({
             {availableLevels.map((level) => <option key={level.id} value={level.id}>{level.label || level.name || 'Floor'}</option>)}
           </select>
         )}
-        <button
-          type="button"
-          onClick={() => setRefreshVersion((value) => value + 1)}
-          disabled={planState.status === 'loading'}
-          className={`rounded-md border p-1.5 disabled:opacity-40 ${isDarkMode ? 'border-slate-700 text-slate-400 hover:text-[#ff914d]' : 'border-slate-200 text-slate-500 hover:text-orange-600'}`}
-          title="Refresh source IFC floor map"
-          aria-label="Refresh source IFC floor map"
-        >
-          <RefreshCw className={`h-3 w-3 ${planState.status === 'loading' ? 'animate-spin' : ''}`} />
-        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <button
+            type="button"
+            onClick={() => onRoomPickModeChange?.(!roomPickMode)}
+            aria-pressed={roomPickMode}
+            className={`inline-flex items-center gap-1 rounded-md border px-2 py-1.5 text-[8px] font-bold transition ${roomPickMode
+              ? 'border-[#ff914d] bg-[#ff914d] text-white shadow-sm'
+              : isDarkMode ? 'border-slate-700 bg-slate-950/50 text-slate-400 hover:border-[#ff914d]/60 hover:text-[#ff914d]' : 'border-slate-200 bg-white text-slate-500 hover:border-orange-300 hover:text-orange-600'}`}
+            title={roomPickMode ? 'Room picking is on. Click a room footprint in the 3D view.' : 'Turn on to select room footprints in the 3D view. Normal clicks select real IFC surfaces.'}
+            aria-label={roomPickMode ? 'Turn off 3D room picking' : 'Turn on 3D room picking'}
+          >
+            <MousePointerClick className="h-3 w-3" />
+            {roomPickMode ? 'Pick room: ON' : 'Pick room'}
+          </button>
+          <button
+            type="button"
+            onClick={() => setRefreshVersion((value) => value + 1)}
+            disabled={planState.status === 'loading'}
+            className={`rounded-md border p-1.5 disabled:opacity-40 ${isDarkMode ? 'border-slate-700 text-slate-400 hover:text-[#ff914d]' : 'border-slate-200 text-slate-500 hover:text-orange-600'}`}
+            title="Refresh source IFC floor map"
+            aria-label="Refresh source IFC floor map"
+          >
+            <RefreshCw className={`h-3 w-3 ${planState.status === 'loading' ? 'animate-spin' : ''}`} />
+          </button>
+        </div>
       </header>
+
+      <p className={`px-3 pb-2 text-[8px] leading-3 ${muted}`}>
+        {roomPickMode
+          ? 'Room picking is active: click a room footprint in the 3D model. It turns off after one room is selected.'
+          : '3D clicks select actual IFC surfaces, including floors and slabs. Use the map to switch rooms, or turn on Pick room for 3D room selection.'}
+      </p>
 
       <div className={`mx-2 overflow-hidden rounded-lg border ${isDarkMode ? 'border-slate-700 bg-[#0a1220]' : 'border-slate-200 bg-slate-50'}`}>
         {planState.status === 'loading' ? (
