@@ -1931,6 +1931,16 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   };
 
   useEffect(() => {
+    if (!engineState.roomPickMode) return undefined;
+    const cancelRoomPick = (event) => {
+      if (event.key !== 'Escape') return;
+      engineActions.setRoomPickMode?.(false);
+    };
+    window.addEventListener('keydown', cancelRoomPick);
+    return () => window.removeEventListener('keydown', cancelRoomPick);
+  }, [engineState.roomPickMode, engineActions]);
+
+  useEffect(() => {
     const handleSelectionDeleteKey = (event) => {
       if (event.key !== 'Delete' && event.key !== 'Backspace') return;
       const target = event.target;
@@ -2453,6 +2463,16 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           onDrop={handleDrop}
           style={{ width: '100%', height: '100%', display: 'block', outline: 'none', touchAction: 'none' }}
         />
+        {engineState.roomPickMode && !showSketchEditor && (
+          <div className="absolute top-[76px] left-1/2 z-30 -translate-x-1/2 pointer-events-none">
+            <div className={`rounded-xl border px-3 py-2 shadow-xl backdrop-blur-xl ${isDarkMode ? 'border-sky-400/25 bg-slate-950/90 text-slate-100' : 'border-sky-200 bg-white/95 text-slate-800'}`}>
+              <div className="flex items-center justify-center gap-2 text-[10px] font-extrabold tracking-wide">
+                <MousePointerClick className="h-3.5 w-3.5 text-sky-400" /> 3D ROOM PICK · CLICK A ROOM FOOTPRINT
+              </div>
+              <p className={`mt-1 text-center text-[9px] ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>One room will be selected. Floor and furniture picking returns automatically.</p>
+            </div>
+          </div>
+        )}
         {activeRoomContext && isRoomFocusEditing && engineState.navMode !== 'firstPerson' && !showSketchEditor && (
           <div className="absolute top-[76px] left-1/2 z-30 -translate-x-1/2 pointer-events-none">
             <div className={`rounded-xl border px-3 py-2 shadow-xl backdrop-blur-xl ${isDarkMode ? 'border-orange-400/25 bg-slate-950/88 text-slate-100' : 'border-orange-200 bg-white/95 text-slate-800'}`}>
@@ -2632,6 +2652,15 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             roomNavMode={engineState.navMode}
             roomCameraMode={roomCameraMode}
             onRoomCameraModeChange={changeRoomCameraMode}
+            roomPickMode={engineState.roomPickMode}
+            onRoomPickModeChange={engineActions.setRoomPickMode}
+            onEnableSurfaceSelection={() => {
+              engineActions.setRoomPickMode?.(false);
+              engineActions.setTransformMode?.('select');
+              if (activeRoomContext && engineState.navMode === 'firstPerson') changeRoomCameraMode('free');
+              setToastMessage('Surface selection is ready. Click the actual floor/slab in the 3D view, then apply your tile material.');
+              setTimeout(() => setToastMessage(null), 2600);
+            }}
             onSelectMapRoom={selectRoomInEditor}
             onExitRoomMode={exitRoomCamera}
             onPlanMapRoom={showRoomPlan}

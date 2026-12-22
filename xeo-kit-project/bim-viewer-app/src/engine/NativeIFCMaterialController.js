@@ -3,14 +3,16 @@ import { isIFCWallType } from './materialTargetIdentity.mjs';
 import { ReadableGeometry } from '@xeokit/xeokit-sdk/src/viewer/scene/geometry/ReadableGeometry';
 import { PhongMaterial } from '@xeokit/xeokit-sdk/src/viewer/scene/materials/PhongMaterial';
 import { Texture } from '@xeokit/xeokit-sdk/src/viewer/scene/materials/Texture';
-import { LinearFilter } from '@xeokit/xeokit-sdk/src/viewer/scene/constants/constants';
+import { LinearFilter, sRGBEncoding } from '@xeokit/xeokit-sdk/src/viewer/scene/constants/constants.js';
+import { worldToRTCPositions } from '@xeokit/xeokit-sdk/src/viewer/scene/math/rtcCoords.js';
+import {
+  createNativeOverlayTransformConfig,
+  createRtcOverlayPositionData,
+  getTriangleFaceNormal,
+} from './nativeIFCMaterialGeometry.mjs';
 
 const MODEL_ID = 'main_structure';
 const EPSILON = 0.0008;
-
-function finiteVector3(v) {
-  return Array.isArray(v) && v.length >= 3 && v.every((n) => Number.isFinite(n));
-}
 
 function normalizeDefinition(definition) {
   const kind = ['fabric', 'texture'].includes(definition?.kind) ? definition.kind : null;
@@ -34,15 +36,6 @@ function transformPoint(m, x, y, z) {
     x * m[1] + y * m[5] + z * m[9] + m[13],
     x * m[2] + y * m[6] + z * m[10] + m[14],
   ];
-}
-
-function transformNormal(m, x, y, z) {
-  let nx = x * m[0] + y * m[4] + z * m[8];
-  let ny = x * m[1] + y * m[5] + z * m[9];
-  let nz = x * m[2] + y * m[6] + z * m[10];
-  const len = Math.hypot(nx, ny, nz) || 1;
-  nx /= len; ny /= len; nz /= len;
-  return [nx, ny, nz];
 }
 
 function chooseProjection(meanNormal) {
@@ -137,7 +130,6 @@ export class NativeIFCMaterialController {
     let raw = this.geometryCache.get(globalId);
     if (!raw) {
       const rawVertices = [];
-      const rawNormals = [];
       const rawIndices = [];
       const maxBounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
 
@@ -155,9 +147,11 @@ export class NativeIFCMaterialController {
 
             for (let v = 0; v < vertexData.length / 6; v++) {
               const p = transformPoint(m, vertexData[v * 6], vertexData[v * 6 + 1], vertexData[v * 6 + 2]);
-              const n = transformNormal(m, vertexData[v * 6 + 3], vertexData[v * 6 + 4], vertexData[v * 6 + 5]);
+              // Xeokit's WebIFCLoaderPlugin uses autoNormals:true for IFC meshes.
+              // Recompute overlay normals from the transformed triangle winding below
+              // instead of trusting WebIFC's packed vertex normals (which can point
+              // inward or be inconsistent across slab faces).
               rawVertices.push(p);
-              rawNormals.push(n);
               maxBounds[0] = Math.min(maxBounds[0], p[0]);
               maxBounds[1] = Math.min(maxBounds[1], p[1]);
               maxBounds[2] = Math.min(maxBounds[2], p[2]);
@@ -190,11 +184,11 @@ export class NativeIFCMaterialController {
       // deliberately geometric: triangle winding/normals can vary by exporter.
       const thicknessAxis = size[0] <= size[2] ? 0 : 2;
       const thickness = Math.max(size[thicknessAxis], 1e-5);
-      raw = { rawVertices, rawNormals, rawIndices, maxBounds, center, size, thicknessAxis, thickness };
+      raw = { rawVertices, rawIndices, maxBounds, center, size, thicknessAxis, thickness };
       this.geometryCache.set(globalId, raw);
     }
 
-    const { rawVertices, rawNormals, rawIndices, maxBounds, center, size, thicknessAxis, thickness } = raw;
+    const { rawVertices, rawIndices, maxBounds, center, size, thicknessAxis, thickness } = raw;
     const positions = [];
     const normals = [];
     const points = [];
@@ -225,18 +219,20 @@ export class NativeIFCMaterialController {
       for (let i = 0; i < rawIndices.length; i += 3) {
         const ia = rawIndices[i], ib = rawIndices[i + 1], ic = rawIndices[i + 2];
         const tri = [rawVertices[ia], rawVertices[ib], rawVertices[ic]];
-        const e1 = [tri[1][0]-tri[0][0], tri[1][1]-tri[0][1], tri[1][2]-tri[0][2]];
-        const e2 = [tri[2][0]-tri[0][0], tri[2][1]-tri[0][1], tri[2][2]-tri[0][2]];
-        const fn = [
-          e1[1]*e2[2] - e1[2]*e2[1],
-          e1[2]*e2[0] - e1[0]*e2[2],
-          e1[0]*e2[1] - e1[1]*e2[0],
-        ];
-        for (const [index, normalIndex] of [[ia, ia], [ib, ib], [ic, ic]]) {
+        const faceNormal = getTriangleFaceNormal(tri[0], tri[1], tri[2]);
+        if (!faceNormal) continue;
+        for (const index of [ia, ib, ic]) {
           const p = rawVertices[index];
-          const n = rawNormals[normalIndex];
-          positions.push(p[0] + n[0]*EPSILON, p[1] + n[1]*EPSILON, p[2] + n[2]*EPSILON);
-          normals.push(...n);
+          // Offset along the same face normal Xeokit's IFC loader derives from
+          // triangle winding. IFC vertex normals are not reliable enough here:
+          // if a slab normal points inward, the original white surface wins the
+          // depth test and the selected finish appears invisible.
+          positions.push(
+            p[0] + faceNormal[0] * EPSILON,
+            p[1] + faceNormal[1] * EPSILON,
+            p[2] + faceNormal[2] * EPSILON,
+          );
+          normals.push(...faceNormal);
           points.push(p);
         }
       }
@@ -265,11 +261,15 @@ export class NativeIFCMaterialController {
         const wanted = surface === 'interior' ? isInterior : !isInterior;
         if (!wanted) continue;
 
+        const faceNormal = fn.map((component) => component / fl);
         for (const index of [ia, ib, ic]) {
           const p = rawVertices[index];
-          const n = rawNormals[index];
-          positions.push(p[0] + n[0]*EPSILON, p[1] + n[1]*EPSILON, p[2] + n[2]*EPSILON);
-          normals.push(...n);
+          positions.push(
+            p[0] + faceNormal[0] * EPSILON,
+            p[1] + faceNormal[1] * EPSILON,
+            p[2] + faceNormal[2] * EPSILON,
+          );
+          normals.push(...faceNormal);
           points.push(p);
         }
       }
@@ -315,7 +315,18 @@ export class NativeIFCMaterialController {
     }
 
     const indices = Array.from({ length: positions.length / 3 }, (_, i) => i);
-    return { positions, normals, uvs, indices };
+    // WebIFCLoaderPlugin calls worldToRTCPositions() for every IFC mesh and
+    // stores the resulting origin on the mesh. Our editor overlay must do the
+    // same: without RTC, georeferenced/high-offset IFC coordinates are uploaded
+    // directly as float vertices and can lose precision or miss the source slab.
+    const rtcPositionData = createRtcOverlayPositionData(positions, worldToRTCPositions);
+    return {
+      positions: rtcPositionData.positions,
+      origin: rtcPositionData.origin,
+      normals,
+      uvs,
+      indices,
+    };
   }
 
   destroyOverlay(targetId) {
@@ -352,6 +363,9 @@ export class NativeIFCMaterialController {
       loadedUrl = loaded.url;
       texture = new Texture(this.viewer.scene, {
         image: loaded.image,
+        // Match the colour-space treatment used by the generic editor material
+        // path and the Three.js final renderer for albedo/base-colour images.
+        encoding: sRGBEncoding,
         minFilter: LinearFilter,
         magFilter: LinearFilter,
       });
@@ -372,8 +386,17 @@ export class NativeIFCMaterialController {
       });
     }
 
+    const sourceModel = this.viewer?.scene?.models?.[this.sourceModelID];
+    const sourceTransform = createNativeOverlayTransformConfig(sourceModel, geometryData.origin);
+
     const mesh = new Mesh(this.viewer.scene, {
       id: `hci_native_mat_${targetId}_${surface || 'all'}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      // Match both levels of the WebIFC loader coordinate frame: geometry RTC
+      // origin relative to the SceneModel origin, plus the SceneModel's current
+      // calibration/resize transform. Without this, standalone preview meshes
+      // drift away from the IFC after calibration or element resizing.
+      ...(sourceTransform.origin ? { origin: sourceTransform.origin } : {}),
+      ...sourceTransform.transform,
       geometry: new ReadableGeometry(this.viewer.scene, {
         primitive: 'triangles',
         positions: geometryData.positions,

@@ -172,3 +172,46 @@ test('room-only keeps parametric/adopted boundary walls by wall identity metadat
   assert.equal(adoptedWall.visible, true);
   assert.equal(state.outsideWall.visible, false);
 });
+
+test('room-only keeps the room-selection overlay visible but only pickable in explicit room-pick mode', () => {
+  const state = makeViewer();
+  const overlay = {
+    id: 'hci-room-selection-bedroom-1',
+    visible: true,
+    opacity: 0.012,
+    pickable: false,
+    collidable: false,
+    _hciRoomSelectionSurface: true,
+    _hciRoomPickable: false,
+    model: state.viewer.scene.models.main_structure,
+  };
+  state.viewer.scene.objects[overlay.id] = overlay;
+
+  const controller = new RoomVisibilityController(state.viewer);
+  controller.apply(room, 'room-only', { assetIds: ['asset-bed'] });
+
+  assert.equal(overlay.visible, true, 'room overlay remains available as a subtle selection surface');
+  assert.equal(overlay.pickable, false, 'normal modelling clicks should pass through to the IFC slab');
+  assert.equal(state.floor.pickable, true, 'the actual IFC slab remains independently pickable');
+
+  overlay._hciRoomPickable = true;
+  controller.refresh();
+  assert.equal(overlay.visible, true);
+  assert.equal(overlay.pickable, true, 'explicit room-pick mode enables the room footprint');
+  assert.equal(state.floor.pickable, true);
+
+  overlay._hciRoomPickable = false;
+  controller.refresh();
+  assert.equal(overlay.pickable, false, 'disabling room-pick mode restores surface-first picking');
+
+  // Returning to building visibility restores the captured scene snapshot.
+  // The room-pick marker must still win over that older snapshot.
+  overlay._hciRoomPickable = true;
+  controller.apply(room, 'room-only', { assetIds: ['asset-bed'] });
+  controller.apply(room, 'full-building');
+  assert.equal(overlay.pickable, true, 'explicit room picking survives visibility-mode restore');
+  overlay._hciRoomPickable = false;
+  controller.apply(room, 'room-only', { assetIds: ['asset-bed'] });
+  controller.apply(room, 'full-building');
+  assert.equal(overlay.pickable, false, 'restoring building visibility cannot re-enable stale room picking');
+});

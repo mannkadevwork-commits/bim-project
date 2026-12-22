@@ -3,6 +3,7 @@ import { Node } from '@xeokit/xeokit-sdk/src/viewer/scene/nodes/Node.js';
 import { ReadableGeometry } from '@xeokit/xeokit-sdk/src/viewer/scene/geometry/ReadableGeometry.js';
 import { PhongMaterial } from '@xeokit/xeokit-sdk/src/viewer/scene/materials/PhongMaterial.js';
 import { ShapeUtils, Vector2 } from 'three';
+import { isRoomSelectionPickModeEnabled } from './roomSelectionPolicy.mjs';
 
 const finite = (value, fallback = 0) => {
   const number = Number(value);
@@ -51,6 +52,10 @@ export const createRoomSelectionController = (viewer) => {
   const scene = viewer?.scene;
   const entries = new Map();
   let selectedRoomId = null;
+  // Room overlays are deliberately non-pickable by default so they never
+  // intercept clicks intended for real IFC floors/slabs, walls or furniture.
+  // The user can explicitly enable room picking from Room navigation.
+  let roomPickMode = false;
   if (!scene) {
     return { sync: () => 0, setSelectedRoom: () => {}, getRoom: () => null, destroy: () => {} };
   }
@@ -113,13 +118,15 @@ export const createRoomSelectionController = (viewer) => {
       isObject: true,
       geometry,
       material,
-      pickable: true,
+      pickable: isRoomSelectionPickModeEnabled(roomPickMode),
       collidable: false,
       clippable: false,
       culled: false,
       visible: true,
     });
     mesh._hciRoomSelection = { roomId: String(room.id), componentKind: 'room-selection-surface' };
+    mesh._hciRoomSelectionSurface = true;
+    mesh._hciRoomPickable = isRoomSelectionPickModeEnabled(roomPickMode);
     root._hciRoomSelection = { roomId: String(room.id), componentKind: 'room-selection-model' };
     const entry = { room, root, mesh, geometry, material };
     applyStyle(entry, String(room.id) === selectedRoomId);
@@ -141,6 +148,16 @@ export const createRoomSelectionController = (viewer) => {
     return entries.size;
   };
 
+  const setPickMode = (enabled) => {
+    roomPickMode = isRoomSelectionPickModeEnabled(enabled);
+    for (const entry of entries.values()) {
+      if (!entry?.mesh) continue;
+      entry.mesh._hciRoomPickable = roomPickMode;
+      entry.mesh.pickable = roomPickMode;
+    }
+    return roomPickMode;
+  };
+
   const setSelectedRoom = (roomId) => {
     selectedRoomId = roomId ? String(roomId) : null;
     for (const [id, entry] of entries.entries()) applyStyle(entry, id === selectedRoomId);
@@ -149,6 +166,8 @@ export const createRoomSelectionController = (viewer) => {
   return {
     sync,
     setSelectedRoom,
+    setPickMode,
+    isPickModeEnabled: () => roomPickMode,
     getRoom: (roomId) => entries.get(String(roomId))?.room || null,
     destroy() {
       for (const entry of entries.values()) destroyEntry(entry);
