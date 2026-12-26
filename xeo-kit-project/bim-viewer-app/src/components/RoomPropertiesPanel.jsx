@@ -1,9 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   DoorOpen,
-  Footprints,
   Grid2X2,
-  Focus,
   PencilLine,
   Ruler,
   Layers3,
@@ -12,7 +10,6 @@ import {
   Package,
   Settings2,
 } from 'lucide-react';
-import { RoomVisibilityControls } from './RoomVisibilityControls.jsx';
 import { RoomContentsPanel } from './RoomContentsPanel.jsx';
 
 const ROOM_TYPES = [
@@ -64,12 +61,7 @@ export const RoomPropertiesPanel = ({
   room,
   roomProperties = {},
   onUpdateRoom,
-  onFocusRoom,
-  onWalkRoom,
   isRoomFocusEditing = false,
-  isRoomWalking = false,
-  roomVisibilityMode = 'room-only',
-  onRoomVisibilityModeChange,
   onPlanRoom,
   onOpenCeilingDesigner,
   onEnableSurfaceSelection,
@@ -160,20 +152,6 @@ export const RoomPropertiesPanel = ({
             </div>
           </div>
         </div>
-
-        <div className="mb-2.5 grid grid-cols-3 gap-1.5">
-          <button type="button" onClick={onFocusRoom} aria-pressed={isRoomFocusEditing} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-[10px] font-bold transition ${isRoomFocusEditing ? 'bg-[#ff914d] text-white shadow-sm' : `border ${control} hover:border-[#ff914d]/60`}`}>
-            <Focus className="h-3.5 w-3.5" /> Edit room
-          </button>
-          <button type="button" onClick={onWalkRoom} aria-pressed={isRoomWalking} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-[10px] font-bold transition ${isRoomWalking ? 'border-[#ff914d] bg-[#ff914d] text-white' : `${control} hover:border-[#ff914d]/60`}`}>
-            <Footprints className="h-3.5 w-3.5" /> Walk
-          </button>
-          <button type="button" onClick={onPlanRoom} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-[10px] font-bold transition ${control} hover:border-[#ff914d]/60`}>
-            <Grid2X2 className="h-3.5 w-3.5" /> Floor plan
-          </button>
-        </div>
-
-        <RoomVisibilityControls mode={roomVisibilityMode} onChange={onRoomVisibilityModeChange} compact isDarkMode={isDarkMode} />
 
         <div className={`mt-3 grid grid-cols-3 gap-1 rounded-xl p-1 ${isDarkMode ? 'bg-slate-950/55' : 'bg-slate-100'}`}>
           <button type="button" onClick={() => setActiveTab('contents')} aria-pressed={activeTab === 'contents'} className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-[10px] font-bold transition ${activeTab === 'contents' ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white' : muted}`}>

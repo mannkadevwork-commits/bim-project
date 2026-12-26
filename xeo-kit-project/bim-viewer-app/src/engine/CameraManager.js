@@ -1,4 +1,4 @@
-import { findRoomInteriorPoint, getRoomInteriorCameraPose, getRoomOverviewCameraPose, resolveRoomCameraMovement } from './roomCameraGeometry.js';
+import { findRoomInteriorPoint, getRoomInteriorCameraPose, getRoomOverviewCameraPose, getRoomTopCameraPose, resolveRoomCameraMovement } from './roomCameraGeometry.js';
 
 const PRESETS = {
   top: { direction: [0, 1, 0], up: [0, 0, -1], projection: 'ortho' },
@@ -31,6 +31,28 @@ const getBoundsCenterAndRadius = (aabb) => {
 const getTarget = (viewer, targetId, isAsset = false) => {
   if (!viewer || !targetId) return null;
   return isAsset ? viewer.scene.models?.[targetId] : viewer.scene.objects?.[targetId];
+};
+
+const normalizeId = (value) => (value == null ? '' : String(value).trim());
+
+const getMetaGlobalId = (meta) => {
+  if (!meta) return '';
+  const direct = meta.globalId || meta.GlobalId || meta.externalId || meta.attributes?.GlobalId;
+  if (direct) return normalizeId(direct?.value ?? direct);
+  const properties = meta.properties;
+  if (properties && !Array.isArray(properties)) {
+    const value = properties.GlobalId || properties.globalId || properties.GLOBALID;
+    if (value) return normalizeId(value?.value ?? value);
+  }
+  const propertySets = meta.propertySets || meta.propertySetIds || [];
+  if (Array.isArray(propertySets)) {
+    for (const set of propertySets) {
+      const entries = Array.isArray(set?.properties) ? set.properties : Object.values(set?.properties || {});
+      const found = entries.find((property) => /^(globalid|global_id)$/i.test(String(property?.name || property?.key || '')));
+      if (found?.value) return normalizeId(found.value?.value ?? found.value);
+    }
+  }
+  return '';
 };
 
 const getSceneAABB = (viewer) => {
@@ -66,11 +88,83 @@ export class CameraManager {
     this.lastSafeRoomFocusLook = null;
     this.roomFocusRadius = 0;
     this.savedRoomFocusControlSettings = null;
+    this.viewportInsets = { left: 0, right: 0, top: 0, bottom: 0 };
+    this.activeRoomPreset = 'corner-a';
 
     if (this.flight) {
       this.flight.duration = this.defaultDuration;
       this.flight.fit = true;
     }
+  }
+
+  setViewportInsets(insets = {}) {
+    const keys = ['left', 'right', 'top', 'bottom'];
+    for (const key of keys) {
+      const value = Number(insets?.[key]);
+      this.viewportInsets[key] = Number.isFinite(value) ? Math.max(0, Math.min(value, 1200)) : 0;
+    }
+    return { ...this.viewportInsets };
+  }
+
+  refitActiveRoom({ duration = 0.28, preset = this.activeRoomPreset } = {}) {
+    if (!this.roomFocusEditing || !this.activeRoom?.id) return false;
+    return this.focusRoomForEditing(this.activeRoom, { duration, preset });
+  }
+
+  getRoomRenderBounds(room) {
+    const outer = room?.boundary?.outer;
+    if (!Array.isArray(outer) || outer.length < 3) return null;
+    const points = outer.map((point) => [Number(point?.x), Number(point?.z)])
+      .filter(([x, z]) => Number.isFinite(x) && Number.isFinite(z));
+    if (points.length < 3) return null;
+
+    const minX = Math.min(...points.map(([x]) => x));
+    const maxX = Math.max(...points.map(([x]) => x));
+    const minZ = Math.min(...points.map(([, z]) => z));
+    const maxZ = Math.max(...points.map(([, z]) => z));
+    let minY = Number.isFinite(Number(room?.floorY)) ? Number(room.floorY) : 0;
+    let maxY = Number.isFinite(Number(room?.recommendedCeilingY)) ? Number(room.recommendedCeilingY) : minY + 2.8;
+
+    const identity = new Set([
+      room?.id,
+      room?.navigationRoomId,
+      ...(Array.isArray(room?.boundaryWallIds) ? room.boundaryWallIds : []),
+      ...(Array.isArray(room?.boundaryWallGlobalIds) ? room.boundaryWallGlobalIds : []),
+      ...(Array.isArray(room?.elements) ? room.elements.flatMap((element) => [element?.id, element?.globalId, element?.expressID]) : []),
+      ...(Array.isArray(room?.semanticSpaces) ? room.semanticSpaces.flatMap((space) => [space?.id, space?.globalId]) : []),
+    ].map(normalizeId).filter(Boolean));
+
+    // Prefer actual IFC product bounds when the room has stable element IDs.
+    // The 2D footprint remains authoritative for X/Z; linked products refine
+    // the floor and ceiling height without pulling in neighbouring storeys.
+    const objects = Object.values(this.viewer?.scene?.objects || {});
+    for (const entity of objects) {
+      const meta = this.viewer?.metaScene?.metaObjects?.[entity?.id] || null;
+      const entityIds = [
+        entity?.id, entity?.globalId, entity?._hciParametricWall?.wallId,
+        meta?.id, meta?.globalId, meta?.GlobalId, getMetaGlobalId(meta),
+      ].map(normalizeId).filter(Boolean);
+      if (!entityIds.some((id) => identity.has(id))) continue;
+      const aabb = entity?.aabb;
+      if (!aabb || aabb.length < 6) continue;
+      const values = Array.from(aabb).slice(0, 6).map(Number);
+      if (!values.every(Number.isFinite)) continue;
+      const height = values[4] - values[1];
+      if (height > 0.25 && height < 7.5) {
+        minY = Math.min(minY, values[1]);
+        maxY = Math.max(maxY, values[4]);
+      }
+    }
+
+    const explicit = Array.isArray(room?.cameraBounds) && room.cameraBounds.length >= 6
+      ? room.cameraBounds.map(Number)
+      : null;
+    if (explicit?.every(Number.isFinite)) {
+      minY = Math.min(minY, explicit[1]);
+      maxY = Math.max(maxY, explicit[4]);
+    }
+    maxY = Math.max(maxY, minY + 2.2);
+    return [minX - 0.05, minY, minZ - 0.05, maxX + 0.05, maxY, maxZ + 0.05];
   }
 
   setOrbit() {
@@ -449,16 +543,64 @@ export class CameraManager {
    * frames the complete selected room while staying in orbit mode. The room's
    * polygon-aware interior target becomes the stable pivot; Walk is separate.
    */
-  focusRoomForEditing(room, { duration = 0.9, fov = 54 } = {}) {
+  getRoomViewportAspectRatio() {
+    const canvas = this.viewer?.scene?.canvas?.canvas
+      || this.viewer?.scene?.canvas
+      || this.viewer?.canvas
+      || null;
+    const width = Number(canvas?.clientWidth || canvas?.width);
+    const height = Number(canvas?.clientHeight || canvas?.height);
+    if (!(width > 0 && height > 0)) return 1;
+    const usableWidth = Math.max(240, width - this.viewportInsets.left - this.viewportInsets.right);
+    const usableHeight = Math.max(240, height - this.viewportInsets.top - this.viewportInsets.bottom);
+    return Math.max(0.32, Math.min(3.5, usableWidth / usableHeight));
+  }
+
+  /**
+   * Opens the dedicated room-editing camera. Default is a high three-quarter
+   * cutaway-friendly view; callers can request the opposite/side corners or a
+   * true orthographic top view without leaving the room workspace.
+   */
+  focusRoomForEditing(room, {
+    duration = 0.72,
+    fov = 52,
+    padding = 1.22,
+    preset = 'corner-a',
+    direction = [1, 1.12, 1],
+    aspectRatio = this.getRoomViewportAspectRatio(),
+  } = {}) {
     if (!this.viewer?.scene || !this.flight || !this.camera) return false;
-    const pose = getRoomOverviewCameraPose(room, { fov, padding: 1.22 });
+
+    const presetDirections = {
+      'corner-a': [1, 1.12, 1],
+      'corner-b': [-1, 1.12, 1],
+      'corner-c': [-1, 1.12, -1],
+      'corner-d': [1, 1.12, -1],
+      opposite: [-1, 1.12, -1],
+      side: [1, 1.12, -1],
+    };
+    const bounds = this.getRoomRenderBounds(room);
+    const pose = preset === 'top'
+      ? getRoomTopCameraPose(room, { padding: 1.24, aspectRatio, bounds })
+      : getRoomOverviewCameraPose(room, {
+        fov,
+        padding,
+        direction: presetDirections[preset] || direction,
+        aspectRatio,
+        bounds,
+      });
     if (!pose) return false;
 
     this.setRoomFocusEditing(true, room);
     this.activeRoom = room;
+    this.activeRoomPreset = preset;
     this.roomFocusRadius = pose.radius;
-    this.camera.projection = 'perspective';
-    if (this.camera.perspective) this.camera.perspective.fov = pose.fov;
+    this.camera.projection = pose.projection || 'perspective';
+    if (pose.projection === 'ortho' && this.camera.ortho) {
+      this.camera.ortho.scale = Math.max(Number(pose.orthoScale) || 1, 0.5);
+    } else if (this.camera.perspective) {
+      this.camera.perspective.fov = pose.fov || fov;
+    }
     this.focusTarget = {
       kind: 'room',
       id: room?.id ? String(room.id) : null,
@@ -470,7 +612,7 @@ export class CameraManager {
       eye: pose.eye,
       look: pose.look,
       up: pose.up || [0, 1, 0],
-      projection: 'perspective',
+      projection: pose.projection || 'perspective',
       duration,
       fit: false,
     }, () => {
@@ -942,6 +1084,108 @@ export class CameraManager {
     if (camera.projection === 'ortho' && camera.ortho) {
       camera.ortho.scale = (camera.ortho.scale || 1) * factor;
     }
+  }
+
+  /** True while room-focus orbit panning is constrained to the selected room. */
+  isRoomFocusBoundaryLocked() {
+    return Boolean(this.roomFocusBoundarySubscription && this.roomFocusBoundaryRoom?.id);
+  }
+
+  /** Toggle the room-pivot boundary clamp without leaving the room workspace. */
+  setRoomOrbitLock(enabled, room = this.activeRoom) {
+    if (!this.roomFocusEditing || !room?.id) return false;
+    return this.setRoomFocusBoundaryLock(Boolean(enabled), room);
+  }
+
+  /**
+   * Move the room camera marker on the 2D navigator. The eye may sit just
+   * outside the room boundary (as in architectural camera maps), but remains
+   * within a room-sized operating envelope. The look target is kept in place.
+   */
+  moveRoomCameraFromNavigator(position = {}) {
+    if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing) return false;
+    const x = Number(position?.x);
+    const z = Number(position?.z);
+    const eye = Array.from(this.camera.eye || []).slice(0, 3).map(Number);
+    const look = Array.from(this.camera.look || []).slice(0, 3).map(Number);
+    if (![x, z, ...eye, ...look].every(Number.isFinite)) return false;
+
+    const bounds = this.getRoomRenderBounds(this.activeRoom);
+    if (!bounds) return false;
+    const span = Math.max(bounds[3] - bounds[0], bounds[5] - bounds[2], 1);
+    const margin = Math.max(1.25, Math.min(4.5, span * 0.72));
+    const nextX = Math.max(bounds[0] - margin, Math.min(bounds[3] + margin, x));
+    const nextZ = Math.max(bounds[2] - margin, Math.min(bounds[5] + margin, z));
+
+    // Don't allow the camera to collapse onto its look point while dragging.
+    let dx = nextX - look[0];
+    let dz = nextZ - look[2];
+    const distance = Math.hypot(dx, dz);
+    const minimumDistance = Math.max(0.9, Math.min(1.8, span * 0.22));
+    let resolvedX = nextX;
+    let resolvedZ = nextZ;
+    if (distance < minimumDistance) {
+      const length = distance || 1;
+      dx = distance > 1e-5 ? dx / length : 1;
+      dz = distance > 1e-5 ? dz / length : 0;
+      resolvedX = look[0] + dx * minimumDistance;
+      resolvedZ = look[2] + dz * minimumDistance;
+    }
+
+    this.camera.eye = [resolvedX, eye[1], resolvedZ];
+    return this.snapshot();
+  }
+
+  /** Orbit the main room camera by dragging the lightweight 3D navigator preview. */
+  orbitRoomCameraFromNavigator({ deltaX = 0, deltaY = 0 } = {}) {
+    if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing) return false;
+    const eye = Array.from(this.camera.eye || []).slice(0, 3).map(Number);
+    const look = Array.from(this.camera.look || []).slice(0, 3).map(Number);
+    const dx = eye[0] - look[0];
+    const dy = eye[1] - look[1];
+    const dz = eye[2] - look[2];
+    const radius = Math.hypot(dx, dy, dz);
+    if (![...eye, ...look, radius, Number(deltaX), Number(deltaY)].every(Number.isFinite) || radius < 1e-5) return false;
+
+    let azimuth = Math.atan2(dz, dx) + Number(deltaX) * 0.008;
+    let elevation = Math.asin(Math.max(-1, Math.min(1, dy / radius))) - Number(deltaY) * 0.006;
+    elevation = Math.max(0.16, Math.min(1.30, elevation));
+    const horizontal = radius * Math.cos(elevation);
+    const desiredEye = [
+      look[0] + Math.cos(azimuth) * horizontal,
+      look[1] + Math.sin(elevation) * radius,
+      look[2] + Math.sin(azimuth) * horizontal,
+    ];
+    this.camera.eye = this.clampRoomFocusEye(look, desiredEye);
+    return this.snapshot();
+  }
+
+  /** Rotate the room camera view by dragging its heading handle on the floor map. */
+  setRoomCameraHeadingFromNavigator(headingRadians) {
+    if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing) return false;
+    const heading = Number(headingRadians);
+    const eye = Array.from(this.camera.eye || []).slice(0, 3).map(Number);
+    const currentLook = Array.from(this.camera.look || []).slice(0, 3).map(Number);
+    if (![heading, ...eye, ...currentLook].every(Number.isFinite)) return false;
+
+    const horizontalDistance = Math.max(0.75, Math.hypot(currentLook[0] - eye[0], currentLook[2] - eye[2]));
+    const requestedLook = [
+      eye[0] + Math.cos(heading) * horizontalDistance,
+      currentLook[1],
+      eye[2] + Math.sin(heading) * horizontalDistance,
+    ];
+    const resolved = resolveRoomCameraMovement(
+      this.activeRoom,
+      currentLook,
+      requestedLook,
+      { margin: 0.10, samples: 48, allowSlide: false },
+    );
+    if (!resolved) return false;
+
+    this.camera.look = [resolved[0], currentLook[1], resolved[2]];
+    this.lastSafeRoomFocusLook = [...this.camera.look];
+    if (this.focusTarget) this.focusTarget.center = [...this.camera.look];
+    return this.snapshot();
   }
 
   snapshot() {

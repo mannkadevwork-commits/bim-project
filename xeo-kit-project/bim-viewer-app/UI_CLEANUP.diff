@@ -1,0 +1,589 @@
+--- a/src/BIMViewer.jsx
++++ b/src/BIMViewer.jsx
+@@ -2754,6 +2754,10 @@
+             isRightPanelOpen={isRightPanelOpen}
+             isFocusLayout={isRoomWorkspaceFocusLayout}
+             onToggleFocusLayout={toggleRoomWorkspaceFocusLayout}
++            roomVisibilityMode={roomVisibilityMode}
++            onRoomVisibilityModeChange={setRoomVisibilityMode}
++            roomPickMode={engineState.roomPickMode}
++            onRoomPickModeChange={engineActions.setRoomPickMode}
+             isDarkMode={isDarkMode}
+           />
+         )}
+@@ -2903,20 +2907,7 @@
+             selectedRoom={engineState.selectedRoom}
+             roomContext={roomContextForPanel}
+             onReturnToRoom={returnToRoomOverview}
+-            roomMapRooms={roomNavigationModel.rooms}
+-            roomMapLevels={roomNavigationModel.levels}
+-            roomMapAnalysis={roomAnalysisState.analysis}
+-            roomMapStatus={roomAnalysisState.status}
+-            roomMapError={roomAnalysisState.error}
+-            roomMapJobId={jobId}
+-            roomMapSourceSha256={roomAnalysisState.analysis?.sourceIfcSha256 || null}
+-            onRetryRoomMap={() => loadRoomAnalysis({ forceRebuild: true })}
+-            activeRoomId={activeRoomContext?.id || engineState.selectedRoom?.id || null}
+-            roomNavMode={engineState.navMode}
+-            roomCameraMode={roomCameraMode}
+-            onRoomCameraModeChange={changeRoomCameraMode}
+             roomPickMode={engineState.roomPickMode}
+-            onRoomPickModeChange={engineActions.setRoomPickMode}
+             onEnableSurfaceSelection={() => {
+               engineActions.setRoomPickMode?.(false);
+               engineActions.setTransformMode?.('select');
+@@ -2924,9 +2915,6 @@
+               setToastMessage('Surface selection is ready. Click the actual floor/slab in the 3D view, then apply your tile material.');
+               setTimeout(() => setToastMessage(null), 2600);
+             }}
+-            onSelectMapRoom={selectRoomInEditor}
+-            onExitRoomMode={exitRoomCamera}
+-            onPlanMapRoom={showRoomPlan}
+             onSetTransformMode={engineActions.setTransformMode}
+             roomFurniture={roomFurniture}
+             nativeRoomElements={nativeRoomElements}
+@@ -2939,13 +2927,7 @@
+             onDeleteRoomAsset={deleteRoomAsset}
+             roomProperties={projectState.roomProperties || {}}
+             onUpdateRoom={setRoomProperties}
+-            onFocusRoom={returnToRoomOverview}
+-            onRoomCameraPreset={handleRoomCameraPreset}
+-            onWalkRoom={walkSelectedRoom}
+             isRoomFocusEditing={isRoomFocusEditing}
+-            isRoomWalking={engineState.navMode === 'firstPerson' && Boolean(activeRoomContext || engineState.selectedRoom)}
+-            roomVisibilityMode={roomVisibilityMode}
+-            onRoomVisibilityModeChange={setRoomVisibilityMode}
+             onPlanRoom={() => showRoomPlan(activeRoomContext || engineState.selectedRoom)}
+             onPlanCamera={() => {
+               const room = activeRoomContext || engineState.selectedRoom;
+--- a/src/components/RoomWorkspaceNavigator.jsx
++++ b/src/components/RoomWorkspaceNavigator.jsx
+@@ -3,6 +3,10 @@
+   Camera,
+   ChevronDown,
+   Footprints,
++  List,
++  Search,
++  Settings2,
++  MousePointerClick,
+   LocateFixed,
+   Lock,
+   Layers3,
+@@ -21,6 +25,7 @@
+ } from '../engine/roomWorkspaceMap.mjs';
+ import { API_BASE_URL } from '../engine/utils/constants';
+ import { RoomMini3DPreview } from './RoomMini3DPreview';
++import { RoomVisibilityControls } from './RoomVisibilityControls';
+ import { loadCanonicalIfcFloorPlanPreview } from '../utils/ifcFloorPlanPreview';
+ import { buildIfcFloorMapModel, getIfcPlanForLevel } from '../utils/ifcSketchPlan.mjs';
+ 
+@@ -92,10 +97,17 @@
+   isRightPanelOpen = true,
+   isFocusLayout = false,
+   onToggleFocusLayout,
++  roomVisibilityMode = 'room-cutaway',
++  onRoomVisibilityModeChange,
++  roomPickMode = false,
++  onRoomPickModeChange,
+   isDarkMode = true,
+ }) => {
+   const [view, setView] = useState('floor');
+   const [collapsed, setCollapsed] = useState(false);
++  const [showRooms, setShowRooms] = useState(false);
++  const [showViewOptions, setShowViewOptions] = useState(false);
++  const [roomSearch, setRoomSearch] = useState('');
+   const [selectedLevelId, setSelectedLevelId] = useState(activeRoom?.levelId || '');
+   const [cameraPose, setCameraPose] = useState(null);
+   const [floorPlanState, setFloorPlanState] = useState({ status: 'idle', plan: null, error: '' });
+@@ -170,6 +182,11 @@
+   const floorRooms = useMemo(() => rooms.filter((room) => (
+     !resolvedLevelId || String(room.levelId) === String(resolvedLevelId)
+   )), [rooms, resolvedLevelId]);
++  const filteredFloorRooms = useMemo(() => {
++    const query = roomSearch.trim().toLowerCase();
++    if (!query) return floorRooms;
++    return floorRooms.filter((room) => roomLabel(room, roomProperties).toLowerCase().includes(query));
++  }, [floorRooms, roomSearch, roomProperties]);
+   const selectedPlan = useMemo(() => getIfcPlanForLevel(floorPlanState.plan, levels, resolvedLevelId), [floorPlanState.plan, levels, resolvedLevelId]);
+   const floorMapGeometry = useMemo(() => buildIfcFloorMapModel(selectedPlan, WIDTH, HEIGHT, 12), [selectedPlan]);
+   const mapWorldPoints = useMemo(() => [
+@@ -199,7 +216,6 @@
+     ? 'border-slate-700/80 bg-[#0b1423]/95 text-slate-100 shadow-black/35'
+     : 'border-slate-200 bg-white/96 text-slate-800 shadow-slate-900/15';
+   const muted = isDarkMode ? 'text-slate-400' : 'text-slate-500';
+-  const mapRoomsByLevel = floorRooms.length;
+   const cameraDirection = getCameraMapDirection(cameraPose);
+   const cameraHeading = getCameraMapHeadingDegrees(cameraPose);
+   const directionHandleWorld = cameraPose?.eye && cameraDirection
+@@ -255,6 +271,8 @@
+   const chooseRoom = (room) => {
+     if (!room?.id) return;
+     setView('floor');
++    setShowRooms(false);
++    setRoomSearch('');
+     onSelectRoom?.(room, { cameraMode: 'focus' });
+   };
+ 
+@@ -262,7 +280,7 @@
+ 
+   return (
+     <section
+-      className={`absolute top-[84px] z-[42] overflow-hidden rounded-xl border shadow-2xl backdrop-blur-xl transition-all duration-200 ${isRightPanelOpen ? 'right-[332px]' : 'right-3'} ${collapsed ? 'w-[44px]' : 'w-[292px]'} ${mapShell}`}
++      className={`absolute top-[84px] z-[42] flex max-h-[calc(100vh-108px)] flex-col overflow-hidden rounded-xl border shadow-2xl backdrop-blur-xl transition-all duration-200 ${isRightPanelOpen ? 'right-[332px]' : 'right-3'} ${collapsed ? 'w-[44px]' : 'w-[304px]'} ${mapShell}`}
+       aria-label="Room camera and floor map navigator"
+     >
+       {collapsed ? (
+@@ -283,11 +301,14 @@
+                 {view === '3d' ? <Camera className="h-3.5 w-3.5" /> : <Map className="h-3.5 w-3.5" />}
+               </span>
+               <div className="min-w-0">
+-                <div className="text-[10px] font-extrabold tracking-wide">{view === '3d' ? '3D ROOM PREVIEW' : 'FLOOR PLAN'}</div>
+-                <div className={`truncate text-[9px] ${muted}`}>{roomLabel(activeRoom, roomProperties)}</div>
++                <div className="text-[10px] font-extrabold tracking-wide">CAMERA & FLOOR PLAN</div>
++                <div className={`truncate text-[9px] ${muted}`}>{roomLabel(activeRoom, roomProperties)} · {rooms.length} rooms</div>
+               </div>
+             </div>
+-            <div className="flex items-center gap-1">
++            <div className="flex shrink-0 items-center gap-1">
++              <button type="button" onClick={() => { setShowRooms((value) => !value); setShowViewOptions(false); }} aria-expanded={showRooms} aria-label="Browse rooms" title="Browse rooms" className={`rounded-md p-1.5 ${showRooms ? 'bg-[#ff914d]/15 text-[#ff914d]' : `${muted} hover:bg-white/10`}`}>
++                <List className="h-3.5 w-3.5" />
++              </button>
+               <button
+                 type="button"
+                 onClick={onToggleFocusLayout}
+@@ -304,6 +325,27 @@
+             </div>
+           </header>
+ 
++          {showRooms && (
++            <div className={`mx-2.5 mt-2 rounded-lg border p-2 ${isDarkMode ? 'border-slate-700 bg-slate-950/90' : 'border-slate-200 bg-slate-50'}`}>
++              <label className={`flex items-center gap-2 rounded-md border px-2 py-1.5 ${isDarkMode ? 'border-slate-700 bg-slate-900' : 'border-slate-200 bg-white'}`}>
++                <Search className="h-3 w-3 shrink-0 opacity-60" />
++                <input value={roomSearch} onChange={(event) => setRoomSearch(event.target.value)} placeholder="Find a room…" aria-label="Search rooms" className="min-w-0 flex-1 bg-transparent text-[9px] outline-none placeholder:text-slate-500" />
++                <span className={`text-[8px] tabular-nums ${muted}`}>{filteredFloorRooms.length}</span>
++              </label>
++              <div className="mt-1.5 max-h-36 space-y-1 overflow-y-auto">
++                {filteredFloorRooms.length ? filteredFloorRooms.map((room) => {
++                  const selected = String(room.id) === activeRoomIdValue;
++                  return (
++                    <button key={room.id} type="button" onClick={() => chooseRoom(room)} className={`flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-[9px] font-semibold transition ${selected ? 'bg-[#ff914d]/15 text-[#ff914d]' : 'text-slate-300 hover:bg-white/5 hover:text-white'}`}>
++                      <span className="min-w-0 truncate">{roomLabel(room, roomProperties)}</span>
++                      <span className="shrink-0 text-[8px] opacity-65">{Number(room.areaM2 || 0) > 0 ? `${Number(room.areaM2).toFixed(1)} m²` : ''}</span>
++                    </button>
++                  );
++                }) : <p className={`px-2 py-3 text-center text-[9px] ${muted}`}>No rooms match your search.</p>}
++              </div>
++            </div>
++          )}
++
+           <div className="flex gap-1 px-2.5 pt-2">
+             <button type="button" onClick={() => setView('3d')} aria-pressed={view === '3d'} className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[9px] font-bold transition ${view === '3d' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'bg-slate-800/70 text-slate-300 hover:bg-slate-700' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'}`}>
+               <Camera className="h-3 w-3" /> 3D view
+@@ -325,6 +367,21 @@
+             </div>
+           )}
+ 
++          <div className="flex items-center gap-1.5 px-2.5 pt-2">
++            <button type="button" onClick={() => { setShowViewOptions((value) => !value); setShowRooms(false); }} aria-expanded={showViewOptions} className={`inline-flex flex-1 items-center justify-between gap-2 rounded-lg border px-2 py-1.5 text-[8px] font-bold ${isDarkMode ? 'border-slate-700 bg-slate-900/70 text-slate-300' : 'border-slate-200 bg-slate-50 text-slate-600'}`}>
++              <span className="inline-flex min-w-0 items-center gap-1.5"><Settings2 className="h-3 w-3 text-[#ff914d]" /> <span>View context</span><span className="truncate opacity-60">· {({ 'room-cutaway': 'Cutaway', 'room-only': 'Room', 'ghost-surroundings': 'Ghost', 'full-building': 'Building' })[roomVisibilityMode] || 'Room'}</span></span>
++              <ChevronDown className={`h-3 w-3 shrink-0 transition-transform ${showViewOptions ? 'rotate-180' : ''}`} />
++            </button>
++            <button type="button" onClick={() => onRoomPickModeChange?.(!roomPickMode)} aria-pressed={roomPickMode} aria-label={roomPickMode ? 'Stop picking rooms' : 'Pick a room in the model'} className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1.5 text-[8px] font-bold ${roomPickMode ? 'border-[#ff914d] bg-[#ff914d] text-white' : isDarkMode ? 'border-slate-700 text-slate-300 hover:border-[#ff914d]/50' : 'border-slate-200 text-slate-600'}`} title="Pick a room directly in the 3D model">
++              <MousePointerClick className="h-3 w-3" /> {roomPickMode ? 'Stop picking' : 'Pick room'}
++            </button>
++          </div>
++          {showViewOptions && (
++            <div className="px-2.5 pt-2">
++              <RoomVisibilityControls mode={roomVisibilityMode} onChange={onRoomVisibilityModeChange} compact isDarkMode={isDarkMode} />
++            </div>
++          )}
++
+           <div className="px-2.5 pt-2">
+             <div className={`h-[176px] overflow-hidden rounded-lg border ${isDarkMode ? 'border-slate-700 bg-[#080f1b]' : 'border-slate-200 bg-slate-50'}`}>
+               {view === '3d' ? (
+@@ -447,10 +504,7 @@
+             {view === 'floor' ? (
+               <>
+                 <button type="button" onClick={() => { setView('3d'); onOpenFloorPlan?.(activeRoom); }} disabled={!activeRoom} className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg bg-[#ff914d] px-2 py-1.5 text-[9px] font-bold text-white hover:bg-[#f47e36] disabled:opacity-40">
+-                  <Scan className="h-3 w-3" /> Open 2D plan
+-                </button>
+-                <button type="button" onClick={() => setView('3d')} className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1.5 text-[9px] font-bold ${isDarkMode ? 'border-slate-700 text-slate-300' : 'border-slate-200 text-slate-600'}`}>
+-                  <Camera className="h-3 w-3" /> 3D view
++                  <Scan className="h-3 w-3" /> Edit 2D plan
+                 </button>
+               </>
+             ) : (
+--- a/src/components/RightPanel.jsx
++++ b/src/components/RightPanel.jsx
+@@ -6,8 +6,6 @@
+ } from 'lucide-react';
+ import { LayoutMetadataForm } from './LayoutMetadataForm';
+ import { RoomPropertiesPanel } from './RoomPropertiesPanel';
+-import { RoomVisibilityControls } from './RoomVisibilityControls.jsx';
+-import { RoomMapNavigator } from './RoomMapNavigator';
+ import { resolveRoomPanelView } from './roomPanelState.mjs';
+ import { TransformInspector } from './TransformInspector';
+ import { ObjectEditingControls } from './ObjectEditingControls';
+@@ -35,8 +33,8 @@
+ 
+ export const RightPanel = ({
+   isOpen, onClose, rightTab, setRightTab,
+-  selectedObject, selectedRoom = null, roomContext = null, onReturnToRoom, onSetTransformMode, roomFurniture = [], nativeRoomElements = [], onSelectNativeRoomElement, onSelectRoomAsset, onReplaceRoomAsset, onDeleteRoomAsset, roomProperties = {}, onUpdateRoom, onFocusRoom, onWalkRoom, isRoomFocusEditing = false, isRoomWalking = false, roomVisibilityMode = 'room-only', onRoomVisibilityModeChange, onPlanRoom, onOpenRoomCeilingDesigner, onSelectRoomBoundaryWalls, hasDesignedCeiling = false, selectedElements = [], multiSelectMode = false, onToggleMultiSelect, onToggleRoomItemSelection, onSelectRoomItems, onOpenSelectionAppearance, onClearSelection, onDeleteSelected, activeAsset, selectedAssetId,
+-  roomMapRooms = [], roomMapLevels = [], roomMapAnalysis = null, roomMapStatus = 'idle', roomMapError = '', roomMapJobId = null, roomMapSourceSha256 = null, activeRoomId = null, roomNavMode = 'orbit', roomCameraMode = 'free', onRoomCameraModeChange, roomPickMode = false, onRoomPickModeChange, onEnableSurfaceSelection, onSelectMapRoom, onExitRoomMode, onPlanMapRoom, onRetryRoomMap,
++  selectedObject, selectedRoom = null, roomContext = null, onReturnToRoom, onSetTransformMode, roomFurniture = [], nativeRoomElements = [], onSelectNativeRoomElement, onSelectRoomAsset, onReplaceRoomAsset, onDeleteRoomAsset, roomProperties = {}, onUpdateRoom, isRoomFocusEditing = false, onPlanRoom, onOpenRoomCeilingDesigner, onSelectRoomBoundaryWalls, hasDesignedCeiling = false, selectedElements = [], multiSelectMode = false, onToggleMultiSelect, onToggleRoomItemSelection, onSelectRoomItems, onOpenSelectionAppearance, onClearSelection, onDeleteSelected, activeAsset, selectedAssetId,
++  roomPickMode = false, onEnableSurfaceSelection,
+   updateSelectedAsset, deleteSelectedAsset, projectState,
+   engineState, engineActions, adoptIsolatedAsset, updateStructuralEdit,
+   onDeleteProject, isDarkMode, toggleTheme, activeSavedLayout = null, onSaveLayout, isLayoutSaving = false,
+@@ -55,11 +53,9 @@
+   const [propertySubTab, setPropertySubTab] = useState('design');
+   const [showSaveLayoutForm, setShowSaveLayoutForm] = useState(false);
+   const [roomPanelView, setRoomPanelView] = useState('room');
+-  const [isRoomMapExpanded, setIsRoomMapExpanded] = useState(false);
+ 
+   useEffect(() => {
+     setRoomPanelView('room');
+-    setIsRoomMapExpanded(false);
+   }, [roomContext?.id]);
+ 
+   useEffect(() => {
+@@ -243,74 +239,6 @@
+         </div>
+       </div>
+ 
+-      {rightTab === 'properties' && (roomMapRooms.length > 0 || roomMapStatus === 'loading' || roomMapStatus === 'error') && (
+-        hasActiveRoomContext ? (
+-          <div className="shrink-0 border-b border-slate-200 px-3 py-2 dark:border-slate-800">
+-            <button
+-              type="button"
+-              onClick={() => setIsRoomMapExpanded((value) => !value)}
+-              aria-expanded={isRoomMapExpanded}
+-              className="flex w-full items-center justify-between gap-2 rounded-lg px-2 py-2 text-left transition hover:bg-slate-100 dark:hover:bg-slate-800/70"
+-            >
+-              <span className="flex min-w-0 items-center gap-2">
+-                <Grid2X2 className="h-4 w-4 shrink-0 text-[#ff914d]" />
+-                <span className="min-w-0">
+-                  <span className="block text-[10px] font-bold text-slate-800 dark:text-slate-100">Room navigation</span>
+-                  <span className="mt-0.5 block truncate text-[9px] text-slate-500 dark:text-slate-400">
+-                    {roomMapRooms.length} rooms · {roomContext?.label || selectedRoom?.label || 'Choose another room'}
+-                  </span>
+-                </span>
+-              </span>
+-              <ChevronDown className={`h-4 w-4 shrink-0 text-slate-400 transition-transform ${isRoomMapExpanded ? 'rotate-180' : ''}`} />
+-            </button>
+-            {isRoomMapExpanded && (
+-              <div className="mt-1 max-h-[34vh] overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700">
+-                <RoomMapNavigator
+-                  rooms={roomMapRooms}
+-                  levels={roomMapLevels}
+-                  jobId={roomMapJobId}
+-                  expectedSourceSha256={roomMapSourceSha256}
+-                  analysis={roomMapAnalysis}
+-                  status={roomMapStatus}
+-                  error={roomMapError}
+-                  onRetry={onRetryRoomMap}
+-                  activeRoomId={activeRoomId || roomContext?.id || selectedRoom?.id || null}
+-                  roomProperties={roomProperties}
+-                  onSelectRoom={onSelectMapRoom}
+-                  onExitRoom={onExitRoomMode}
+-                  onPlanRoom={onPlanMapRoom}
+-                  roomCameraMode={roomCameraMode}
+-                  onRoomCameraModeChange={onRoomCameraModeChange}
+-                  roomPickMode={roomPickMode}
+-                  onRoomPickModeChange={onRoomPickModeChange}
+-                  isDarkMode={isDarkMode}
+-                />
+-              </div>
+-            )}
+-          </div>
+-        ) : (
+-          <RoomMapNavigator
+-            rooms={roomMapRooms}
+-            levels={roomMapLevels}
+-            jobId={roomMapJobId}
+-            expectedSourceSha256={roomMapSourceSha256}
+-            analysis={roomMapAnalysis}
+-            status={roomMapStatus}
+-            error={roomMapError}
+-            onRetry={onRetryRoomMap}
+-            activeRoomId={activeRoomId || roomContext?.id || selectedRoom?.id || null}
+-            roomProperties={roomProperties}
+-            onSelectRoom={onSelectMapRoom}
+-            onExitRoom={onExitRoomMode}
+-            onPlanRoom={onPlanMapRoom}
+-            roomCameraMode={roomCameraMode}
+-            onRoomCameraModeChange={onRoomCameraModeChange}
+-            roomPickMode={roomPickMode}
+-            onRoomPickModeChange={onRoomPickModeChange}
+-            isDarkMode={isDarkMode}
+-          />
+-        )
+-      )}
+ 
+       {showSaveLayoutForm && !activeSavedLayout?.id && (
+         <div className="absolute inset-0 z-[80] overflow-y-auto bg-slate-950/60 p-3 backdrop-blur-sm">
+@@ -343,22 +271,12 @@
+       {/* ── Properties Tab ── */}
+       {rightTab === 'properties' && (
+         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+-            {roomContext && (selectedObject || activeAsset) && !showRoomWorkspace && (
+-              <div className="shrink-0 px-3 pt-3">
+-                <RoomVisibilityControls mode={roomVisibilityMode} onChange={onRoomVisibilityModeChange} compact isDarkMode={isDarkMode} />
+-              </div>
+-            )}
+             {showRoomWorkspace ? (
+                 <RoomPropertiesPanel
+                   room={selectedRoom || roomContext}
+                   roomProperties={roomProperties}
+                   onUpdateRoom={onUpdateRoom}
+-                  onFocusRoom={onFocusRoom}
+-                  onWalkRoom={onWalkRoom}
+                   isRoomFocusEditing={isRoomFocusEditing}
+-                  isRoomWalking={isRoomWalking}
+-                  roomVisibilityMode={roomVisibilityMode}
+-                  onRoomVisibilityModeChange={onRoomVisibilityModeChange}
+                   onPlanRoom={onPlanRoom}
+                   onOpenCeilingDesigner={onOpenRoomCeilingDesigner}
+                   onEnableSurfaceSelection={onEnableSurfaceSelection}
+--- a/src/components/RoomPropertiesPanel.jsx
++++ b/src/components/RoomPropertiesPanel.jsx
+@@ -1,9 +1,7 @@
+ import { useEffect, useMemo, useState } from 'react';
+ import {
+   DoorOpen,
+-  Footprints,
+   Grid2X2,
+-  Focus,
+   PencilLine,
+   Ruler,
+   Layers3,
+@@ -11,12 +9,7 @@
+   Sparkles,
+   Package,
+   Settings2,
+-  Camera,
+-  Maximize2,
+-  Grid3X3,
+-  RotateCcw,
+ } from 'lucide-react';
+-import { RoomVisibilityControls } from './RoomVisibilityControls.jsx';
+ import { RoomContentsPanel } from './RoomContentsPanel.jsx';
+ 
+ const ROOM_TYPES = [
+@@ -68,13 +61,7 @@
+   room,
+   roomProperties = {},
+   onUpdateRoom,
+-  onFocusRoom,
+-  onRoomCameraPreset,
+-  onWalkRoom,
+   isRoomFocusEditing = false,
+-  isRoomWalking = false,
+-  roomVisibilityMode = 'room-cutaway',
+-  onRoomVisibilityModeChange,
+   onPlanRoom,
+   onOpenCeilingDesigner,
+   onEnableSurfaceSelection,
+@@ -166,32 +153,6 @@
+           </div>
+         </div>
+ 
+-        <div className="mb-2.5 grid grid-cols-3 gap-1.5">
+-          <button type="button" onClick={onFocusRoom} aria-pressed={isRoomFocusEditing} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-[10px] font-bold transition ${isRoomFocusEditing ? 'bg-[#ff914d] text-white shadow-sm' : `border ${control} hover:border-[#ff914d]/60`}`}>
+-            <Focus className="h-3.5 w-3.5" /> Edit room
+-          </button>
+-          <button type="button" onClick={onWalkRoom} aria-pressed={isRoomWalking} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-[10px] font-bold transition ${isRoomWalking ? 'border-[#ff914d] bg-[#ff914d] text-white' : `${control} hover:border-[#ff914d]/60`}`}>
+-            <Footprints className="h-3.5 w-3.5" /> Walk
+-          </button>
+-          <button type="button" onClick={onPlanRoom} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-[10px] font-bold transition ${control} hover:border-[#ff914d]/60`}>
+-            <Grid2X2 className="h-3.5 w-3.5" /> Floor plan
+-          </button>
+-        </div>
+-
+-        <section className={`mb-2 rounded-xl border p-2.5 ${card}`} aria-label="Room camera framing">
+-          <div className="mb-2 flex items-center justify-between gap-2">
+-            <span className={`flex items-center gap-1.5 text-[9px] font-bold uppercase tracking-wider ${muted}`}><Camera className="h-3.5 w-3.5 text-[#ff914d]" /> Camera framing</span>
+-            <span className={`text-[8px] ${muted}`}>Room edit view</span>
+-          </div>
+-          <div className="grid grid-cols-3 gap-1.5">
+-            <button type="button" onClick={() => onRoomCameraPreset?.('corner-a')} className={`flex min-h-9 items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-[9px] font-bold ${control} hover:border-[#ff914d]/60`} title="Reframe the complete room in the usable viewport"><Maximize2 className="h-3 w-3 text-[#ff914d]" /> Fit room</button>
+-            <button type="button" onClick={() => onRoomCameraPreset?.('corner-c')} className={`flex min-h-9 items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-[9px] font-bold ${control} hover:border-[#ff914d]/60`} title="View the room from the opposite corner"><RotateCcw className="h-3 w-3 text-[#ff914d]" /> Reverse</button>
+-            <button type="button" onClick={() => onRoomCameraPreset?.('top')} className={`flex min-h-9 items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-[9px] font-bold ${control} hover:border-[#ff914d]/60`} title="Switch to an orthographic top plan of this room"><Grid3X3 className="h-3 w-3 text-[#ff914d]" /> Top plan</button>
+-          </div>
+-        </section>
+-
+-        <RoomVisibilityControls mode={roomVisibilityMode} onChange={onRoomVisibilityModeChange} compact isDarkMode={isDarkMode} />
+-
+         <div className={`mt-3 grid grid-cols-3 gap-1 rounded-xl p-1 ${isDarkMode ? 'bg-slate-950/55' : 'bg-slate-100'}`}>
+           <button type="button" onClick={() => setActiveTab('contents')} aria-pressed={activeTab === 'contents'} className={`flex items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-[10px] font-bold transition ${activeTab === 'contents' ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white' : muted}`}>
+             <Package className="h-3.5 w-3.5" /> Objects <span className="rounded-full bg-slate-500/10 px-1.5 py-0.5 text-[9px]">{itemCount}</span>
+--- a/src/components/ObjectEditingControls.jsx
++++ b/src/components/ObjectEditingControls.jsx
+@@ -8,7 +8,6 @@
+   ShieldCheck,
+   Sparkles,
+   Waves,
+-  LockKeyhole,
+ } from 'lucide-react';
+ 
+ const RuleChip = ({ checked, disabled, label, onChange, icon: Icon }) => (
+@@ -18,13 +17,13 @@
+     aria-checked={checked}
+     disabled={disabled}
+     onClick={() => onChange(!checked)}
+-    className={`inline-flex min-w-0 items-center gap-1.5 rounded-lg border px-2.5 py-2 text-[9px] font-bold transition ${checked
+-      ? 'border-[#ff914d]/35 bg-[#ff914d]/10 text-[#d96b25] dark:text-orange-200'
++    className={`inline-flex min-w-0 items-center gap-1.5 rounded-lg border px-2 py-1.5 text-[8px] font-semibold transition ${checked
++      ? 'border-[#ff914d]/30 bg-[#ff914d]/[0.08] text-[#d96b25] dark:text-orange-200'
+       : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-400'} disabled:cursor-not-allowed disabled:opacity-40`}
+   >
+-    <Icon className="h-3.5 w-3.5 shrink-0" />
++    <Icon className="h-3 w-3 shrink-0" />
+     <span className="truncate">{label}</span>
+-    <span className={`ml-auto h-2 w-2 shrink-0 rounded-full ${checked ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'}`} />
++    <span className={`ml-auto h-1.5 w-1.5 shrink-0 rounded-full ${checked ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'}`} />
+   </button>
+ );
+ 
+@@ -47,21 +46,30 @@
+   const enabled = settings.enabled !== false;
+   const assistReady = !disabled && smartAssistAvailable;
+   const rulesDisabled = !assistReady || !enabled;
+-  const statusTone = feedback?.status === 'blocked'
+-    ? 'border-rose-500/25 bg-rose-500/[0.06] text-rose-600 dark:text-rose-300'
+-    : feedback?.status === 'snapped'
+-      ? 'border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-700 dark:text-emerald-300'
+-      : 'border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-slate-950/35 dark:text-slate-400';
++  const status = feedback?.status || (enabled ? 'ready' : 'off');
++  const statusLabel = status === 'blocked' ? 'Blocked' : status === 'snapped' ? 'Aligned' : enabled ? 'Ready' : 'Off';
++  const statusTone = status === 'blocked'
++    ? 'bg-rose-500/10 text-rose-600 dark:text-rose-300'
++    : status === 'snapped'
++      ? 'bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
++      : 'bg-slate-500/10 text-slate-500 dark:text-slate-400';
+ 
+   return (
+-    <section className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm dark:border-slate-700 dark:bg-slate-900/65" aria-label="Smart object placement">
+-      <div className="flex items-center justify-between gap-3">
+-        <div className="flex min-w-0 items-center gap-2">
+-          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#ff914d]/12 text-[#e97831]"><Sparkles className="h-4 w-4" /></span>
+-          <div className="min-w-0">
+-            <p className="text-[11px] font-extrabold text-slate-800 dark:text-slate-100">Smart Assist</p>
+-            <p className="mt-0.5 truncate text-[9px] text-slate-500 dark:text-slate-400">Snap, align and avoid collisions while moving.</p>
++    <section className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 dark:border-slate-700 dark:bg-slate-900/55" aria-label="Smart placement">
++      <div className="flex items-center gap-2.5">
++        <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#ff914d]/10 text-[#e97831]">
++          <Sparkles className="h-3.5 w-3.5" />
++        </span>
++        <div className="min-w-0 flex-1">
++          <div className="flex items-center gap-1.5">
++            <p className="text-[10px] font-extrabold text-slate-800 dark:text-slate-100">Smart Assist</p>
++            <span className={`rounded px-1.5 py-0.5 text-[7px] font-bold uppercase tracking-wide ${statusTone}`}>{statusLabel}</span>
+           </div>
++          <p className="mt-0.5 truncate text-[8px] text-slate-500 dark:text-slate-400">
++            {feedback?.status === 'blocked' || feedback?.status === 'snapped'
++              ? feedback.message
++              : enabled ? 'Guides movement and prevents overlaps.' : 'Move freely without placement assistance.'}
++          </p>
+         </div>
+         <button
+           type="button"
+@@ -70,57 +78,56 @@
+           aria-label="Enable Smart Assist"
+           disabled={!assistReady}
+           onClick={() => update({ enabled: !enabled })}
+-          className={`relative h-6 w-11 shrink-0 rounded-full transition ${enabled ? 'bg-[#ff914d]' : 'bg-slate-300 dark:bg-slate-700'} disabled:opacity-40`}
++          className={`relative h-5 w-9 shrink-0 rounded-full transition ${enabled ? 'bg-[#ff914d]' : 'bg-slate-300 dark:bg-slate-700'} disabled:opacity-40`}
+         >
+-          <span className={`absolute top-1 h-4 w-4 rounded-full bg-white shadow transition-all ${enabled ? 'left-6' : 'left-1'}`} />
++          <span className={`absolute top-0.5 h-4 w-4 rounded-full bg-white shadow transition-all ${enabled ? 'left-[18px]' : 'left-0.5'}`} />
++        </button>
++        <button
++          type="button"
++          aria-expanded={showAdvanced}
++          aria-label={showAdvanced ? 'Hide placement options' : 'Show placement options'}
++          onClick={() => setShowAdvanced((value) => !value)}
++          className="rounded-md p-1 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-white"
++        >
++          <ChevronDown className={`h-3.5 w-3.5 transition-transform ${showAdvanced ? 'rotate-180' : ''}`} />
+         </button>
+       </div>
+ 
+-      {!assistReady ? (
+-        <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[9px] leading-4 text-amber-700 dark:border-amber-500/20 dark:bg-amber-500/5 dark:text-amber-200">{disabled ? (disabledReason || 'This selected element cannot be moved.') : (smartAssistUnavailableReason || 'The 3D model bounds are not ready for assisted placement.')}</p>
+-      ) : (
+-        <>
+-          <div className="mt-3 grid grid-cols-2 gap-2">
++      {!assistReady && (
++        <p className="mt-2 rounded-md bg-amber-500/10 px-2 py-1.5 text-[8px] leading-4 text-amber-700 dark:text-amber-200">
++          {disabled ? (disabledReason || 'This item cannot be moved.') : (smartAssistUnavailableReason || '3D bounds are not ready yet.')}
++        </p>
++      )}
++
++      {showAdvanced && assistReady && (
++        <div className="mt-2.5 border-t border-slate-100 pt-2.5 dark:border-slate-800">
++          <div className="flex flex-wrap gap-1.5">
++            <button type="button" disabled={rulesDisabled || !canAlignToWall} onClick={onAlignToWall} className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-200 px-2 py-1.5 text-[8px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300">
++              <Magnet className="h-3 w-3" /> Align to wall
++            </button>
++            <button type="button" disabled={rulesDisabled || !canAlignToFurniture} onClick={onAlignToFurniture} className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-200 px-2 py-1.5 text-[8px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300">
++              <Magnet className="h-3 w-3" /> Align to item
++            </button>
++            <button type="button" disabled={disabled || !enabled} onClick={onRotate90} className="inline-flex flex-1 items-center justify-center gap-1 rounded-lg border border-slate-200 px-2 py-1.5 text-[8px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300">
++              <RotateCw className="h-3 w-3" /> Rotate 90°
++            </button>
++          </div>
++
++          <div className="mt-2 grid grid-cols-2 gap-1.5">
+             <RuleChip checked={settings.gridSnap !== false} disabled={rulesDisabled} label="Grid snap" icon={Grid3X3} onChange={(value) => update({ gridSnap: value })} />
+             <RuleChip checked={settings.preventOverlap !== false} disabled={rulesDisabled} label="Avoid overlap" icon={ShieldCheck} onChange={(value) => update({ preventOverlap: value })} />
++            <RuleChip checked={settings.wallSnap !== false} disabled={rulesDisabled || !canAlignToWall} label="Wall snap" icon={Magnet} onChange={(value) => update({ wallSnap: value })} />
++            <RuleChip checked={settings.objectSnap !== false} disabled={rulesDisabled} label="Object snap" icon={Magnet} onChange={(value) => update({ objectSnap: value })} />
++            <RuleChip checked={settings.keepInsideRoom === true} disabled={!enabled} label="Stay in room" icon={Move} onChange={(value) => update({ keepInsideRoom: value })} />
++            <RuleChip checked={settings.floorSnap === true} disabled={!enabled} label="Floor snap" icon={Waves} onChange={(value) => update({ floorSnap: value })} />
++            <RuleChip checked={settings.rotationSnap !== false} disabled={!enabled} label="Angle snap" icon={RotateCw} onChange={(value) => update({ rotationSnap: value })} />
+           </div>
+           <div className="mt-2 grid grid-cols-2 gap-2">
+-            <button type="button" disabled={rulesDisabled || !canAlignToWall} onClick={onAlignToWall} className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"><Magnet className="h-3.5 w-3.5" /> Align to wall</button>
+-            <button type="button" disabled={rulesDisabled || !canAlignToFurniture} onClick={onAlignToFurniture} className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"><Magnet className="h-3.5 w-3.5" /> Align to item</button>
+-            <button type="button" disabled={disabled || !enabled} onClick={onRotate90} className="col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"><RotateCw className="h-3.5 w-3.5" /> Rotate 90°</button>
+-          </div>
+-
+-          <div className={`mt-3 flex items-start gap-2 rounded-lg border px-2.5 py-2 ${statusTone}`}>
+-            {feedback?.status === 'blocked' ? <LockKeyhole className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
+-            <div className="min-w-0">
+-              <p className="text-[9px] font-bold">{feedback?.status === 'blocked' ? 'Placement blocked' : feedback?.status === 'snapped' ? 'Smart snap active' : enabled ? 'Ready to test' : 'Smart Assist is off'}</p>
+-              <p className="mt-0.5 text-[8px] leading-4 opacity-80">{feedback?.message || (enabled ? 'Select Move, then drag the centre handle or the selected object. Move near a wall or another item to see snap and collision feedback.' : 'Turn Smart Assist on to enable placement guidance.')}</p>
+-            </div>
++            <label className="min-w-0"><span className="mb-1 block text-[7px] font-bold uppercase tracking-wider text-slate-400">Grid size</span><select value={String(settings.gridSize ?? 0.05)} disabled={!enabled || settings.gridSnap === false} onChange={(event) => update({ gridSize: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[8px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"><option value="0.01">1 cm</option><option value="0.025">2.5 cm</option><option value="0.05">5 cm</option><option value="0.1">10 cm</option><option value="0.25">25 cm</option></select></label>
++            <label className="min-w-0"><span className="mb-1 block text-[7px] font-bold uppercase tracking-wider text-slate-400">Angle step</span><select value={String(settings.rotationStep ?? 15)} disabled={!enabled || settings.rotationSnap === false} onChange={(event) => update({ rotationStep: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-1.5 text-[8px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">{[5, 10, 15, 30, 45, 90].map((step) => <option key={step} value={step}>{step}°</option>)}</select></label>
+           </div>
+-
+-          <button type="button" aria-expanded={showAdvanced} onClick={() => setShowAdvanced((value) => !value)} className="mt-2 flex w-full items-center justify-between rounded-lg px-1 py-1.5 text-left text-[9px] font-semibold text-slate-500 transition hover:text-slate-800 dark:text-slate-400 dark:hover:text-white">
+-            <span>More placement rules</span><ChevronDown className={`h-3.5 w-3.5 transition-transform ${showAdvanced ? 'rotate-180' : ''}`} />
+-          </button>
+-
+-          {showAdvanced && (
+-            <div className="mt-1 space-y-2 rounded-lg bg-slate-50 p-2.5 dark:bg-slate-950/45">
+-              <RuleChip checked={settings.wallSnap !== false} disabled={rulesDisabled || !canAlignToWall} label="Wall snapping" icon={Magnet} onChange={(value) => update({ wallSnap: value })} />
+-              <RuleChip checked={settings.objectSnap !== false} disabled={rulesDisabled} label="Furniture alignment" icon={Magnet} onChange={(value) => update({ objectSnap: value })} />
+-              <RuleChip checked={settings.keepInsideRoom === true} disabled={!enabled} label="Keep inside room" icon={Move} onChange={(value) => update({ keepInsideRoom: value })} />
+-              <RuleChip checked={settings.floorSnap === true} disabled={!enabled} label="Floor alignment" icon={Waves} onChange={(value) => update({ floorSnap: value })} />
+-              <RuleChip checked={settings.rotationSnap !== false} disabled={!enabled} label="Angle snapping" icon={RotateCw} onChange={(value) => update({ rotationSnap: value })} />
+-              <div className="grid grid-cols-2 gap-2 pt-1">
+-                <label className="min-w-0"><span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Grid spacing</span><select value={String(settings.gridSize ?? 0.05)} disabled={!enabled || settings.gridSnap === false} onChange={(event) => update({ gridSize: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[9px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"><option value="0.01">1 cm</option><option value="0.025">2.5 cm</option><option value="0.05">5 cm</option><option value="0.1">10 cm</option><option value="0.25">25 cm</option></select></label>
+-                <label className="min-w-0"><span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Rotation step</span><select value={String(settings.rotationStep ?? 15)} disabled={!enabled || settings.rotationSnap === false} onChange={(event) => update({ rotationStep: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[9px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">{[5, 10, 15, 30, 45, 90].map((step) => <option key={step} value={step}>{step}°</option>)}</select></label>
+-              </div>
+-              <div className="grid grid-cols-2 gap-2">
+-                <label className="min-w-0"><span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Object snap range</span><select value={String(settings.objectSnapDistance ?? 0.12)} disabled={!enabled || settings.objectSnap === false} onChange={(event) => update({ objectSnapDistance: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[9px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"><option value="0.05">5 cm</option><option value="0.08">8 cm</option><option value="0.12">12 cm</option><option value="0.2">20 cm</option></select></label>
+-                <label className="min-w-0"><span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Furniture gap</span><select value={String(settings.objectSnapGap ?? 0.04)} disabled={!enabled || settings.objectSnap === false} onChange={(event) => update({ objectSnapGap: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[9px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"><option value="0.02">2 cm</option><option value="0.04">4 cm</option><option value="0.08">8 cm</option><option value="0.12">12 cm</option></select></label>
+-              </div>
+-              <div className="space-y-1 text-[8px] leading-4 text-slate-400"><p><strong className="text-slate-500 dark:text-slate-300">Try it:</strong> choose Move, grab the centre handle, then drag close to a wall or another item. Alignment guides appear on snap.</p><p>Shift locks X/Z. Alt bypasses snapping; collision and room guards stay active.</p></div>
+-            </div>
+-          )}
+-        </>
++          <p className="mt-2 text-[8px] leading-4 text-slate-400">Shift locks movement to X/Z. Alt temporarily bypasses snapping.</p>
++        </div>
+       )}
+     </section>
+   );

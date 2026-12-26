@@ -1,77 +1,54 @@
-# HCI hybrid GLB proxy flash fix
+# Floor Map Restore, Wardrobe Wall Alignment & Floor/Tiles Workflow
 
-## What causes the flash
+Incremental frontend patch for the HCI BIM editor. Extract into the frontend project root and preserve the `src/` paths.
 
-This is a follow-on fix for the previously prepared **Hybrid GLB Rendering** patch.
-In hybrid mode, Xeokit first imports a texture-free GLB proxy for BIM interaction,
-then `ThreeGLBFurnitureRenderer.registerModel()` loads the authored GLB again in
-Three.js. The white/flat frame is the Xeokit proxy being drawn while the second
-GLB load and material/texture decode are still in progress.
+## 1. Restore the single Camera & Floor Plan navigator
 
-## Prerequisite
+- The navigator remains available for an open project even before room analysis has completed.
+- It no longer disappears solely because no room is selected.
+- A `Camera map` button in the main viewport toolbar opens/closes the single navigator.
+- Canonical authored room boundaries are preferred; detected IFC rooms are used while the canonical room model is syncing.
+- If no room geometry is ready yet, the navigator still opens with a helpful empty state rather than silently disappearing.
+- The floor-plan map is the default navigator view; the lightweight 3D room preview is a separate option.
+- Room list/search, level selection, room visibility and camera navigation remain in this one window. No second floor map is mounted in the right inspector.
 
-The earlier **hybrid_glb_rendering_patch.zip** must already be applied, and the
-runtime hybrid renderer must be enabled. This follow-on patch is based on the
-`AssetManager.js` from that earlier patch; it is not a standalone replacement
-for the hybrid renderer initialization in `useBIMEngine.js`.
+## 2. Contextual wall alignment for wardrobes and storage furniture
 
-## Changes
+- Room resolution uses the selected asset's world AABB centre and position, preferring a valid saved room association. It does not require the user to enter Room Focus first.
+- Wardrobes/robes, closets, cabinets, cupboards, storage units, beds and other supported categories receive a contextual wall-alignment action. Loose decor such as chairs, plants and lamps do not.
+- The one-click manual wall-alignment action works even when continuous Smart Assist is switched off. It enables the placement validator only for that explicit action; room containment and collision checks remain enabled.
+- The inspector displays a reason when the action cannot run because of transform restrictions, missing bounds or missing room geometry.
 
-- `src/engine/assets/AssetManager.js`
-  - Suppresses the temporary Xeokit proxy's opacity while Three.js loads the
-    authored GLB.
-  - Re-applies suppression after Xeokit creates child entities.
-  - Restores the native proxy if the local texture-skip patch is missing,
-    Three.js registration fails, or GLB loading/normalization fails.
-- `src/engine/assets/hybridGLBProxyVisibility.mjs`
-  - Stores and restores original model/entity opacity values.
-  - Does not change visibility or pickability flags.
-- `src/engine/assets/hybridGLBProxyVisibility.test.mjs`
-  - Covers suppression, late-created entities, restoration and preserving
-    visible/pickable flags.
+## 3. Dedicated Floor & Tiles workflow
 
-## Apply
+- Selecting an IFC floor/slab opens a dedicated `Floor & Tiles` workflow in the contextual inspector.
+- The workflow separates the selected surface, finish selection and tile texture layout controls.
+- `Browse tiles` opens the left Materials catalogue in floor mode, filtering the catalogue to texture materials.
+- Texture repeat/scale and UV direction are stored in the material definition and applied to the selected surface.
+- `Top view` and `Change surface` shortcuts are available directly in the floor workflow.
+- Applying a finish targets the selected surface, not every slab in the building.
 
-From the frontend project root, with the earlier hybrid-rendering patch already
-applied:
+## Current limits
+
+The floor workflow currently implements texture repeat/scale and UV rotation. It does **not** yet implement physical tile dimensions, grout width, named herringbone/brick laying geometry, per-tile mesh generation or a dedicated pattern renderer. Those need a separate tile-layout rendering milestone and browser/GPU validation. The current patch does not pretend texture-repeat controls are physical tile dimensions.
+
+## Modified source paths
+
+See `CHANGED_FILES.txt` for the complete list. No backend changes or new npm dependencies are required.
+
+## Local verification
+
+Run from the frontend root:
 
 ```bash
-git apply hybrid-glb-proxy-flash-fix.patch
+npm ci
+npm run build
+node --test src/engine/assets/assetRoomContext.test.mjs src/engine/assets/smartObjectEditing.test.mjs src/engine/floorTileMaterial.test.mjs src/engine/roomNavigatorData.test.mjs
 ```
 
-Then copy these two new files from this ZIP into the matching paths:
+Focused tests pass **46/46**. The complete `.test.mjs` suite reports **381 passed, 4 failed**. The four failing checks in this source snapshot are:
+- Two checks for absent `public/assets/hci-glb-ibl/light_px.png` cubemap assets.
+- `src/engine/roomCameraGeometry.movement.test.mjs` imports `findRoomCornerCameraPoint`, which is not exported by `roomCameraGeometry.js` in this snapshot.
+- `src/utils/ifcWallAdoption.test.mjs` fails its opening-relationship assertion.
 
-- `src/engine/assets/hybridGLBProxyVisibility.mjs`
-- `src/engine/assets/hybridGLBProxyVisibility.test.mjs`
-
-Alternatively, replace `src/engine/assets/AssetManager.js` with the complete
-updated file included in this ZIP, then copy the two new files above. Do not
-replace `useBIMEngine.js` with this follow-on patch; it is unchanged here.
-
-Keep the existing `VITE_HCI_HYBRID_GLB_RENDERER=true` setting from the earlier
-patch. Restart Vite after applying the files.
-
-## Browser verification
-
-1. Confirm the console reports `[BIM Engine] Hybrid GLB renderer initialized`.
-2. Place/reload the dining-set GLB. It should not show a white/flat Xeokit proxy
-   before the authored Three.js version appears.
-3. Confirm `[HCI Hybrid Renderer] Furniture ready` appears for the asset.
-4. Test select/pick, move, rotate, hide/show and room visibility.
-5. Confirm the original materials remain after refresh and project reload.
-
-If Three.js fails or the local Xeokit texture-skip patch is absent, the code
-restores the original Xeokit proxy opacity rather than leaving the asset hidden.
-Xeokit's documented model opacity is a `[0..1]` factor that multiplies rendered
-fragment alpha; this patch uses that appearance control and leaves `visible` and
-`pickable` unchanged.
-
-## Validation performed
-
-- `node --check` passed for `AssetManager.js` and the helper module.
-- 12 Node tests passed across proxy visibility, hybrid renderer configuration,
-  and GLB load scheduling.
-- A production Vite build and browser/WebGL acceptance test were not run here:
-  the uploaded archive did not include `node_modules`, `.env` files, or the
-  machine-specific Xeokit postinstall patch. Validate against the exact local
-  Xeokit build before considering this fully verified.
+JS/JSX syntax parsing passed for all 14 modified JS/JSX files. The production Vite build and live Xeokit GPU rendering have not been run in this environment.

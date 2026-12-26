@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'node:url';
 import { Document, Accessor, Node, Buffer, Texture } from '@gltf-transform/core';
+import { buildFaceProjectedSurfaceUVs, getBoundsFromPositions, getIfcTextureBaseColorFactor } from './floorTileUv.mjs';
 
 interface StructuralEditEntry { visible?: boolean; }
 interface MaterialDefinition {
@@ -13,6 +14,7 @@ interface MaterialDefinition {
     // Compatibility with editor project states created before nested texture metadata.
     textureSrc?: string;
     repeat?: [number, number];
+    uvRotation?: number;
     roughness?: number;
     metallic?: number;
 }
@@ -96,7 +98,16 @@ function getMaterialTextureSource(definition: MaterialDefinition): string | unde
 }
 
 function getMaterialTextureRepeat(definition: MaterialDefinition): [number, number] {
-    return definition.texture?.repeat || definition.repeat || [1, 1];
+    const source = definition.texture?.repeat || definition.repeat || [2, 2];
+    return [0, 1].map((axis) => {
+        const value = Number(source[axis]);
+        return Number.isFinite(value) ? Math.max(0.25, Math.min(64, value)) : 2;
+    }) as [number, number];
+}
+
+function getMaterialUvRotation(definition: MaterialDefinition): number {
+    const value = Number(definition.uvRotation);
+    return Number.isFinite(value) ? Math.max(-180, Math.min(180, value)) : 0;
 }
 
 function createTexture(doc: Document, texturePath: string, id: string): Texture {
@@ -122,35 +133,80 @@ function buildBoxProjectedUVs(positions: Float32Array, normals: Float32Array, re
     return uv;
 }
 
-// Uploaded library materials use repeat counts across the selected surface, matching
-// NativeIFCMaterialController's side-aware projection in the editor. Built-in visual
-// surfaces keep the separate world-space UV scale above.
-function buildNormalizedSurfaceUVs(positions: Float32Array, normals: Float32Array, repeat: [number, number]): Float32Array {
-    const uv = new Float32Array((positions.length / 3) * 2);
-    const min = [Infinity, Infinity, Infinity];
-    const max = [-Infinity, -Infinity, -Infinity];
-    for (let i = 0; i < positions.length; i += 3) {
-        for (let axis = 0; axis < 3; axis++) {
-            const value = positions[i + axis];
-            min[axis] = Math.min(min[axis], value);
-            max[axis] = Math.max(max[axis], value);
+// Uploaded material UVs use the same triangle-based, product-bounds projection
+// as NativeIFCMaterialController. The full IfcProduct bounds are passed when
+// available so a product split across several WebIFC placed geometries does not
+// restart its texture scale at each fragment.
+function buildNormalizedSurfaceUVs(
+    positions: Float32Array,
+    indices: ArrayLike<number>,
+    repeat: [number, number],
+    uvRotation = 0,
+    projectionBounds: number[] | null = null,
+): Float32Array {
+    const bounds = projectionBounds || getBoundsFromPositions(positions);
+    return buildFaceProjectedSurfaceUVs(positions, indices, bounds, repeat, uvRotation);
+}
+
+
+function duplicateTriangleVertices(
+    positions: Float32Array,
+    normals: Float32Array,
+    sourceIndices: ArrayLike<number>,
+): { positions: Float32Array; normals: Float32Array; indices: Uint32Array } {
+    const expandedPositions = new Float32Array(sourceIndices.length * 3);
+    const expandedNormals = new Float32Array(sourceIndices.length * 3);
+    const expandedIndices = new Uint32Array(sourceIndices.length);
+    for (let corner = 0; corner < sourceIndices.length; corner += 1) {
+        const sourceIndex = Number(sourceIndices[corner]);
+        const sourceOffset = sourceIndex * 3;
+        const targetOffset = corner * 3;
+        expandedPositions[targetOffset] = positions[sourceOffset];
+        expandedPositions[targetOffset + 1] = positions[sourceOffset + 1];
+        expandedPositions[targetOffset + 2] = positions[sourceOffset + 2];
+        expandedNormals[targetOffset] = normals[sourceOffset];
+        expandedNormals[targetOffset + 1] = normals[sourceOffset + 1];
+        expandedNormals[targetOffset + 2] = normals[sourceOffset + 2];
+        expandedIndices[corner] = corner;
+    }
+    return { positions: expandedPositions, normals: expandedNormals, indices: expandedIndices };
+}
+
+function computeIfcProductProjectionBounds(
+    ifcApi: WebIFC.IfcAPI,
+    modelId: number,
+    flatMesh: WebIFC.FlatMesh,
+): number[] | null {
+    const bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
+    const geometries = flatMesh?.geometries;
+    if (!geometries) return null;
+
+    for (let index = 0; index < geometries.size(); index += 1) {
+        const placedGeometry = geometries.get(index);
+        const geometry = ifcApi.GetGeometry(modelId, placedGeometry.geometryExpressID);
+        try {
+            const vertices = ifcApi.GetVertexArray(geometry.GetVertexData(), geometry.GetVertexDataSize()) as unknown as number[];
+            const matrix = Array.from(placedGeometry.flatTransformation) as number[];
+            for (let vertex = 0; vertex < vertices.length / 6; vertex += 1) {
+                const point = applyMatrix(
+                    Number(vertices[vertex * 6]),
+                    Number(vertices[vertex * 6 + 1]),
+                    Number(vertices[vertex * 6 + 2]),
+                    matrix,
+                );
+                bounds[0] = Math.min(bounds[0], point.x);
+                bounds[1] = Math.min(bounds[1], point.y);
+                bounds[2] = Math.min(bounds[2], point.z);
+                bounds[3] = Math.max(bounds[3], point.x);
+                bounds[4] = Math.max(bounds[4], point.y);
+                bounds[5] = Math.max(bounds[5], point.z);
+            }
+        } finally {
+            try { geometry.delete(); } catch (_) {}
         }
     }
-    const size = [0, 1, 2].map(axis => Math.max(max[axis] - min[axis], 1e-5));
-    const rx = Math.max(0.05, Math.min(100, Number(repeat[0]) || 1));
-    const ry = Math.max(0.05, Math.min(100, Number(repeat[1]) || 1));
 
-    for (let i = 0; i < positions.length / 3; i++) {
-        const point = [positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]];
-        const nx = Math.abs(normals[i * 3]), ny = Math.abs(normals[i * 3 + 1]), nz = Math.abs(normals[i * 3 + 2]);
-        let axisU: number; let axisV: number;
-        if (ny >= nx && ny >= nz) { axisU = 0; axisV = 2; }
-        else if (nx >= nz) { axisU = 2; axisV = 1; }
-        else { axisU = 0; axisV = 1; }
-        uv[i * 2] = ((point[axisU] - min[axisU]) / size[axisU]) * rx;
-        uv[i * 2 + 1] = (1 - (point[axisV] - min[axisV]) / size[axisV]) * ry;
-    }
-    return uv;
+    return bounds.every(Number.isFinite) ? bounds : null;
 }
 
 interface WallContext {
@@ -357,7 +413,7 @@ function addTrianglePrimitive(
         : null;
     const repeat = texturePath ? getMaterialTextureRepeat(definition) : [1, 1] as [number, number];
     const uv = texturePath
-        ? buildNormalizedSurfaceUVs(positionArray, normalArray, repeat)
+        ? buildNormalizedSurfaceUVs(positionArray, indices, repeat, getMaterialUvRotation(definition))
         : buildBoxProjectedUVs(positionArray, normalArray, repeat);
     const indexAccessor = doc.createAccessor().setType(Accessor.Type.SCALAR).setArray(new Uint32Array(indices)).setBuffer(buffer);
     const positionAccessor = doc.createAccessor().setType(Accessor.Type.VEC3).setArray(positionArray).setBuffer(buffer);
@@ -484,6 +540,15 @@ export function extractGeometry(
         if (structuralEdits && globalId && structuralEdits[globalId]?.visible === false) return;
 
         const materialOverride = materialOverrides && globalId ? materialOverrides[globalId] : undefined;
+        const hasImageFinish = Boolean(materialOverride
+            && (materialOverride.kind === 'fabric' || materialOverride.kind === 'texture')
+            && getMaterialTextureSource(materialOverride));
+        // Match the editor's single product-wide UV frame even when WebIFC
+        // streams one IFC element as several placed geometries. This pre-pass
+        // runs only for authored image finishes; untouched IFC geometry pays no cost.
+        const productProjectionBounds = hasImageFinish
+            ? computeIfcProductProjectionBounds(ifcApi, modelId, flatMesh)
+            : null;
         // Apply subtle default finishes only to unmodified structural walls and
         // floor-like IFC surfaces. Designer-selected material overrides win.
         const defaultVisualSurfaceKind = materialOverride
@@ -677,26 +742,43 @@ export function extractGeometry(
                     continue;
                 }
 
-                const indexAccessor = doc.createAccessor().setType(Accessor.Type.SCALAR).setArray(new Uint32Array(indicesWASM)).setBuffer(buffer);
-                const positionAccessor = doc.createAccessor().setType(Accessor.Type.VEC3).setArray(positions).setBuffer(buffer);
-                const normalAccessor = doc.createAccessor().setType(Accessor.Type.VEC3).setArray(normals).setBuffer(buffer);
-
                 const [finalR, finalG, finalB] = materialOverride ? materialOverride.rgb : [r, g, b];
-                // Uploaded materials interpret repeat X/Y as repeats across the selected
-                // surface, matching the editor's material projection. Built-in visual
-                // materials retain their prior world-space UV scale.
+                // Uploaded materials interpret repeat X/Y across the whole IFC
+                // product, matching the element-wide editor preview. Built-in
+                // visual materials retain their original world-space UV scale.
                 const materialTexturePath = materialOverride && (materialOverride.kind === 'fabric' || materialOverride.kind === 'texture')
                     ? resolveTexturePath(getMaterialTextureSource(materialOverride), assetsDirectory)
                     : null;
                 const defaultRepeat: [number, number] = defaultVisualSurfaceKind === 'floor' ? [0.62, 0.62] : [1, 1];
                 const repeat = materialTexturePath ? getMaterialTextureRepeat(materialOverride!) : defaultRepeat;
+                // Per-face projection can choose different UV axes for slab tops
+                // and vertical returns. Duplicate the indexed triangles so a
+                // shared IFC vertex can carry a different UV on each face.
+                const expanded = materialTexturePath
+                    ? duplicateTriangleVertices(positions, normals, indicesWASM)
+                    : null;
+                const renderPositions = expanded?.positions || positions;
+                const renderNormals = expanded?.normals || normals;
+                const renderIndices = expanded?.indices || new Uint32Array(indicesWASM);
                 const uv = materialTexturePath
-                    ? buildNormalizedSurfaceUVs(positions, normals, repeat)
-                    : buildBoxProjectedUVs(positions, normals, repeat);
+                    ? buildNormalizedSurfaceUVs(
+                        renderPositions,
+                        renderIndices,
+                        repeat,
+                        getMaterialUvRotation(materialOverride!),
+                        productProjectionBounds,
+                    )
+                    : buildBoxProjectedUVs(renderPositions, renderNormals, repeat);
+                const indexAccessor = doc.createAccessor().setType(Accessor.Type.SCALAR).setArray(renderIndices).setBuffer(buffer);
+                const positionAccessor = doc.createAccessor().setType(Accessor.Type.VEC3).setArray(renderPositions).setBuffer(buffer);
+                const normalAccessor = doc.createAccessor().setType(Accessor.Type.VEC3).setArray(renderNormals).setBuffer(buffer);
                 const uvAccessor = doc.createAccessor().setType(Accessor.Type.VEC2).setArray(uv).setBuffer(buffer);
 
+                const textureBaseFactor = materialTexturePath
+                    ? getIfcTextureBaseColorFactor(materialOverride!.rgb)
+                    : [finalR, finalG, finalB] as [number, number, number];
                 const material = doc.createMaterial(`Mat_${flatMesh.expressID}_${i}`)
-                    .setBaseColorFactor([finalR, finalG, finalB, safeAlpha])
+                    .setBaseColorFactor([textureBaseFactor[0], textureBaseFactor[1], textureBaseFactor[2], safeAlpha])
                     .setDoubleSided(true)
                     .setRoughnessFactor(materialOverride?.roughness ?? 0.86)
                     .setMetallicFactor(materialOverride?.metallic ?? 0.0);

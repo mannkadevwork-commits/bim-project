@@ -12,7 +12,7 @@ import {
 } from './projectHistory';
 import { applyGLBPlacementTransform, getGLBPlacementTarget, getGLBRotation, getGLBScale, isGLBModel } from '../engine/assets/GLBAssetTransform';
 import { markAssetTransformApplied } from '../engine/assets/assetTransformIdentity';
-import { sanitizeWallHostRecord } from '../engine/placement/wallHostPlacement.mjs';
+import { forwardYawDegrees, offsetWallHostPlacement, sanitizeWallHostRecord, validateWallMountedFootprint } from '../engine/placement/wallHostPlacement.mjs';
 import { resolveMaterialTargetIdentity, resolveVisibleNativeIsolationSceneTarget } from '../engine/materialTargetIdentity.mjs';
 import { normalizeSketchDocument, syncRoomPropertiesFromSketchDocument } from '../utils/sketchDocument.mjs';
 
@@ -1269,6 +1269,122 @@ export const useProjectSync = (activeProject) => {
     }), { coalesceKey: `asset-transform:${selectedAssetId}:${isScale ? 'scale' : isRotation ? 'rotation' : 'position'}` });
   };
 
+  const adjustWallArtPlacement = (viewerRef, selectedAssetId, change = {}) => {
+    const item = (projectStateRef.current?.furniture || []).find((record) => String(record?.instanceId || '') === String(selectedAssetId || ''));
+    const model = viewerRef?.current?.scene?.models?.[selectedAssetId];
+    if (!item || !model || !item.wallHost || !(item.isWallArt || item.assetCategory === 'wall-art')) {
+      setToastMessage('Select a placed wall painting to adjust its position.');
+      return false;
+    }
+
+    const wallHost = sanitizeWallHostRecord(item.wallHost);
+    if (!wallHost) {
+      setToastMessage('This painting is missing its wall attachment data. Re-place it on a wall.');
+      return false;
+    }
+
+    const currentPosition = isGLBModel(model) ? getGLBPlacementTarget(model) : [...(model.position || item.position || [0, 0, 0])];
+    const currentRotation = isGLBModel(model) ? getGLBRotation(model) : [...(model.rotation || item.rotation || [0, 0, 0])];
+    const currentScale = isGLBModel(model) ? getGLBScale(model) : [...(model.scale || item.scale || [1, 1, 1])];
+    const measuredDimensions = model?._assetMeta?.assetDimensions;
+    const savedDimensions = item.wallArtDimensions || {};
+    const dimensionArray = Array.isArray(measuredDimensions) ? measuredDimensions.map(Number) : [0, 0, 0];
+
+    if (change.flipFacing === true) {
+      const currentAxis = String(wallHost.forwardAxis || item.wallMountForwardAxis || '-Z').toUpperCase();
+      const nextAxis = currentAxis.startsWith('+') ? `-${currentAxis.slice(1)}` : `+${currentAxis.slice(1)}`;
+      const nextRotation = [...currentRotation];
+      nextRotation[1] = forwardYawDegrees(wallHost.normal, nextAxis);
+      const depthAxis = nextAxis.endsWith('X') ? 0 : 2;
+      const baseDepth = Number(savedDimensions.depth) > 0 ? Number(savedDimensions.depth) : (dimensionArray[depthAxis] || 0);
+      const nextStandoff = baseDepth > 0
+        ? Math.max(0.008, (baseDepth * Number(currentScale[depthAxis] || 1)) / 2 + 0.006)
+        : wallHost.standoff;
+      const nextPlacement = offsetWallHostPlacement(wallHost, { standoff: nextStandoff });
+      if (!nextPlacement) return false;
+      const nextWallHost = { ...nextPlacement.wallHost, forwardAxis: nextAxis };
+      const nextPosition = [...nextPlacement.position];
+      if (isGLBModel(model)) applyGLBPlacementTransform(model, nextPosition, nextRotation, currentScale);
+      else { model.position = nextPosition; model.rotation = nextRotation; model.scale = currentScale; }
+      if (model?._assetMeta) model._assetMeta.wallHost = nextWallHost;
+      let persistedItem = null;
+      setProjectStateTracked((previous) => ({
+        ...previous,
+        furniture: (previous.furniture || []).map((record) => {
+          if (String(record?.instanceId || '') !== String(selectedAssetId)) return record;
+          persistedItem = { ...record, position: nextPosition, rotation: [...nextRotation], scale: [...currentScale], wallHost: nextWallHost, wallMountForwardAxis: nextAxis };
+          return persistedItem;
+        }),
+      }), { coalesceKey: `wall-art-facing:${selectedAssetId}` });
+      if (persistedItem) markAssetTransformApplied(model, persistedItem);
+      setToastMessage(nextAxis === '+Z' ? 'Painting front now faces the room (+Z).' : 'Painting face orientation flipped.');
+      return true;
+    }
+
+    const scaleFactor = Number.isFinite(Number(change.scaleFactor)) ? Math.min(1.2, Math.max(0.8, Number(change.scaleFactor))) : 1;
+    const nextScale = currentScale.map((value) => Math.max(0.05, Math.min(8, Number(value) * scaleFactor)));
+    const forwardAxis = wallHost.forwardAxis || '-Z';
+    const widthAxis = forwardAxis.endsWith('X') ? 2 : 0;
+    const depthAxis = forwardAxis.endsWith('X') ? 0 : 2;
+    const baseWidth = Number(savedDimensions.width) > 0 ? Number(savedDimensions.width) : (dimensionArray[widthAxis] || 0);
+    const baseHeight = Number(savedDimensions.height) > 0 ? Number(savedDimensions.height) : (dimensionArray[1] || 0);
+    const baseDepth = Number(savedDimensions.depth) > 0 ? Number(savedDimensions.depth) : (dimensionArray[depthAxis] || 0);
+    const width = baseWidth > 0 ? baseWidth * nextScale[widthAxis] : 0;
+    const height = baseHeight > 0 ? baseHeight * nextScale[1] : 0;
+    const depthScale = nextScale[depthAxis];
+    const nextStandoff = baseDepth > 0 ? (baseDepth * depthScale) / 2 + 0.006 : wallHost.standoff;
+    const centerOffsetU = change.center === true ? -Number(wallHost.localAnchor?.u || 0) : (Number(change.offsetU) || 0);
+    const centerOffsetV = change.center === true && wallHost.bounds
+      ? ((Number(wallHost.bounds.max?.[1]) - Number(wallHost.bounds.min?.[1])) / 2) - Number(wallHost.localAnchor?.v || 0)
+      : (Number(change.offsetV) || 0);
+    const placement = offsetWallHostPlacement(wallHost, {
+      offsetU: centerOffsetU,
+      offsetV: centerOffsetV,
+      standoff: nextStandoff,
+    });
+    if (!placement) return false;
+
+    const validation = validateWallMountedFootprint({
+      wallHost: placement.wallHost,
+      width,
+      height,
+      margin: 0.025,
+    });
+    if (!validation.valid) {
+      setToastMessage(validation.reason);
+      return false;
+    }
+
+    if (isGLBModel(model)) {
+      applyGLBPlacementTransform(model, placement.position, currentRotation, nextScale);
+    } else {
+      model.position = placement.position;
+      model.rotation = currentRotation;
+      model.scale = nextScale;
+    }
+
+    if (model?._assetMeta) model._assetMeta.wallHost = placement.wallHost;
+    let persistedItem = null;
+    setProjectStateTracked((previous) => {
+      const furniture = (previous.furniture || []).map((record) => {
+        if (String(record?.instanceId || '') !== String(selectedAssetId)) return record;
+        persistedItem = {
+          ...record,
+          position: [...placement.position],
+          rotation: [...currentRotation],
+          scale: [...nextScale],
+          wallHost: placement.wallHost,
+          wallMountForwardAxis: placement.wallHost.forwardAxis,
+          pivotMode: 'center',
+        };
+        return persistedItem;
+      });
+      return { ...previous, furniture };
+    }, { coalesceKey: `wall-art-adjust:${selectedAssetId}` });
+    if (persistedItem) markAssetTransformApplied(model, persistedItem);
+    return true;
+  };
+
   const deleteAsset = (viewerRef, selectedAssetId, options = {}) => {
     if (!selectedAssetId) return false;
 
@@ -1538,10 +1654,21 @@ export const useProjectSync = (activeProject) => {
       ...(fitDimensions ? { fitDimensions } : {}),
       ...(asset.nativeReplacement ? { nativeReplacement: asset.nativeReplacement } : {}),
       assetCategory: asset.assetCategory || asset.replacementKind || null,
+      isWallArt: asset.isWallArt === true || asset.assetCategory === 'wall-art',
       isLightFixture: asset.isLightFixture === true || asset.assetCategory === 'lighting',
       lightEnabled: asset.lightEnabled === true,
       pivotMode: wallHost?.anchorMode === 'center' ? 'center' : (asset.pivotMode || null),
       placementSurface: asset.placementSurface || null,
+      ...(asset.wallMountForwardAxis ? { wallMountForwardAxis: asset.wallMountForwardAxis } : {}),
+      ...(asset.wallMountForwardAxisExplicit === true ? { wallMountForwardAxisExplicit: true } : {}),
+      ...(asset.attributes && typeof asset.attributes === 'object' ? { catalogAttributes: asset.attributes } : {}),
+      ...(asset.wallMountWidth || asset.wallMountHeight || asset.wallMountDepth ? {
+        wallArtDimensions: {
+          ...(Number(asset.wallMountWidth) > 0 ? { width: Number(asset.wallMountWidth) } : {}),
+          ...(Number(asset.wallMountHeight) > 0 ? { height: Number(asset.wallMountHeight) } : {}),
+          ...(Number(asset.wallMountDepth) > 0 ? { depth: Number(asset.wallMountDepth) } : {}),
+        },
+      } : {}),
       ...(wallHost ? { wallHost, wallPlacementKind: asset.wallPlacementKind || 'surface' } : {}),
       ...(asset.roomId ? { roomId: String(asset.roomId) } : {}),
       ...(asset.roomLabel ? { roomLabel: String(asset.roomLabel).slice(0, 120) } : {}),
@@ -1634,6 +1761,8 @@ export const useProjectSync = (activeProject) => {
           pivotMode: wallHost?.anchorMode === 'center' ? 'center' : (asset.pivotMode || null),
           wallHost,
           assetCategory: asset.assetCategory || null,
+          isWallArt: asset.isWallArt === true || asset.assetCategory === 'wall-art',
+          wallArtDimensions: furnitureItem.wallArtDimensions || null,
           isLightFixture: asset.isLightFixture === true || asset.assetCategory === 'lighting',
           lightEnabled: asset.lightEnabled === true,
           onPlaced,
@@ -2133,6 +2262,7 @@ export const useProjectSync = (activeProject) => {
     applyMaterialDefinition,
     applyMaterialDefinitionToAllWalls,
     updateAsset,
+    adjustWallArtPlacement,
     setFurnitureGroup,
     deleteAsset,
     replaceAsset,

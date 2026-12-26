@@ -271,6 +271,7 @@ const normalizeBaseMaterialDefinition = (definition) => {
     textureSrc: browserTextureSource,
     texture,
     repeat,
+    uvRotation: Number.isFinite(Number(definition?.uvRotation)) ? Math.max(-180, Math.min(180, Number(definition.uvRotation))) : 0,
     roughness: Number.isFinite(definition?.roughness) ? definition.roughness : 0.8,
     metallic: Number.isFinite(definition?.metallic) ? definition.metallic : 0,
   };

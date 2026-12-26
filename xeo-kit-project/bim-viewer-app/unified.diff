@@ -1,0 +1,1483 @@
+--- a/src/BIMViewer.jsx
++++ b/src/BIMViewer.jsx
+@@ -1416,29 +1416,6 @@
+     return count;
+   };
+ 
+-  const handleCustomColorChange = (e, surfaceScope = wallSurfaceScope) => {
+-    const targetKey = getSelectionTargets().map(target => target?.id).filter(Boolean).sort().join('|');
+-    applyColorToSelection(e.target.value, surfaceScope, {
+-      coalesceKey: `material-color-picker:${surfaceScope}:${targetKey}`,
+-    });
+-  };
+-
+-  const handleApplyColorToAllWalls = (hexColor = customColor, surfaceScope = wallSurfaceScope) => {
+-    if (!hexColor || !/^#[0-9a-fA-F]{6}$/.test(hexColor)) return;
+-    const r = parseInt(hexColor.substring(1, 3), 16) / 255;
+-    const g = parseInt(hexColor.substring(3, 5), 16) / 255;
+-    const b = parseInt(hexColor.substring(5, 7), 16) / 255;
+-    const count = applyMaterialToAllWalls(refs.viewerRef, hexColor, [r, g, b], surfaceScope);
+-    if (count > 0) {
+-      setToastMessage(`Applied color to ${count} wall${count === 1 ? '' : 's'}.`);
+-      setTimeout(() => setToastMessage(null), 2200);
+-    } else {
+-      setToastMessage('No native walls found in this scene.');
+-      setTimeout(() => setToastMessage(null), 2200);
+-    }
+-    return count;
+-  };
+-
+   const selectionTargets = getSelectionTargets();
+   const firstSelectedMaterial = selectionTargets.length === 1
+     ? projectState.materials?.[selectionTargets[0].id] || null
+@@ -1533,6 +1510,11 @@
+     return '';
+   })();
+   const canEditSelectedTransform = Boolean(activeAsset && selectedFurnitureItem && !selectedAssetTransformBlockReason);
++  const selectedAssetBoundsReady = Boolean(
++    (Array.isArray(activeAsset?.aabb) || ArrayBuffer.isView(activeAsset?.aabb)) &&
++    activeAsset.aabb.length >= 6 && Array.from(activeAsset.aabb).slice(0, 6).every(Number.isFinite)
++  );
++  const canUseSmartPlacement = Boolean(canEditSelectedTransform && selectedAssetBoundsReady);
+ 
+   const activeSmartEditRoom = activeRoomContext || engineState.selectedRoom || null;
+   const smartEditRoomHasBoundary = Array.isArray(activeSmartEditRoom?.boundary?.outer)
+@@ -1640,6 +1622,15 @@
+     if (!canEditSelectedTransform || !engineState.selectedAssetId || !nextTransform) return false;
+     const currentPosition = selectedAssetTransform?.position || [0, 0, 0];
+     const candidatePosition = Array.isArray(nextTransform.position) ? nextTransform.position : currentPosition;
++    const smartAssistEnabled = engineState.objectEditSettings?.enabled !== false;
++    const boundsReady = (Array.isArray(activeAsset?.aabb) || ArrayBuffer.isView(activeAsset?.aabb)) && activeAsset.aabb.length >= 6;
++    if (!smartAssistEnabled || !boundsReady) {
++      return commitAssetTransforms([{
++        id: engineState.selectedAssetId,
++        ...nextTransform,
++        position: candidatePosition,
++      }], 'Edit exact asset transform');
++    }
+     const placement = resolveSmartObjectPlacement({
+       position: candidatePosition,
+       startPosition: currentPosition,
+@@ -1669,7 +1660,7 @@
+   };
+ 
+   const canAlignSelectedAssetToWall = Boolean(
+-    canEditSelectedTransform && smartEditRoomHasBoundary && engineState.objectEditSettings?.wallSnap !== false
++    canEditSelectedTransform && selectedAssetBoundsReady && engineState.objectEditSettings?.enabled !== false && smartEditRoomHasBoundary && engineState.objectEditSettings?.wallSnap !== false
+   );
+ 
+   const alignSelectedAssetToNearestWall = () => {
+@@ -2375,18 +2366,7 @@
+     setShowRenderStudio(true);
+   };
+ 
+-  const openSelectionAppearance = () => {
+-    setIsRightPanelOpen(true);
+-    setIsMaxView(false);
+-    setRightTab('properties');
+-    // Wait for the panel to be visible before scrolling to the finish controls.
+-    window.setTimeout(() => {
+-      const section = document.getElementById('hci-surface-finish-section');
+-      section?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+-      const collapsedPicker = section?.querySelector('button[aria-expanded="false"]');
+-      collapsedPicker?.click();
+-    }, 140);
+-  };
++  const openSelectionAppearance = () => openLeftPanelTab('materials');
+ 
+   return (
+     <div
+@@ -2550,7 +2530,15 @@
+         <StretchTooltipOverlay 
+           visible={true}
+           label={engineState.activeStretchData.label}
+-          rightOffset={isRightPanelOpen ? 356 : 16}
++          status={engineState.activeStretchData.status || 'ready'}
++          message={engineState.activeStretchData.message || ''}
++          kind={engineState.activeStretchData.kind || null}
++          x={engineState.activeStretchData.x}
++          y={engineState.activeStretchData.y}
++          smartAssistEnabled={engineState.objectEditSettings?.enabled !== false}
++          smartAssistAvailable={engineState.activeStretchData.smartAssistAvailable !== false}
++          onToggleSmartAssist={() => engineActions.updateObjectEditSettings({ enabled: engineState.objectEditSettings?.enabled === false })}
++          onOpenAppearance={openSelectionAppearance}
+         />
+       )}
+       {/* TOOLTIP OVERLAY FOR EDITING */}
+@@ -2598,20 +2586,6 @@
+               setTimeout(() => setToastMessage(null), 3500);
+             }
+           }}
+-          materialLibrary={materialLibrary}
+-          selectedMaterial={selectedMaterial}
+-          onMaterialSelect={applyLibraryMaterial}
+-          canApplyToAllWalls={!!engineState.selectedObject && String(engineState.selectedObject.type || '').toLowerCase().includes('ifcwall')}
+-          wallSurfaceScope={wallSurfaceScope}
+-          onWallSurfaceScopeChange={setWallSurfaceScope}
+-          onApplyMaterialToAllWalls={applyLibraryMaterialToAllWalls}
+-          onColorChange={(hex, surfaceScope = wallSurfaceScope) => {
+-            const targetKey = getSelectionTargets().map(target => target?.id).filter(Boolean).sort().join('|');
+-            applyColorToSelection(hex, surfaceScope, {
+-              coalesceKey: `material-color-picker:${surfaceScope}:${targetKey}`,
+-            });
+-          }}
+-          currentColor={customColor}
+           onDelete={handleDeleteSelection}
+         />
+       )}
+@@ -2833,6 +2807,22 @@
+             detectedAreaCount={roomAnalysisState.rooms.length}
+             areDesignedCeilingsHidden={renderableDesignedCeilings.length > 0 && renderableDesignedCeilings.every((ceiling) => ceiling.visible === false)}
+             onToggleDesignedCeilings={handleToggleDesignedCeilings}
++            materialLibrary={materialLibrary}
++            materialLibraryLoading={materialLibraryLoading}
++            materialLibraryError={materialLibraryError}
++            selectedMaterial={selectedMaterial}
++            materialSelectionLabel={activeAsset?.name || engineState.selectedObject?.name || (engineState.selectedObject?.type ? String(engineState.selectedObject.type).replace(/^Ifc/, '') : 'Selected element')}
++            hasMaterialSelection={selectionTargets.length > 0}
++            hasWallSelection={selectionTargets.some((target) => target?.isWall || /ifcwall|wall/i.test(String(target?.type || target?.elementType || target?.name || ''))) || /ifcwall|wall/i.test(String(engineState.selectedObject?.type || engineState.selectedObject?.elementType || engineState.selectedObject?.name || ''))}
++            wallSurfaceScope={wallSurfaceScope}
++            onWallSurfaceScopeChange={setWallSurfaceScope}
++            onApplyMaterial={applyLibraryMaterial}
++            onApplyMaterialToAllWalls={applyLibraryMaterialToAllWalls}
++            currentColor={customColor}
++            onApplyCustomColor={(hex) => {
++              const targetKey = getSelectionTargets().map((target) => target?.id).filter(Boolean).sort().join('|');
++              applyColorToSelection(hex, wallSurfaceScope, { coalesceKey: `material-color-picker:${wallSurfaceScope}:${targetKey}` });
++            }}
+           />
+         </div>
+       )}
+@@ -2939,17 +2929,18 @@
+             onUngroupSelection={handleUngroupSelection}
+             activeAsset={activeAsset}
+             selectedAssetId={engineState.selectedAssetId}
+-            customColor={customColor}
+-            handleCustomColorChange={handleCustomColorChange}
+-            onApplyToAllWalls={handleApplyColorToAllWalls}
+-            materialLibrary={materialLibrary}
+-            materialLibraryLoading={materialLibraryLoading}
+-            materialLibraryError={materialLibraryError}
+             selectedMaterial={selectedMaterial}
+-            onApplyMaterial={applyLibraryMaterial}
+-            onApplyMaterialToAllWalls={applyLibraryMaterialToAllWalls}
+             wallSurfaceScope={wallSurfaceScope}
+             onWallSurfaceScopeChange={setWallSurfaceScope}
++            onBrowseMaterials={openSelectionAppearance}
++            smartPlacementDisabledReason={!canEditSelectedTransform ? (selectedAssetTransformBlockReason || 'Select a movable catalogue item to use Smart Assist.') : !selectedAssetBoundsReady ? 'This item has no valid 3D bounds yet. Wait for its GLB to finish loading, then reselect it.' : ''}
++            smartAssistAvailable={canUseSmartPlacement}
++            onEnableSurfaceSelection={() => {
++              engineActions.setRoomPickMode?.(false);
++              engineActions.setTransformMode?.('select');
++              setToastMessage('Select the floor face in the viewport, then choose a finish from the Materials catalogue.');
++              window.setTimeout(() => setToastMessage(null), 2400);
++            }}
+             updateSelectedAsset={(axis, val, rot) =>
+               updateAsset(refs.viewerRef, engineState.selectedAssetId, axis, val, rot)
+             }
+--- a/src/components/LeftPanel.jsx
++++ b/src/components/LeftPanel.jsx
+@@ -1,8 +1,9 @@
+ import { useMemo, useState } from 'react';
+-import { PanelLeftClose, Loader2, Layout, Orbit, ExternalLink, Box, Pencil, Trash2, X, AlertTriangle, FolderOpen, Layers, PackagePlus, PanelsTopLeft, Sparkles, ArrowRight, Eye, EyeOff, Layers3 } from 'lucide-react';
++import { PanelLeftClose, Loader2, Layout, Orbit, ExternalLink, Box, Pencil, Trash2, X, AlertTriangle, FolderOpen, Layers, PackagePlus, PanelsTopLeft, Sparkles, ArrowRight, Eye, EyeOff, Layers3, Palette } from 'lucide-react';
+ import { LayoutMetadataForm } from './LayoutMetadataForm';
+ import { CatalogTree } from './CatalogTree'; //[cite: 1]
+ import { getCeilingLightingCatalog } from '../utils/ceilingLightingCatalog';
++import { MaterialCataloguePanel } from './MaterialCataloguePanel';
+ 
+ const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000';
+ const resolveBackendUrl = (value) => {
+@@ -25,6 +26,10 @@
+   hasDesignedCeilings = false, areDesignedCeilingsHidden = false, onToggleDesignedCeilings = null,
+   designedCeilingCount = 0, detectedAreaCount = 0,
+   catalogSearchTerm = '', onCatalogSearchTermChange = () => {}, activeRoomLabel = '',
++  materialLibrary = [], materialLibraryLoading = false, materialLibraryError = '', selectedMaterial = null,
++  materialSelectionLabel = 'Selected element', hasMaterialSelection = false, hasWallSelection = false,
++  wallSurfaceScope = 'both', onWallSurfaceScopeChange = () => {}, onApplyMaterial = null,
++  onApplyMaterialToAllWalls = null, currentColor = '#FFFFFF', onApplyCustomColor = null,
+ }) => {
+   const [internalLeftTab, setInternalLeftTab] = useState('explorer');
+   const leftTab = activeTab ?? internalLeftTab;
+@@ -170,10 +175,11 @@
+         <button onClick={onClose} className="shrink-0 rounded p-1.5 text-slate-400 transition-colors hover:text-indigo-600 dark:hover:text-indigo-400" title="Close Panel"><PanelLeftClose className="h-4 w-4" /></button>
+       </div>
+ 
+-      <div className="grid shrink-0 grid-cols-3 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900" role="tablist" aria-label="Project tools">
++      <div className="grid shrink-0 grid-cols-4 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900" role="tablist" aria-label="Project tools">
+         {[
+           ['explorer', 'Model', Layers, 'Browse walls, doors and building elements'],
+-          ['assets', 'Add items', PackagePlus, 'Browse furniture and building items'],
++          ['assets', 'Items', PackagePlus, 'Browse furniture and building items'],
++          ['materials', 'Materials', Palette, 'Browse colours, fabrics and textures'],
+           ['templates', 'Designs', PanelsTopLeft, 'Open saved designs and starter layouts'],
+         ].map(([id, label, Icon, description]) => (
+           <button
+@@ -183,7 +189,7 @@
+             aria-selected={leftTab === id}
+             title={description}
+             onClick={() => { setLeftTab(id); if (id !== 'templates') resetLayoutNavigation(); }}
+-            className={`group relative flex min-w-0 items-center justify-center gap-1.5 px-1.5 py-3 text-[11px] font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#ff914d] ${leftTab === id ? 'bg-orange-50/80 text-slate-900 dark:bg-orange-500/10 dark:text-white' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-white'}`}
++            className={`group relative flex min-w-0 flex-col items-center justify-center gap-1 px-1 py-2.5 text-[9px] font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#ff914d] ${leftTab === id ? 'bg-orange-50/80 text-slate-900 dark:bg-orange-500/10 dark:text-white' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-white'}`}
+           >
+             {leftTab === id && <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-full bg-[#ff914d]" />}
+             <Icon className={`h-4 w-4 shrink-0 ${leftTab === id ? 'text-[#ff914d]' : 'text-slate-400 group-hover:text-slate-600 dark:group-hover:text-slate-300'}`} />
+@@ -271,6 +277,24 @@
+         />
+       </div>
+ 
++      <div className={`min-h-0 flex-1 overflow-hidden ${leftTab === 'materials' ? 'block' : 'hidden'}`}>
++        <MaterialCataloguePanel
++          materials={materialLibrary}
++          loading={materialLibraryLoading}
++          error={materialLibraryError}
++          selectedMaterial={selectedMaterial}
++          selectionLabel={materialSelectionLabel}
++          hasSelection={hasMaterialSelection}
++          hasWallSelection={hasWallSelection}
++          wallSurfaceScope={wallSurfaceScope}
++          onWallSurfaceScopeChange={onWallSurfaceScopeChange}
++          onApplyMaterial={onApplyMaterial}
++          onApplyToAllWalls={onApplyMaterialToAllWalls}
++          currentColor={currentColor}
++          onApplyCustomColor={onApplyCustomColor}
++        />
++      </div>
++
+       <div className={`flex-1 overflow-y-auto ${leftTab === 'templates' ? 'block' : 'hidden'}`}>
+         <div className="border-b border-slate-200 px-4 py-4 dark:border-slate-800">
+           <div className="flex items-center justify-between">
+--- a/src/components/MaterialCataloguePanel.jsx
++++ b/src/components/MaterialCataloguePanel.jsx
+@@ -0,0 +1,205 @@
++import { useMemo, useState } from 'react';
++import { Check, Paintbrush, Search, Sparkles, Layers3 } from 'lucide-react';
++
++const MODES = [
++  { id: 'all', label: 'All' },
++  { id: 'color', label: 'Colours' },
++  { id: 'fabric', label: 'Fabrics' },
++  { id: 'texture', label: 'Textures' },
++];
++
++const normalizeMaterialKey = (material) => [
++  material?.id,
++  material?.materialAssetId,
++  material?.slug,
++  material?.texture?.id,
++].filter(Boolean).map(String);
++
++const isSelectedMaterial = (material, selectedMaterial) => {
++  if (!selectedMaterial || selectedMaterial.kind !== material.kind) return false;
++  if (material.kind === 'color') {
++    return String(selectedMaterial.color || '').toUpperCase() === String(material.color || '').toUpperCase();
++  }
++  const selectedKeys = new Set(normalizeMaterialKey(selectedMaterial));
++  return normalizeMaterialKey(material).some((key) => selectedKeys.has(key));
++};
++
++const previewStyle = (material) => {
++  const image = material?.textureSrc || material?.texture?.src;
++  return {
++    backgroundColor: material?.color || '#E8E5DF',
++    ...(image ? { backgroundImage: `url("${image}")`, backgroundSize: 'cover', backgroundPosition: 'center' } : {}),
++  };
++};
++
++export const MaterialCataloguePanel = ({
++  materials = [],
++  loading = false,
++  error = '',
++  selectedMaterial = null,
++  selectionLabel = 'Selected element',
++  hasSelection = false,
++  hasWallSelection = false,
++  wallSurfaceScope = 'both',
++  onWallSurfaceScopeChange,
++  onApplyMaterial,
++  onApplyToAllWalls,
++  currentColor = '#FFFFFF',
++  onApplyCustomColor,
++}) => {
++  const [mode, setMode] = useState('all');
++  const [query, setQuery] = useState('');
++  const [category, setCategory] = useState('all');
++
++  const available = useMemo(() => (Array.isArray(materials) ? materials : []).filter((item) => (
++    ['color', 'fabric', 'texture'].includes(item?.kind)
++  )), [materials]);
++
++  const categories = useMemo(() => {
++    const source = available.filter((item) => mode === 'all' || item.kind === mode);
++    return [...new Set(source.map((item) => String(item.category || item.collection || 'General').trim()).filter(Boolean))]
++      .sort((a, b) => a.localeCompare(b));
++  }, [available, mode]);
++
++  const filtered = useMemo(() => {
++    const normalizedQuery = query.trim().toLowerCase();
++    return available.filter((item) => {
++      if (mode !== 'all' && item.kind !== mode) return false;
++      if (category !== 'all' && String(item.category || item.collection || 'General') !== category) return false;
++      if (!normalizedQuery) return true;
++      return [item.name, item.category, item.brand, item.collection, item.shadeCode, item.shade_code, item.color, item.slug]
++        .filter(Boolean).join(' ').toLowerCase().includes(normalizedQuery);
++    });
++  }, [available, mode, category, query]);
++
++  const modeCounts = useMemo(() => Object.fromEntries(MODES.map(({ id }) => [
++    id,
++    id === 'all' ? available.length : available.filter((item) => item.kind === id).length,
++  ])), [available]);
++
++  const handleModeChange = (nextMode) => {
++    setMode(nextMode);
++    setCategory('all');
++  };
++
++  return (
++    <div className="flex h-full min-h-0 flex-col bg-white dark:bg-slate-900">
++      <div className="shrink-0 border-b border-slate-200 px-4 pb-3 pt-4 dark:border-slate-800">
++        <div className="flex items-center gap-2">
++          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#ff914d]/12 text-[#e97831]"><Paintbrush className="h-4 w-4" /></span>
++          <div className="min-w-0 flex-1">
++            <h3 className="text-sm font-bold text-slate-900 dark:text-white">Materials</h3>
++            <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">Colours, upholstery and surface finishes</p>
++          </div>
++          <span className="rounded-full bg-slate-100 px-2 py-1 text-[9px] font-bold text-slate-500 dark:bg-slate-800 dark:text-slate-300">{available.length}</span>
++        </div>
++
++        <div className="mt-3 flex items-center gap-1 rounded-xl bg-slate-100 p-1 dark:bg-slate-800" role="tablist" aria-label="Material types">
++          {MODES.map((item) => (
++            <button
++              key={item.id}
++              type="button"
++              role="tab"
++              aria-selected={mode === item.id}
++              onClick={() => handleModeChange(item.id)}
++              className={`min-w-0 flex-1 rounded-lg px-1.5 py-2 text-[9px] font-bold transition ${mode === item.id ? 'bg-white text-slate-900 shadow-sm dark:bg-slate-700 dark:text-white' : 'text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-white'}`}
++            >
++              <span className="block truncate">{item.label}</span>
++              <span className={`mt-0.5 block text-[8px] font-medium ${mode === item.id ? 'text-[#d96b25]' : 'text-slate-400'}`}>{modeCounts[item.id] || 0}</span>
++            </button>
++          ))}
++        </div>
++
++        <label className="mt-3 flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-2.5 focus-within:border-[#ff914d] dark:border-slate-700 dark:bg-slate-950">
++          <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
++          <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder={`Search ${mode === 'all' ? 'materials' : `${mode}s`}…`} aria-label="Search materials" className="min-w-0 flex-1 bg-transparent text-[10px] text-slate-800 outline-none placeholder:text-slate-400 dark:text-slate-100" />
++          {query && <button type="button" onClick={() => setQuery('')} className="text-[9px] font-semibold text-slate-400 hover:text-slate-700 dark:hover:text-white">Clear</button>}
++        </label>
++        {categories.length > 1 && (
++          <div className="mt-2 flex gap-1.5 overflow-x-auto pb-0.5">
++            <button type="button" onClick={() => setCategory('all')} className={`shrink-0 rounded-full px-2.5 py-1 text-[8px] font-bold ${category === 'all' ? 'bg-[#ff914d]/15 text-[#d96b25]' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'}`}>All categories</button>
++            {categories.map((item) => <button key={item} type="button" onClick={() => setCategory(item)} className={`shrink-0 rounded-full px-2.5 py-1 text-[8px] font-bold ${category === item ? 'bg-[#ff914d]/15 text-[#d96b25]' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'}`}>{item}</button>)}
++          </div>
++        )}
++      </div>
++
++      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
++        <div className={`mb-3 flex items-center gap-2 rounded-xl border px-3 py-2 ${hasSelection ? 'border-emerald-200 bg-emerald-50/70 dark:border-emerald-500/20 dark:bg-emerald-500/5' : 'border-amber-200 bg-amber-50/70 dark:border-amber-500/20 dark:bg-amber-500/5'}`}>
++          <Sparkles className={`h-3.5 w-3.5 shrink-0 ${hasSelection ? 'text-emerald-600 dark:text-emerald-300' : 'text-amber-600 dark:text-amber-300'}`} />
++          <div className="min-w-0">
++            <p className="truncate text-[9px] font-bold text-slate-700 dark:text-slate-200">{hasSelection ? `Applying to ${selectionLabel}` : 'Select an element first'}</p>
++            <p className="mt-0.5 text-[8px] text-slate-500 dark:text-slate-400">{hasSelection ? 'Choose a swatch to apply it to the current selection.' : 'You can browse finishes now; applying is enabled after selecting an object or surface.'}</p>
++          </div>
++        </div>
++
++        {hasWallSelection && (
++          <div className="mb-3 rounded-xl border border-indigo-200/80 bg-indigo-50/70 p-2.5 dark:border-indigo-500/20 dark:bg-indigo-500/5">
++            <div className="mb-1.5 flex items-center gap-1.5 text-[9px] font-bold text-indigo-700 dark:text-indigo-200"><Layers3 className="h-3 w-3" /> Wall finish side</div>
++            <div className="grid grid-cols-3 gap-1">
++              {[['interior', 'Inside'], ['exterior', 'Outside'], ['both', 'Both']].map(([value, label]) => (
++                <button key={value} type="button" onClick={() => onWallSurfaceScopeChange?.(value)} aria-pressed={wallSurfaceScope === value} className={`rounded-lg px-2 py-1.5 text-[8px] font-bold ${wallSurfaceScope === value ? 'bg-indigo-600 text-white' : 'bg-white text-indigo-700 dark:bg-slate-900 dark:text-indigo-200'}`}>{label}</button>
++              ))}
++            </div>
++          </div>
++        )}
++
++        {mode === 'color' && (
++          <label className={`mb-3 flex items-center gap-3 rounded-xl border border-slate-200 p-2.5 transition dark:border-slate-700 ${hasSelection ? 'cursor-pointer hover:border-[#ff914d]/50' : 'cursor-not-allowed opacity-55'}`}>
++            <span className="relative h-9 w-9 overflow-hidden rounded-lg border border-black/10 dark:border-white/10" style={{ backgroundColor: currentColor || '#FFFFFF' }}><input type="color" aria-label="Choose custom material colour" value={currentColor || '#FFFFFF'} disabled={!hasSelection} onChange={(event) => onApplyCustomColor?.(event.target.value)} className="absolute inset-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed" /></span>
++            <span className="min-w-0 flex-1"><span className="block text-[9px] font-bold text-slate-800 dark:text-slate-100">Custom colour</span><span className="mt-0.5 block font-mono text-[8px] text-slate-400">{String(currentColor || '#FFFFFF').toUpperCase()}</span></span>
++            <span className={`text-[8px] font-bold ${hasSelection ? 'text-[#d96b25]' : 'text-slate-400'}`}>{hasSelection ? 'Choose' : 'Select item'}</span>
++          </label>
++        )}
++
++        {loading ? (
++          <div className="flex items-center justify-center gap-2 py-10 text-[10px] text-slate-400"><span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-300 border-t-[#ff914d]" /> Loading materials…</div>
++        ) : error && !filtered.length ? (
++          <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 text-[9px] leading-4 text-rose-600 dark:border-rose-900/40 dark:bg-rose-900/10 dark:text-rose-300">{error}</div>
++        ) : filtered.length ? (
++          <div className="grid grid-cols-2 gap-2">
++            {filtered.map((material) => {
++              const active = isSelectedMaterial(material, selectedMaterial);
++              const isColor = material.kind === 'color';
++              return (
++                <button
++                  key={`${material.kind}-${material.id}`}
++                  type="button"
++                  disabled={!hasSelection}
++                  onClick={() => onApplyMaterial?.(material, wallSurfaceScope)}
++                  title={`${material.name || 'Material'}${material.color ? ` · ${material.color}` : ''}`}
++                  aria-label={`Apply ${material.name || 'material'}`}
++                  className={`group min-w-0 overflow-hidden rounded-xl border text-left transition ${active ? 'border-[#ff914d] ring-2 ring-[#ff914d]/20' : 'border-slate-200 hover:border-[#ff914d]/60 dark:border-slate-700 dark:hover:border-slate-500'} ${!hasSelection ? 'cursor-not-allowed opacity-60' : 'hover:-translate-y-0.5 hover:shadow-md'}`}
++                >
++                  <div className="relative h-[76px] overflow-hidden bg-slate-100 dark:bg-slate-800" style={previewStyle(material)}>
++                    {isColor && <span className="absolute inset-0 bg-gradient-to-br from-white/20 to-black/5" />}
++                    {active && <span className="absolute right-1.5 top-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[#ff914d] text-white shadow"><Check className="h-3 w-3" /></span>}
++                    {!isColor && !material.textureSrc && !material.texture?.src && <span className="absolute inset-0 flex items-center justify-center text-[8px] font-bold uppercase tracking-wider text-slate-500">Preview</span>}
++                  </div>
++                  <div className="min-w-0 p-2">
++                    <p className="truncate text-[9px] font-bold text-slate-800 dark:text-slate-100">{material.name || 'Untitled material'}</p>
++                    <div className="mt-0.5 flex items-center justify-between gap-1">
++                      <span className="truncate text-[8px] text-slate-400">{material.category || material.collection || (isColor ? 'Paint' : material.kind)}</span>
++                      {isColor && <span className="shrink-0 font-mono text-[7px] text-slate-400">{String(material.color || '').toUpperCase()}</span>}
++                    </div>
++                  </div>
++                </button>
++              );
++            })}
++          </div>
++        ) : (
++          <div className="rounded-xl border border-dashed border-slate-300 px-4 py-8 text-center dark:border-slate-700">
++            <Paintbrush className="mx-auto h-6 w-6 text-slate-300 dark:text-slate-600" />
++            <p className="mt-2 text-[10px] font-bold text-slate-600 dark:text-slate-300">No materials found</p>
++            <p className="mt-1 text-[9px] leading-4 text-slate-400">{query ? 'Try another search term.' : 'Upload fabrics and textures under Admin → Surface Materials.'}</p>
++          </div>
++        )}
++
++        {hasWallSelection && onApplyToAllWalls && selectedMaterial && (
++          <button type="button" onClick={() => onApplyToAllWalls(selectedMaterial, wallSurfaceScope)} className="mt-3 flex w-full items-center justify-between rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-2.5 text-left text-[9px] font-bold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-500/20 dark:bg-indigo-500/5 dark:text-indigo-200">
++            Apply this finish to all walls <span>→</span>
++          </button>
++        )}
++      </div>
++    </div>
++  );
++};
+--- a/src/components/ObjectEditingControls.jsx
++++ b/src/components/ObjectEditingControls.jsx
+@@ -1,38 +1,30 @@
++import { useState } from 'react';
+ import {
+-  AlignHorizontalSpaceAround,
++  ChevronDown,
+   Grid3X3,
+   Magnet,
+   Move,
+   RotateCw,
++  ShieldCheck,
++  Sparkles,
+   Waves,
+-  ShieldCheck,
+-  ShieldAlert,
+-  Sparkles,
++  LockKeyhole,
+ } from 'lucide-react';
+ 
+-const Toggle = ({ checked, disabled, label, description, icon: Icon, onChange }) => (
++const RuleChip = ({ checked, disabled, label, onChange, icon: Icon }) => (
+   <button
+     type="button"
+     role="switch"
+     aria-checked={checked}
+     disabled={disabled}
+     onClick={() => onChange(!checked)}
+-    className={`flex min-w-0 items-center gap-2 rounded-xl border px-2.5 py-2 text-left transition ${
+-      checked
+-        ? 'border-[#ff914d]/35 bg-[#ff914d]/[0.08]'
+-        : 'border-slate-200 bg-white/70 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950/35 dark:hover:border-slate-600'
+-    } disabled:cursor-not-allowed disabled:opacity-45`}
++    className={`inline-flex min-w-0 items-center gap-1.5 rounded-lg border px-2.5 py-2 text-[9px] font-bold transition ${checked
++      ? 'border-[#ff914d]/35 bg-[#ff914d]/10 text-[#d96b25] dark:text-orange-200'
++      : 'border-slate-200 bg-white text-slate-500 hover:border-slate-300 dark:border-slate-700 dark:bg-slate-950/40 dark:text-slate-400'} disabled:cursor-not-allowed disabled:opacity-40`}
+   >
+-    <span className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg ${checked ? 'bg-[#ff914d]/15 text-[#ed803e]' : 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400'}`}>
+-      <Icon className="h-3.5 w-3.5" />
+-    </span>
+-    <span className="min-w-0 flex-1">
+-      <span className="block truncate text-[10px] font-bold text-slate-700 dark:text-slate-200">{label}</span>
+-      <span className="mt-0.5 block truncate text-[8px] text-slate-400">{description}</span>
+-    </span>
+-    <span className={`relative h-[17px] w-[30px] shrink-0 rounded-full transition ${checked ? 'bg-[#ff914d]' : 'bg-slate-300 dark:bg-slate-700'}`}>
+-      <span className={`absolute top-[2px] h-[13px] w-[13px] rounded-full bg-white shadow-sm transition-all ${checked ? 'left-[15px]' : 'left-[2px]'}`} />
+-    </span>
++    <Icon className="h-3.5 w-3.5 shrink-0" />
++    <span className="truncate">{label}</span>
++    <span className={`ml-auto h-2 w-2 shrink-0 rounded-full ${checked ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-700'}`} />
+   </button>
+ );
+ 
+@@ -41,89 +33,87 @@
+   onChange,
+   feedback = null,
+   disabled = false,
++  disabledReason = '',
++  smartAssistAvailable = true,
++  smartAssistUnavailableReason = '',
+   canAlignToWall = false,
+   onAlignToWall,
+   onRotate90,
+ }) => {
++  const [showAdvanced, setShowAdvanced] = useState(false);
+   const update = (patch) => onChange?.(patch);
+-  const feedbackTone = feedback?.status === 'blocked'
+-    ? 'border-rose-500/25 bg-rose-500/[0.07] text-rose-600 dark:text-rose-300'
+-    : feedback?.status === 'applied'
+-      ? 'border-emerald-500/25 bg-emerald-500/[0.07] text-emerald-600 dark:text-emerald-300'
+-      : feedback?.status === 'snapped'
+-        ? 'border-[#ff914d]/25 bg-[#ff914d]/[0.07] text-[#d97736] dark:text-orange-200'
+-        : 'border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-slate-950/45 dark:text-slate-400';
++  const enabled = settings.enabled !== false;
++  const assistReady = !disabled && smartAssistAvailable;
++  const rulesDisabled = !assistReady || !enabled;
++  const statusTone = feedback?.status === 'blocked'
++    ? 'border-rose-500/25 bg-rose-500/[0.06] text-rose-600 dark:text-rose-300'
++    : feedback?.status === 'snapped'
++      ? 'border-emerald-500/25 bg-emerald-500/[0.06] text-emerald-700 dark:text-emerald-300'
++      : 'border-slate-200 bg-slate-50 text-slate-500 dark:border-slate-700 dark:bg-slate-950/35 dark:text-slate-400';
+ 
+   return (
+-    <section className="rounded-2xl border border-slate-200 bg-white p-3 shadow-sm dark:border-slate-700 dark:bg-slate-900/65">
+-      <div className="mb-3 flex items-start justify-between gap-2">
+-        <div className="flex min-w-0 items-start gap-2">
+-          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#ff914d]/12 text-[#ed803e]"><Sparkles className="h-4 w-4" /></span>
++    <section className="rounded-xl border border-slate-200 bg-white p-3 shadow-sm dark:border-slate-700 dark:bg-slate-900/65" aria-label="Smart object placement">
++      <div className="flex items-center justify-between gap-3">
++        <div className="flex min-w-0 items-center gap-2">
++          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[#ff914d]/12 text-[#e97831]"><Sparkles className="h-4 w-4" /></span>
+           <div className="min-w-0">
+-            <h4 className="text-[11px] font-extrabold text-slate-800 dark:text-slate-100">Smart placement</h4>
+-            <p className="mt-0.5 text-[9px] leading-4 text-slate-500 dark:text-slate-400">Assisted movement with room-aware snapping and collision checks.</p>
++            <p className="text-[11px] font-extrabold text-slate-800 dark:text-slate-100">Smart Assist</p>
++            <p className="mt-0.5 truncate text-[9px] text-slate-500 dark:text-slate-400">Snap, align and avoid collisions while moving.</p>
+           </div>
+         </div>
+-        <span className="shrink-0 rounded-full border border-[#ff914d]/25 bg-[#ff914d]/[0.08] px-2 py-1 text-[8px] font-bold uppercase tracking-wider text-[#db7837]">Live</span>
+-      </div>
+-
+-      <div className="grid grid-cols-2 gap-2">
+-        <Toggle checked={settings.gridSnap !== false} disabled={disabled} label="Grid snap" description="Snap in small steps" icon={Grid3X3} onChange={(value) => update({ gridSnap: value })} />
+-        <Toggle checked={settings.wallSnap !== false} disabled={disabled} label="Wall alignment" description="Align near room edges" icon={Magnet} onChange={(value) => update({ wallSnap: value })} />
+-        <Toggle checked={settings.preventOverlap !== false} disabled={disabled} label="Avoid overlaps" description="Block new collisions" icon={ShieldCheck} onChange={(value) => update({ preventOverlap: value })} />
+-        <Toggle checked={settings.keepInsideRoom === true} disabled={disabled} label="Stay in room" description="Keep full footprint inside" icon={Move} onChange={(value) => update({ keepInsideRoom: value })} />
+-        <Toggle checked={settings.floorSnap === true} disabled={disabled} label="Floor snap" description="Keep base on room floor" icon={Waves} onChange={(value) => update({ floorSnap: value })} />
+-      </div>
+-      <div className="mt-2">
+-        <Toggle checked={settings.rotationSnap !== false} disabled={disabled} label="Angle snapping" description="Lock rotations to the chosen increment" icon={RotateCw} onChange={(value) => update({ rotationSnap: value })} />
+-      </div>
+-
+-      <div className="mt-3 grid grid-cols-2 gap-2">
+-        <label className="min-w-0">
+-          <span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Grid spacing</span>
+-          <select
+-            value={String(settings.gridSize ?? 0.05)}
+-            disabled={disabled || settings.gridSnap === false}
+-            onChange={(event) => update({ gridSize: Number(event.target.value) })}
+-            className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[10px] font-semibold text-slate-700 outline-none focus:border-[#ff914d] disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+-          >
+-            <option value="0.01">1 cm</option>
+-            <option value="0.025">2.5 cm</option>
+-            <option value="0.05">5 cm</option>
+-            <option value="0.1">10 cm</option>
+-            <option value="0.25">25 cm</option>
+-          </select>
+-        </label>
+-        <label className="min-w-0">
+-          <span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Rotation step</span>
+-          <select
+-            value={String(settings.rotationStep ?? 15)}
+-            disabled={disabled || settings.rotationSnap === false}
+-            onChange={(event) => update({ rotationStep: Number(event.target.value) })}
+-            className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[10px] font-semibold text-slate-700 outline-none focus:border-[#ff914d] disabled:opacity-40 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-200"
+-          >
+-            {[5, 10, 15, 30, 45, 90].map((step) => <option key={step} value={step}>{step}°</option>)}
+-          </select>
+-        </label>
+-      </div>
+-
+-      <div className="mt-3 grid grid-cols-2 gap-2">
+-        <button type="button" disabled={disabled || !canAlignToWall || settings.wallSnap === false} onClick={onAlignToWall} className="rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#dc7839] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300">
+-          <Magnet className="mr-1 inline h-3 w-3"/> Align to nearest wall
+-        </button>
+-        <button type="button" disabled={disabled} onClick={onRotate90} className="rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#dc7839] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300">
+-          <RotateCw className="mr-1 inline h-3 w-3"/> Rotate +90°
++        <button
++          type="button"
++          role="switch"
++          aria-checked={enabled}
++          aria-label="Enable Smart Assist"
++          disabled={!assistReady}
++          onClick={() => update({ enabled: !enabled })}
++          className={`relative h-6 w-11 shrink-0 rounded-full transition ${enabled ? 'bg-[#ff914d]' : 'bg-slate-300 dark:bg-slate-700'} disabled:opacity-40`}
++        >
++          <span className={`absolute top-1 h-4 w-4 rounded-full bg-white shadow transition-all ${enabled ? 'left-6' : 'left-1'}`} />
+         </button>
+       </div>
+ 
+-      <div className={`mt-3 flex items-start gap-2 rounded-xl border px-2.5 py-2 ${feedbackTone}`}>
+-        {feedback?.status === 'blocked' ? <ShieldAlert className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : feedback?.status === 'snapped' ? <Magnet className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : <AlignHorizontalSpaceAround className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
+-        <div className="min-w-0">
+-          <p className="text-[9px] font-bold">{feedback?.status === 'blocked' ? 'Placement blocked' : feedback?.status === 'applied' ? 'Placement applied' : feedback?.status === 'snapped' ? 'Smart snap active' : 'Ready to move'}</p>
+-          <p className="mt-0.5 break-words text-[8px] leading-4 opacity-80">{feedback?.message || 'Drag an object to see grid, wall and collision guidance.'}</p>
+-        </div>
+-      </div>
+-      <p className="mt-2 text-[8px] leading-4 text-slate-400">Hold Shift to lock movement to one axis. Hold Alt to bypass grid, wall and floor snapping; collision and room-boundary guards remain active.</p>
++      {!assistReady ? (
++        <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[9px] leading-4 text-amber-700 dark:border-amber-500/20 dark:bg-amber-500/5 dark:text-amber-200">{disabled ? (disabledReason || 'This selected element cannot be moved.') : (smartAssistUnavailableReason || 'The 3D model bounds are not ready for assisted placement.')}</p>
++      ) : (
++        <>
++          <div className="mt-3 grid grid-cols-2 gap-2">
++            <RuleChip checked={settings.gridSnap !== false} disabled={rulesDisabled} label="Grid snap" icon={Grid3X3} onChange={(value) => update({ gridSnap: value })} />
++            <RuleChip checked={settings.preventOverlap !== false} disabled={rulesDisabled} label="Avoid overlap" icon={ShieldCheck} onChange={(value) => update({ preventOverlap: value })} />
++          </div>
++          <div className="mt-2 flex items-center gap-2">
++            <button type="button" disabled={rulesDisabled || !canAlignToWall} onClick={onAlignToWall} className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"><Magnet className="h-3.5 w-3.5" /> Align to wall</button>
++            <button type="button" disabled={disabled || !enabled} onClick={onRotate90} className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"><RotateCw className="h-3.5 w-3.5" /> Rotate 90°</button>
++          </div>
++
++          <div className={`mt-3 flex items-start gap-2 rounded-lg border px-2.5 py-2 ${statusTone}`}>
++            {feedback?.status === 'blocked' ? <LockKeyhole className="mt-0.5 h-3.5 w-3.5 shrink-0" /> : <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0" />}
++            <div className="min-w-0">
++              <p className="text-[9px] font-bold">{feedback?.status === 'blocked' ? 'Placement blocked' : feedback?.status === 'snapped' ? 'Smart snap active' : enabled ? 'Ready to test' : 'Smart Assist is off'}</p>
++              <p className="mt-0.5 text-[8px] leading-4 opacity-80">{feedback?.message || (enabled ? 'Select Move, then drag the centre handle or the selected object. Move near a wall or another item to see snap and collision feedback.' : 'Turn Smart Assist on to enable placement guidance.')}</p>
++            </div>
++          </div>
++
++          <button type="button" aria-expanded={showAdvanced} onClick={() => setShowAdvanced((value) => !value)} className="mt-2 flex w-full items-center justify-between rounded-lg px-1 py-1.5 text-left text-[9px] font-semibold text-slate-500 transition hover:text-slate-800 dark:text-slate-400 dark:hover:text-white">
++            <span>More placement rules</span><ChevronDown className={`h-3.5 w-3.5 transition-transform ${showAdvanced ? 'rotate-180' : ''}`} />
++          </button>
++
++          {showAdvanced && (
++            <div className="mt-1 space-y-2 rounded-lg bg-slate-50 p-2.5 dark:bg-slate-950/45">
++              <RuleChip checked={settings.wallSnap !== false} disabled={rulesDisabled || !canAlignToWall} label="Wall snapping" icon={Magnet} onChange={(value) => update({ wallSnap: value })} />
++              <RuleChip checked={settings.keepInsideRoom === true} disabled={!enabled} label="Keep inside room" icon={Move} onChange={(value) => update({ keepInsideRoom: value })} />
++              <RuleChip checked={settings.floorSnap === true} disabled={!enabled} label="Floor alignment" icon={Waves} onChange={(value) => update({ floorSnap: value })} />
++              <RuleChip checked={settings.rotationSnap !== false} disabled={!enabled} label="Angle snapping" icon={RotateCw} onChange={(value) => update({ rotationSnap: value })} />
++              <div className="grid grid-cols-2 gap-2 pt-1">
++                <label className="min-w-0"><span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Grid spacing</span><select value={String(settings.gridSize ?? 0.05)} disabled={!enabled || settings.gridSnap === false} onChange={(event) => update({ gridSize: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[9px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"><option value="0.01">1 cm</option><option value="0.025">2.5 cm</option><option value="0.05">5 cm</option><option value="0.1">10 cm</option><option value="0.25">25 cm</option></select></label>
++                <label className="min-w-0"><span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Rotation step</span><select value={String(settings.rotationStep ?? 15)} disabled={!enabled || settings.rotationSnap === false} onChange={(event) => update({ rotationStep: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[9px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">{[5, 10, 15, 30, 45, 90].map((step) => <option key={step} value={step}>{step}°</option>)}</select></label>
++              </div>
++              <div className="space-y-1 text-[8px] leading-4 text-slate-400"><p><strong className="text-slate-500 dark:text-slate-300">Try it:</strong> choose Move, grab the centre handle, then drag close to a wall or another object.</p><p>Shift locks X/Z. Alt bypasses snapping; collision and room guards stay active.</p></div>
++            </div>
++          )}
++        </>
++      )}
+     </section>
+   );
+ };
+--- a/src/components/RightPanel.jsx
++++ b/src/components/RightPanel.jsx
+@@ -11,6 +11,7 @@
+ import { resolveRoomPanelView } from './roomPanelState.mjs';
+ import { TransformInspector } from './TransformInspector';
+ import { ObjectEditingControls } from './ObjectEditingControls';
++import { classifyEditorSelection, getSelectionContextCopy } from '../engine/assets/selectionContext.mjs';
+ 
+ const POSITION_RADIUS = 8;   
+ const ELEVATION_RANGE = [-2, 6]; 
+@@ -19,14 +20,6 @@
+     { key: 'y', label: 'Y', helper: 'Up / down' },
+     { key: 'z', label: 'Z', helper: 'Front / back' },
+ ];
+-
+-// Modern Color Categories
+-const PREDEFINED_COLORS = {
+-    Wood: ['#8B5A2B', '#A0522D', '#CD853F', '#DEB887', '#F5DEB3'],
+-    Metal: ['#2C3E50', '#7F8C8D', '#BDC3C7', '#95A5A6', '#D0D3D4'],
+-    Fabric: ['#2E4053', '#6C3483', '#117864', '#935116', '#FAD7A1'],
+-    Basics: ['#FFFFFF', '#000000', '#E74C3C', '#3498DB', '#2ECC71']
+-};
+ 
+ const formatElementType = (value) => {
+   const raw = String(value || '').trim();
+@@ -44,26 +37,22 @@
+   isOpen, onClose, rightTab, setRightTab,
+   selectedObject, selectedRoom = null, roomContext = null, onReturnToRoom, onSetTransformMode, roomFurniture = [], nativeRoomElements = [], onSelectNativeRoomElement, onSelectRoomAsset, onReplaceRoomAsset, onDeleteRoomAsset, roomProperties = {}, onUpdateRoom, onFocusRoom, onWalkRoom, isRoomFocusEditing = false, isRoomWalking = false, roomVisibilityMode = 'room-only', onRoomVisibilityModeChange, onPlanRoom, onOpenRoomCeilingDesigner, onSelectRoomBoundaryWalls, hasDesignedCeiling = false, selectedElements = [], multiSelectMode = false, onToggleMultiSelect, onToggleRoomItemSelection, onSelectRoomItems, onOpenSelectionAppearance, onClearSelection, onDeleteSelected, activeAsset, selectedAssetId,
+   roomMapRooms = [], roomMapLevels = [], roomMapAnalysis = null, roomMapStatus = 'idle', roomMapError = '', roomMapJobId = null, roomMapSourceSha256 = null, activeRoomId = null, roomNavMode = 'orbit', roomCameraMode = 'free', onRoomCameraModeChange, roomPickMode = false, onRoomPickModeChange, onEnableSurfaceSelection, onSelectMapRoom, onExitRoomMode, onPlanMapRoom, onRetryRoomMap,
+-  customColor, handleCustomColorChange,
+   updateSelectedAsset, deleteSelectedAsset, projectState,
+   engineState, engineActions, adoptIsolatedAsset, updateStructuralEdit,
+   onDeleteProject, isDarkMode, toggleTheme, activeSavedLayout = null, onSaveLayout, isLayoutSaving = false,
+-  fileNameForLayoutMetadata = '', existingSavedLayouts = [], saveStatus, onApplyToAllWalls,
+-  materialLibrary = [], materialLibraryLoading = false, materialLibraryError = '', selectedMaterial = null, onApplyMaterial, onApplyMaterialToAllWalls,
+-  wallSurfaceScope = 'both', onWallSurfaceScopeChange = () => {}, onBrowseItems = null, onPlanCamera = () => {},
++  fileNameForLayoutMetadata = '', existingSavedLayouts = [], saveStatus,
++  selectedMaterial = null,
++  onBrowseItems = null, onPlanCamera = () => {},
+   isSelectedLightFixture = false, selectedLightEnabled = false, selectedLightIntensity = 0.30, selectedLightTemperature = 4000, onToggleSelectedLight = null, onSetSelectedLightIntensity = null,
+   selectedAssetTransform = null, canEditSelectedTransform = false, selectedTransformEditReason = '', onApplyAssetTransform = null,
+   objectEditSettings = {}, objectEditFeedback = null, onObjectEditSettingsChange = null,
+   canAlignSelectedAssetToWall = false, onAlignSelectedAssetToWall = null, onRotateSelectedAsset90 = null,
+   batchTransformCanEdit = false, batchTransformEditReason = '', batchGroupId = null,
+   onBatchTranslate = null, onBatchRotate = null, onBatchScale = null, onBatchAlign = null, onBatchDistribute = null,
+-  onGroupSelection = null, onUngroupSelection = null
++  onGroupSelection = null, onUngroupSelection = null, onBrowseMaterials = null,
++  smartPlacementDisabledReason = '', smartAssistAvailable = true,
+ }) => {
+   const [propertySubTab, setPropertySubTab] = useState('design');
+-  const [materialMode, setMaterialMode] = useState('color');
+-  const [showMaterialPicker, setShowMaterialPicker] = useState(true);
+-  const [paletteSearch, setPaletteSearch] = useState('');
+-  const [paletteBrandFilter, setPaletteBrandFilter] = useState('all');
+   const [showSaveLayoutForm, setShowSaveLayoutForm] = useState(false);
+   const [roomPanelView, setRoomPanelView] = useState('room');
+   const [isRoomMapExpanded, setIsRoomMapExpanded] = useState(false);
+@@ -93,23 +82,8 @@
+   const isMultiSelection = selectedElements.length > 1;
+   const selectedWallCount = selectedElements.filter(item => item?.isWall).length;
+   const selectedAssetCount = selectedElements.length - selectedWallCount;
+-  const hasWallSelection = selectedWallCount > 0 || String(selectedObject?.type || '').toLowerCase().includes('ifcwall');
+-
+-  const paletteColors = materialLibrary.filter((material) => material.kind === 'color');
+-  const paletteBrands = [...new Set(paletteColors.map((material) => material.brand || 'General colours'))].sort((a, b) => a.localeCompare(b));
+-  const filteredPaletteColors = paletteColors.filter((material) => {
+-    const query = paletteSearch.trim().toLowerCase();
+-    const matchesBrand = paletteBrandFilter === 'all' || (material.brand || 'General colours') === paletteBrandFilter;
+-    const haystack = [material.name, material.color, material.category, material.brand, material.collection, material.shadeCode, material.shade_code].filter(Boolean).join(' ').toLowerCase();
+-    return matchesBrand && (!query || haystack.includes(query));
+-  });
+-
+-  const filteredSurfaceMaterials = materialLibrary.filter((material) => {
+-    if (material.kind !== materialMode || materialMode === 'color') return false;
+-    const query = paletteSearch.trim().toLowerCase();
+-    const haystack = [material.name, material.category, material.brand, material.collection, material.shadeCode, material.shade_code].filter(Boolean).join(' ').toLowerCase();
+-    return !query || haystack.includes(query);
+-  });
++  const selectionKind = isMultiSelection ? 'structure' : classifyEditorSelection({ selectedObject, activeAsset, furnitureItem: activeAsset ? projectState?.furniture?.find((item) => item?.instanceId === selectedAssetId) : null });
++  const selectionContextCopy = getSelectionContextCopy(selectionKind);
+ 
+   // Unified State for Transform
+   const [liveTransform, setLiveTransform] = useState({ 
+@@ -454,30 +428,6 @@
+                           </div>
+                           <button type="button" onClick={() => { setRoomPanelView('room'); onReturnToRoom?.(); }} className="shrink-0 rounded-lg border border-[#ff914d]/30 px-2.5 py-1.5 text-[9px] font-bold text-[#e97831] transition hover:bg-[#ff914d]/10">Back to room</button>
+                         </div>
+-                        {activeAsset && (
+-                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
+-                            {[
+-                              { mode: 'move', label: 'Move', Icon: Move },
+-                              { mode: 'rotate', label: 'Rotate', Icon: RotateCcw },
+-                              { mode: 'stretch', label: 'Resize', Icon: Maximize2 },
+-                            ].map(({ mode, label, Icon }) => {
+-                              const active = engineState?.transformMode === mode;
+-                              return (
+-                                <button
+-                                  key={mode}
+-                                  type="button"
+-                                  aria-pressed={active}
+-                                  onClick={() => onSetTransformMode?.(mode)}
+-                                  className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-[9px] font-bold transition ${active
+-                                    ? 'border-[#ff914d] bg-[#ff914d] text-white shadow-sm'
+-                                    : 'border-slate-300 text-slate-600 hover:border-[#ff914d]/60 dark:border-slate-700 dark:text-slate-300'}`}
+-                                >
+-                                  <Icon className="h-3 w-3" /> {label}
+-                                </button>
+-                              );
+-                            })}
+-                          </div>
+-                        )}
+                       </div>
+                     )}
+                     <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 shrink-0">
+@@ -487,7 +437,7 @@
+ 
+                     <div className="flex border-b border-slate-200 dark:border-slate-800 shrink-0">
+                         <button onClick={() => setPropertySubTab('details')} className={`flex-1 py-2.5 text-[11px] font-bold tracking-wider uppercase transition-colors ${propertySubTab === 'details' ? 'text-indigo-600 dark:text-indigo-400 border-b-2 border-[#ff914d]' : 'text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800/50'}`}>Details</button>
+-                        <button onClick={() => setPropertySubTab('design')} className={`flex-1 py-2.5 text-[11px] font-bold tracking-wider uppercase transition-colors ${propertySubTab === 'design' ? 'text-indigo-600 dark:text-indigo-400 border-b-2 border-[#ff914d]' : 'text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800/50'}`}>Appearance & position</button>
++                        <button onClick={() => setPropertySubTab('design')} className={`flex-1 py-2.5 text-[11px] font-bold tracking-wider uppercase transition-colors ${propertySubTab === 'design' ? 'text-indigo-600 dark:text-indigo-400 border-b-2 border-[#ff914d]' : 'text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800/50'}`}>Edit</button>
+                     </div>
+ 
+                     <div className="flex-1 overflow-y-auto p-5">
+@@ -515,7 +465,67 @@
+                         )}
+ 
+                         {propertySubTab === 'design' && (selectedObject || activeAsset) && (
+-                            <div className="space-y-8 pb-8">
++                            <div className="space-y-3 pb-5">
++                                <section className="rounded-xl border border-slate-200 bg-slate-50/90 px-3 py-3 dark:border-slate-700 dark:bg-slate-950/35">
++                                  <div className="flex items-start justify-between gap-2">
++                                    <div className="min-w-0">
++                                      <p className="text-[9px] font-extrabold uppercase tracking-[0.13em] text-[#d96b25]">{isMultiSelection ? 'Multiple elements' : selectionContextCopy.label}</p>
++                                      <p className="mt-1 text-[9px] leading-4 text-slate-500 dark:text-slate-400">{isMultiSelection ? 'Apply shared actions to the current selection.' : selectionContextCopy.description}</p>
++                                    </div>
++                                    {['wall', 'ceiling', 'furniture', 'door', 'window'].includes(selectionKind) && <button type="button" onClick={onBrowseMaterials} className="shrink-0 rounded-lg border border-[#ff914d]/30 bg-[#ff914d]/10 px-2.5 py-2 text-[9px] font-bold text-[#d96b25] transition hover:bg-[#ff914d]/15 dark:text-orange-200">{selectionKind === 'furniture' ? 'Fabrics & finishes' : selectionKind === 'door' || selectionKind === 'window' ? 'Frame finish' : selectionKind === 'wall' ? 'Wall finish' : 'Ceiling finish'}</button>}
++                                  </div>
++                                  {selectionKind === 'floor' && (
++                                    <div className="mt-3 grid grid-cols-2 gap-1.5">
++                                      <button type="button" onClick={onBrowseMaterials} className="rounded-lg bg-[#ff914d] px-2 py-2 text-[9px] font-bold text-white transition hover:bg-[#f17d35]">Choose floor finish</button>
++                                      <button type="button" onClick={onPlanCamera} className="rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/50 dark:border-slate-700 dark:text-slate-300">Top plan</button>
++                                    </div>
++                                  )}
++                                  {selectionKind === 'ceiling' && (
++                                    <div className="mt-3">
++                                      <button type="button" onClick={onOpenRoomCeilingDesigner} className="w-full rounded-lg bg-[#ff914d] px-2 py-2 text-[9px] font-bold text-white transition hover:bg-[#f17d35]">Open ceiling designer</button>
++                                    </div>
++                                  )}
++                                  {activeAsset && !isMultiSelection && (
++                                    <div className="mt-3 grid grid-cols-3 gap-1.5">
++                                      {[{ mode: 'move', label: 'Move', Icon: Move }, { mode: 'rotate', label: 'Rotate', Icon: RotateCcw }, { mode: 'stretch', label: 'Resize', Icon: Maximize2 }].map(({ mode, label, Icon }) => {
++                                        const active = engineState?.transformMode === mode;
++                                        return <button key={mode} type="button" aria-pressed={active} disabled={!canEditSelectedTransform} onClick={() => onSetTransformMode?.(mode)} className={`inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-2 text-[9px] font-bold transition disabled:opacity-40 ${active ? 'border-[#ff914d] bg-[#ff914d] text-white' : 'border-slate-200 bg-white text-slate-600 hover:border-[#ff914d]/60 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'}`}><Icon className="h-3 w-3" />{label}</button>;
++                                      })}
++                                    </div>
++                                  )}
++
++                                  {(selectionKind === 'floor' || selectionKind === 'wall' || selectionKind === 'ceiling' || selectionKind === 'furniture' || selectionKind === 'door' || selectionKind === 'window') && (
++                                    <p className="mt-2 text-[8px] text-slate-400">{selectedMaterial?.name ? `Current finish: ${selectedMaterial.name}` : 'No finish selected yet'}</p>
++                                  )}
++                                </section>
++                                {!isMultiSelection && activeAsset && (
++                                  <>
++                                    <ObjectEditingControls
++                                      settings={objectEditSettings}
++                                      feedback={objectEditFeedback}
++                                      disabled={!canEditSelectedTransform}
++                                      disabledReason={selectedTransformEditReason}
++                                      smartAssistAvailable={smartAssistAvailable}
++                                      smartAssistUnavailableReason={smartPlacementDisabledReason}
++                                      onChange={onObjectEditSettingsChange}
++                                      canAlignToWall={canAlignSelectedAssetToWall}
++                                      onAlignToWall={onAlignSelectedAssetToWall}
++                                      onRotate90={onRotateSelectedAsset90}
++                                    />
++                                    <details className="rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900/40">
++                                      <summary className="cursor-pointer list-none px-3 py-2.5 text-[9px] font-bold text-slate-600 marker:hidden hover:text-slate-900 dark:text-slate-300 dark:hover:text-white">Precise position, rotation & size <span className="float-right text-slate-400">Edit values</span></summary>
++                                      <div className="border-t border-slate-100 p-2.5 dark:border-slate-800">
++                                        <TransformInspector
++                                          mode="single"
++                                          transform={selectedAssetTransform}
++                                          canEdit={canEditSelectedTransform}
++                                          editReason={selectedTransformEditReason}
++                                          onApplySingle={onApplyAssetTransform}
++                                        />
++                                      </div>
++                                    </details>
++                                  </>
++                                )}
+                                 {engineState.isStretching && (
+                                   <div className="flex items-center gap-2 px-3 py-2 bg-indigo-50 dark:bg-indigo-900/30 border border-indigo-200 dark:border-indigo-800 rounded-lg text-xs font-semibold text-indigo-600 dark:text-indigo-400 animate-pulse">
+                                     <span className="w-2 h-2 rounded-full bg-indigo-500 inline-block"></span>
+@@ -538,26 +548,6 @@
+                                     onUngroup={onUngroupSelection}
+                                   />
+                                 )}
+-                                {!isMultiSelection && activeAsset && (
+-                                  <>
+-                                    <ObjectEditingControls
+-                                      settings={objectEditSettings}
+-                                      feedback={objectEditFeedback}
+-                                      disabled={!canEditSelectedTransform}
+-                                      onChange={onObjectEditSettingsChange}
+-                                      canAlignToWall={canAlignSelectedAssetToWall}
+-                                      onAlignToWall={onAlignSelectedAssetToWall}
+-                                      onRotate90={onRotateSelectedAsset90}
+-                                    />
+-                                    <TransformInspector
+-                                      mode="single"
+-                                      transform={selectedAssetTransform}
+-                                      canEdit={canEditSelectedTransform}
+-                                      editReason={selectedTransformEditReason}
+-                                      onApplySingle={onApplyAssetTransform}
+-                                    />
+-                                  </>
+-                                )}
+                                 {isSelectedLightFixture && (
+                                   <section className="rounded-xl border border-amber-200 bg-amber-50/70 p-3 dark:border-amber-500/25 dark:bg-amber-500/5">
+                                     <div className="flex items-center justify-between gap-3">
+@@ -569,106 +559,7 @@
+                                     <p className="mt-2 text-[9px] leading-4 text-slate-500 dark:text-slate-400">The light is an editor preview. Matching 360/4K render illumination still requires renderer integration.</p>
+                                   </section>
+                                 )}
+-                                {/* Material Library */}
+-                                <div id="hci-surface-finish-section" className="scroll-mt-4">
+-                                  <div className="mb-3 flex items-center justify-between gap-2">
+-                                    <button type="button" onClick={() => setShowMaterialPicker((open) => !open)} aria-expanded={showMaterialPicker} className="flex min-w-0 items-start gap-2 rounded-lg text-left outline-none focus-visible:ring-2 focus-visible:ring-[#ff914d]/60">
+-                                      <div className="min-w-0"><h4 className="flex items-center gap-1.5 text-xs font-bold text-slate-800 dark:text-slate-100"><Palette className="h-3.5 w-3.5 text-[#ff914d]"/> Appearance <ChevronDown className={`ml-1 h-3.5 w-3.5 text-slate-400 transition-transform ${showMaterialPicker ? 'rotate-180' : ''}`} /></h4><p className="mt-1 text-[10px] leading-4 text-slate-500 dark:text-slate-400">Choose a color, fabric or texture for the selected surface.</p></div>
+-                                    </button>
+-                                    <span className="shrink-0 text-[9px] text-slate-400 dark:text-slate-500">Finish library</span>
+-                                  </div>
+-                                  {showMaterialPicker && (
+-                                  <div className="space-y-3">
+-                                  {!activeAsset && hasWallSelection && (
+-                                    <div className="mb-3 rounded-xl border border-indigo-200/80 bg-indigo-50/70 p-2.5 dark:border-indigo-500/20 dark:bg-indigo-500/5">
+-                                      <div className="flex items-center justify-between gap-3">
+-                                        <div>
+-                                          <p className="text-[9px] font-bold uppercase tracking-[0.14em] text-indigo-500 dark:text-indigo-300">Apply to wall side</p>
+-                                          <p className="mt-0.5 text-[8px] text-slate-500 dark:text-slate-400">Choose the side before picking a finish.</p>
+-                                        </div>
+-                                        <select
+-                                          value={wallSurfaceScope}
+-                                          onChange={(e) => onWallSurfaceScopeChange(e.target.value)}
+-                                          className="rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-[9px] font-bold text-slate-700 outline-none focus:border-indigo-400 dark:border-indigo-500/30 dark:bg-slate-900 dark:text-slate-200"
+-                                        >
+-                                          <option value="interior">Interior</option>
+-                                          <option value="exterior">Exterior</option>
+-                                          <option value="both">Both sides</option>
+-                                        </select>
+-                                      </div>
+-                                    </div>
+-                                  )}
+-                                  <div className="flex p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 mb-3">
+-                                    {['color','fabric','texture'].map(tab => (
+-                                      <button key={tab} type="button" onClick={() => { setMaterialMode(tab); setPaletteSearch(''); }} className={`flex-1 py-1.5 rounded-lg text-[9px] font-bold transition-colors ${materialMode === tab ? 'bg-white dark:bg-slate-700 text-slate-800 dark:text-white shadow-sm' : 'text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'}`}>{tab === 'color' ? 'Palette' : tab === 'fabric' ? 'Fabric' : 'Texture'}</button>
+-                                    ))}
+-                                  </div>
+-                                  {materialMode === 'color' && (
+-                                    <div className="bg-slate-50 dark:bg-slate-800/50 p-3 rounded-xl border border-slate-200 dark:border-slate-700/50 space-y-3">
+-                                      <div className="flex items-center gap-3">
+-                                        <label className="relative w-11 h-11 rounded-xl border border-slate-200 dark:border-slate-600 overflow-hidden shrink-0 cursor-pointer shadow-sm">
+-                                          <span className="absolute inset-0" style={{ backgroundColor: customColor || '#FFFFFF' }} />
+-                                          <input aria-label="Choose material color" type="color" value={customColor || '#FFFFFF'} onChange={(e) => handleCustomColorChange(e, wallSurfaceScope)} className="absolute inset-0 opacity-0 cursor-pointer" />
+-                                        </label>
+-                                        <div><div className="text-[9px] text-slate-400 uppercase tracking-wider">Current color</div><div className="font-mono text-xs text-slate-700 dark:text-slate-200 mt-1">{(customColor || '#FFFFFF').toUpperCase()}</div></div>
+-                                      </div>
+-                                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,0.8fr)]">
+-                                        <input value={paletteSearch} onChange={(event) => setPaletteSearch(event.target.value)} placeholder="Search shade, code or HEX…" aria-label="Search architectural color palette" className="min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[10px] text-slate-700 outline-none focus:border-indigo-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200" />
+-                                        <select value={paletteBrandFilter} onChange={(event) => setPaletteBrandFilter(event.target.value)} aria-label="Filter color palette by brand" className="min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[10px] text-slate-700 outline-none focus:border-indigo-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+-                                          <option value="all">All brands / palettes</option>
+-                                          {paletteBrands.map((brand) => <option key={brand} value={brand}>{brand}</option>)}
+-                                        </select>
+-                                      </div>
+-                                      <div className="max-h-72 overflow-y-auto pr-1">
+-                                        <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+-                                          {filteredPaletteColors.map((material) => (
+-                                            <button key={material.id} type="button" title={`${material.name} · ${material.brand || material.category || 'Color'} · ${material.collection || ''} · ${material.shadeCode || ''} · ${material.color}`} onClick={() => onApplyMaterial?.(material, wallSurfaceScope)} className={`flex min-w-0 items-center gap-2 rounded-lg border p-1.5 text-left transition-colors ${selectedMaterial?.kind === 'color' && selectedMaterial?.color?.toUpperCase() === material.color.toUpperCase() ? 'border-[#ff914d] bg-orange-50 ring-1 ring-[#ff914d]/20 dark:bg-orange-500/10' : 'border-slate-200 bg-white hover:border-slate-300 dark:border-slate-700 dark:bg-slate-900 dark:hover:border-slate-600'}`}>
+-                                              <span className="h-9 w-9 shrink-0 rounded-md border border-black/10 dark:border-white/10" style={{ backgroundColor: material.color }} />
+-                                              <span className="min-w-0 flex-1"><span className="block truncate text-[10px] font-bold text-slate-700 dark:text-slate-200">{material.name}</span><span className="block truncate text-[9px] text-slate-400">{[material.brand, material.collection, material.shadeCode].filter(Boolean).join(' · ') || material.category}</span><span className="block font-mono text-[9px] text-slate-500">{String(material.color || '#FFFFFF').toUpperCase()}</span></span>
+-                                            </button>
+-                                          ))}
+-                                        </div>
+-                                        {!filteredPaletteColors.length && <p className="px-2 py-3 text-center text-[10px] text-slate-400">No palette colors match this search.</p>}
+-                                      </div>
+-                                    </div>
+-                                  )}
+-                                  {materialMode !== 'color' && (
+-                                    <div>
+-                                      <input value={paletteSearch} onChange={(event) => setPaletteSearch(event.target.value)} placeholder={`Search ${materialMode === 'fabric' ? 'fabrics' : 'textures'}…`} aria-label={`Search ${materialMode} library`} className="mb-2 w-full rounded-lg border border-slate-200 bg-white px-2.5 py-2 text-[10px] text-slate-700 outline-none focus:border-indigo-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200" />
+-                                      <div className="max-h-64 overflow-y-auto overscroll-contain pr-1">
+-                                        <div className="grid grid-cols-2 gap-2">
+-                                          {filteredSurfaceMaterials.map((material) => (
+-                                            <button key={material.id} type="button" onClick={() => onApplyMaterial?.(material, wallSurfaceScope)} className={`group flex min-w-0 items-center gap-2 rounded-xl border p-2 text-left transition-all ${selectedMaterial?.kind === material.kind && (selectedMaterial?.id === material.id || selectedMaterial?.materialAssetId === material.materialAssetId || selectedMaterial?.slug === material.slug || selectedMaterial?.texture?.id === material.slug || selectedMaterial?.texture?.id === material.id) ? 'border-[#ff914d] bg-orange-50 dark:bg-orange-500/10 ring-1 ring-[#ff914d]/30' : 'border-slate-200/80 dark:border-slate-700/70 hover:border-slate-300 dark:hover:border-slate-600'}`}>
+-                                              <span className="h-9 w-9 shrink-0 overflow-hidden rounded-lg border border-black/10 bg-cover bg-center shadow-sm dark:border-white/10" style={{ backgroundColor: material.color || '#FFFFFF', backgroundImage: (material.textureSrc || material.texture?.src) ? `url(${material.textureSrc || material.texture.src})` : 'none' }} />
+-                                              <span className="min-w-0 flex-1"><span className="block truncate text-[9px] font-semibold text-slate-700 dark:text-slate-200">{material.name}</span><span className="mt-0.5 block truncate text-[8px] text-slate-400">{material.category || material.brand || 'Surface finish'}</span></span>
+-                                            </button>
+-                                          ))}
+-                                        </div>
+-                                      </div>
+-                                      {!filteredSurfaceMaterials.length && !materialLibraryLoading && (
+-                                        <div className="rounded-xl border border-dashed border-slate-300 px-3 py-4 text-center dark:border-slate-700">
+-                                          <p className="text-[10px] font-semibold text-slate-600 dark:text-slate-300">{materialLibraryError ? 'Material library unavailable' : paletteSearch.trim() ? 'No matching finishes' : `No ${materialMode === 'fabric' ? 'fabrics' : 'textures'} uploaded yet`}</p>
+-                                          <p className="mt-1 text-[9px] leading-4 text-slate-400">{materialLibraryError || (paletteSearch.trim() ? 'Try another search term.' : 'Open Admin → Surface Materials to upload and manage reusable finishes.')}</p>
+-                                        </div>
+-                                      )}
+-                                      {materialLibraryLoading && (
+-                                        <div className="mt-2 flex items-center justify-center gap-2 rounded-xl border border-slate-200 px-3 py-4 text-[10px] text-slate-400 dark:border-slate-700"><span className="h-3 w-3 animate-spin rounded-full border-2 border-slate-300 border-t-indigo-500" /> Loading surface materials…</div>
+-                                      )}
+-                                    </div>
+-                                  )}
+-                                  {onApplyMaterialToAllWalls && hasWallSelection && (selectedMaterial || materialMode === 'color') && (selectedMaterial || customColor) && (
+-                                    <div className="pt-3 mt-3 border-t border-slate-200 dark:border-slate-700/50">
+-                                      <button type="button" onClick={() => onApplyMaterialToAllWalls(selectedMaterial || materialLibrary.find(m => m.kind === 'color' && m.color.toUpperCase() === (customColor || '').toUpperCase()) || { kind:'color', color:customColor, rgb:[parseInt(customColor.slice(1,3),16)/255,parseInt(customColor.slice(3,5),16)/255,parseInt(customColor.slice(5,7),16)/255] }, wallSurfaceScope)} className="w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg border border-indigo-200 dark:border-indigo-500/25 bg-indigo-50 dark:bg-indigo-500/8 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/14 transition-colors">
+-                                        <span className="text-left"><span className="block text-[10px] font-bold">Apply finish to every wall</span><span className="block text-[9px] text-indigo-500/80 dark:text-indigo-300/70 mt-0.5">Use this color, fabric or texture across the walls</span></span>
+-                                        <span className="text-[9px] font-bold uppercase tracking-wider">Apply →</span>
+-                                      </button>
+-                                    </div>
+-                                  )}
+-                                  </div>
+-                                  )}
+-                                </div>
+-
+-                                {!isMultiSelection && !activeAsset && selectedObject && (
++                                {!isMultiSelection && !activeAsset && selectedObject && !['floor', 'wall', 'ceiling'].includes(selectionKind) && (
+                                   <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                                     <h4 className="mb-3 flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                                       <Move className="h-3.5 w-3.5"/> Native element offset
+@@ -709,7 +600,7 @@
+                                     </div>
+                                 )}
+ 
+-                                {!isInspecting && !activeAsset && selectedObject && bimDimensions && (
++                                {!isInspecting && !activeAsset && selectedObject && bimDimensions && selectionKind === 'wall' && (
+                                     <div className="pt-4 border-t border-slate-100 dark:border-slate-800">
+                                         <h4 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center gap-1.5">
+                                             <Ruler className="w-3.5 h-3.5"/> Size & dimensions
+--- a/src/components/StretchTooltipOverlay.jsx
++++ b/src/components/StretchTooltipOverlay.jsx
+@@ -1,106 +1,139 @@
+-import React from 'react';
+-import { Move, RotateCw, Scaling } from 'lucide-react';
++import React, { useEffect, useMemo, useRef, useState } from 'react';
++import { Grip, Move, RotateCw, Scaling, ShieldAlert, Sparkles, Magnet, ToggleLeft, ToggleRight, Paintbrush } from 'lucide-react';
+ 
+-const parseStretchLabel = (label) => {
+-  const valueMatch = String(label).match(/^(.+?):\s*(.+)$/);
+-  if (valueMatch && !String(label).startsWith('Drag')) {
++const parseStretchLabel = (label, status, message, kindHint) => {
++  const raw = String(label || '');
++  if (status === 'blocked') return { kind: 'move', title: 'Placement blocked', subtitle: message || raw || 'Choose another position', value: null };
++  if (status === 'snapped') return { kind: 'move', title: 'Smart snap', subtitle: message || raw || 'Object aligned', value: null };
++  if (kindHint === 'move' || /move/i.test(raw)) return { kind: 'move', title: 'Move object', subtitle: message || 'Drag to reposition', value: null };
++
++  const valueMatch = raw.match(/^(.+?):\s*(.+)$/);
++  if (valueMatch && !raw.startsWith('Drag')) {
+     const [, dimensions, value] = valueMatch;
+-    return {
+-      kind: 'resize',
+-      title: `Resizing ${dimensions}`,
+-      subtitle: 'Pull in or push out',
+-      value,
+-    };
++    return { kind: 'resize', title: `Resizing ${dimensions}`, subtitle: 'Pull in or push out', value };
+   }
+-
+-  if (/^Drag to resize/i.test(label)) {
+-    const dimensions = String(label).replace(/^Drag to resize\s*/i, '').trim() || 'size';
+-    return {
+-      kind: 'resize',
+-      title: `Resize ${dimensions}`,
+-      subtitle: 'Drag either end in or out',
+-      value: null,
+-    };
+-  }
+-
+-  if (/^Rotate/i.test(label) || /rotate/i.test(label)) {
+-    return {
+-      kind: 'rotate',
+-      title: 'Rotate',
+-      subtitle: 'Drag around the arc',
+-      value: label.replace(/^Rotate\s*[•:]?\s*/i, '') || null,
+-    };
+-  }
+-
+-  if (/move/i.test(label)) {
+-    return {
+-      kind: 'move',
+-      title: 'Move',
+-      subtitle: 'Drag to reposition',
+-      value: null,
+-    };
+-  }
+-
+-  return {
+-    kind: 'resize',
+-    title: 'Resize',
+-    subtitle: 'Drag the handle',
+-    value: label,
+-  };
++  if (/^Drag to resize/i.test(raw)) return { kind: 'resize', title: `Resize ${raw.replace(/^Drag to resize\s*/i, '').trim() || 'size'}`, subtitle: 'Drag either end in or out', value: null };
++  if (/rotate/i.test(raw)) return { kind: 'rotate', title: 'Rotate', subtitle: 'Drag around the arc', value: raw.replace(/^Rotate\s*[•:]?\s*/i, '') || null };
++  return { kind: 'resize', title: 'Resize', subtitle: 'Drag the handle', value: raw };
+ };
+ 
+ const CONFIG = {
+-  resize: {
+-    icon: Scaling,
+-    tone: 'text-amber-300 bg-amber-400/10 border-amber-300/20',
+-    accent: 'text-amber-200',
+-    chip: 'IN / OUT',
+-  },
+-  move: {
+-    icon: Move,
+-    tone: 'text-emerald-300 bg-emerald-400/10 border-emerald-300/20',
+-    accent: 'text-emerald-200',
+-    chip: 'X / Z plane',
+-  },
+-  rotate: {
+-    icon: RotateCw,
+-    tone: 'text-sky-300 bg-sky-400/10 border-sky-300/20',
+-    accent: 'text-sky-200',
+-    chip: 'drag arc',
+-  },
++  resize: { icon: Scaling, accent: 'text-amber-200', tone: 'text-amber-300 bg-amber-400/10 border-amber-300/20', chip: 'IN / OUT' },
++  move: { icon: Move, accent: 'text-emerald-200', tone: 'text-emerald-300 bg-emerald-400/10 border-emerald-300/20', chip: 'X / Z PLANE' },
++  rotate: { icon: RotateCw, accent: 'text-sky-200', tone: 'text-sky-300 bg-sky-400/10 border-sky-300/20', chip: 'DRAG ARC' },
+ };
+ 
+-export const StretchTooltipOverlay = ({ visible, label, rightOffset = 16 }) => {
++export const StretchTooltipOverlay = ({ visible, label, status = 'ready', message = '', kind = null, x = null, y = null, smartAssistEnabled = true, smartAssistAvailable = true, onToggleSmartAssist = null, onOpenAppearance = null }) => {
++  const [manualPosition, setManualPosition] = useState(null);
++  const dragRef = useRef(null);
++  const rootRef = useRef(null);
++
++  useEffect(() => {
++    if (!visible) setManualPosition(null);
++  }, [visible]);
++
++  useEffect(() => {
++    if (!visible) return undefined;
++    const onPointerMove = (event) => {
++      if (!dragRef.current) return;
++      const { startX, startY, left, top } = dragRef.current;
++      const nextLeft = left + event.clientX - startX;
++      const nextTop = top + event.clientY - startY;
++      const rect = rootRef.current?.getBoundingClientRect();
++      const width = rect?.width || 240;
++      const height = rect?.height || 90;
++      setManualPosition({
++        left: Math.max(8, Math.min(window.innerWidth - width - 8, nextLeft)),
++        top: Math.max(8, Math.min(window.innerHeight - height - 8, nextTop)),
++      });
++    };
++    const onPointerUp = () => { dragRef.current = null; };
++    window.addEventListener('pointermove', onPointerMove);
++    window.addEventListener('pointerup', onPointerUp);
++    return () => {
++      window.removeEventListener('pointermove', onPointerMove);
++      window.removeEventListener('pointerup', onPointerUp);
++    };
++  }, [visible]);
++
++  const parsed = useMemo(() => parseStretchLabel(label, status, message, kind), [label, status, message, kind]);
+   if (!visible || !label) return null;
+ 
+-  const parsed = parseStretchLabel(label);
+   const config = CONFIG[parsed.kind] || CONFIG.resize;
+-  const Icon = config.icon;
++  const isMove = parsed.kind === 'move' || kind === 'move';
++  const Icon = status === 'blocked' ? ShieldAlert : status === 'snapped' ? Magnet : status === 'ready' ? Sparkles : config.icon;
++  const viewportWidth = typeof window !== 'undefined' ? window.innerWidth : 1280;
++  const viewportHeight = typeof window !== 'undefined' ? window.innerHeight : 800;
++  const fallbackLeft = typeof x === 'number' ? x + 18 : Math.max(12, viewportWidth - 270);
++  const fallbackTop = typeof y === 'number' ? y + 18 : 86;
++  const style = manualPosition
++    ? { left: `${manualPosition.left}px`, top: `${manualPosition.top}px` }
++    : {
++      left: `${Math.max(8, Math.min(viewportWidth - 270, fallbackLeft))}px`,
++      top: `${Math.max(8, Math.min(viewportHeight - 150, fallbackTop))}px`,
++    };
++
++  const beginDrag = (event) => {
++    if (event.button !== 0) return;
++    const rect = rootRef.current?.getBoundingClientRect();
++    if (!rect) return;
++    dragRef.current = { startX: event.clientX, startY: event.clientY, left: rect.left, top: rect.top };
++    event.preventDefault();
++    event.stopPropagation();
++  };
++
++  const tone = status === 'blocked'
++    ? 'border-rose-400/35 bg-rose-500/10 text-rose-200'
++    : status === 'snapped'
++      ? 'border-emerald-400/35 bg-emerald-500/10 text-emerald-200'
++      : 'border-white/10 bg-white/[0.04] text-slate-300';
+ 
+   return (
+     <div
+-      className="fixed pointer-events-none z-[50] min-w-[190px] max-w-[min(280px,calc(100vw-32px))] rounded-2xl border border-white/10 bg-slate-950/95 px-3 py-2.5 text-white shadow-[0_14px_40px_rgba(0,0,0,0.48)] backdrop-blur-xl transition-all duration-75 animate-in fade-in zoom-in-95"
+-      style={{ right: `${Math.max(12, Number(rightOffset) || 16)}px`, top: '82px' }}
++      ref={rootRef}
++      className="fixed z-[150] w-[min(260px,calc(100vw-24px))] overflow-hidden rounded-2xl border border-white/10 bg-slate-950/95 text-white shadow-[0_16px_48px_rgba(0,0,0,0.5)] backdrop-blur-xl pointer-events-auto"
++      style={style}
++      role="group"
++      aria-label="Transform context controls"
++      onPointerDown={(event) => event.stopPropagation()}
+     >
+-      <div className="flex items-start gap-2.5">
+-        <div className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${config.tone}`}>
+-          <Icon className="h-4 w-4" strokeWidth={2.2} />
+-        </div>
++      <div className="flex cursor-grab items-center justify-between gap-2 border-b border-white/10 bg-white/[0.035] px-3 py-1.5 active:cursor-grabbing" onPointerDown={beginDrag} title="Drag to reposition this helper">
++        <span className="inline-flex items-center gap-1.5 text-[8px] font-bold uppercase tracking-[0.14em] text-slate-400"><Grip className="h-3 w-3" /> Drag to reposition</span>
++        <span className={`rounded-md border px-1.5 py-0.5 text-[7px] font-bold uppercase tracking-wider ${tone}`}>{status === 'snapped' ? 'Snapped' : status === 'blocked' ? 'Blocked' : status === 'free' ? 'Free move' : config.chip}</span>
++      </div>
++      <div className="flex items-start gap-2.5 px-3 py-2.5">
++        <div className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border ${config.tone}`}><Icon className="h-4 w-4" strokeWidth={2.2} /></div>
+         <div className="min-w-0 flex-1">
+-          <div className="flex items-center gap-2">
+-            <span className="truncate text-[11px] font-semibold tracking-wide text-slate-100">{parsed.title}</span>
+-            <span className="shrink-0 rounded-full border border-white/10 bg-white/[0.04] px-1.5 py-0.5 text-[8px] font-semibold uppercase tracking-wider text-slate-500">
+-              {config.chip}
+-            </span>
+-          </div>
+-          <div className="mt-0.5 text-[9px] text-slate-400">{parsed.subtitle}</div>
+-          {parsed.value && (
+-            <div className={`mt-1.5 font-mono text-[10px] font-semibold ${config.accent}`}>
+-              {parsed.value}
+-            </div>
+-          )}
++          <div className="truncate text-[11px] font-semibold tracking-wide text-slate-100">{parsed.title}</div>
++          <div className="mt-0.5 break-words text-[9px] leading-4 text-slate-400">{parsed.subtitle}</div>
++          {parsed.value && <div className={`mt-1.5 font-mono text-[10px] font-semibold ${config.accent}`}>{parsed.value}</div>}
+         </div>
+       </div>
++      {isMove && (
++        <div className="flex items-center gap-2 border-t border-white/10 px-2.5 py-2">
++          <button
++            type="button"
++            onPointerDown={(event) => event.stopPropagation()}
++            onClick={onToggleSmartAssist}
++            disabled={!smartAssistAvailable}
++            className={`inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border px-2 py-1.5 text-[9px] font-bold transition ${smartAssistEnabled ? 'border-emerald-400/30 bg-emerald-400/10 text-emerald-200 hover:bg-emerald-400/15' : 'border-white/10 bg-white/[0.04] text-slate-300 hover:bg-white/[0.08]'} disabled:cursor-not-allowed disabled:opacity-40`}
++            aria-pressed={smartAssistEnabled}
++            title={!smartAssistAvailable ? 'Smart Assist requires a movable item with valid 3D bounds' : smartAssistEnabled ? 'Turn Smart Assist off' : 'Turn Smart Assist on'}
++          >
++            {smartAssistEnabled ? <ToggleRight className="h-3.5 w-3.5" /> : <ToggleLeft className="h-3.5 w-3.5" />}
++            Smart Assist {smartAssistEnabled ? 'On' : 'Off'}
++          </button>
++          <button
++            type="button"
++            onPointerDown={(event) => event.stopPropagation()}
++            onClick={onOpenAppearance}
++            className="inline-flex shrink-0 items-center justify-center gap-1 rounded-lg border border-white/10 bg-white/[0.04] px-2.5 py-1.5 text-[9px] font-bold text-slate-300 transition hover:bg-white/[0.08] hover:text-white"
++            title="Open material catalogue"
++          >
++            <Paintbrush className="h-3.5 w-3.5" /> Finish
++          </button>
++        </div>
++      )}
+     </div>
+   );
+ };
+--- a/src/engine/assets/selectionContext.mjs
++++ b/src/engine/assets/selectionContext.mjs
+@@ -0,0 +1,42 @@
++const valueText = (...values) => values.map((value) => String(value || '').toLowerCase()).join(' ');
++
++export const classifyEditorSelection = ({ selectedObject = null, activeAsset = null, furnitureItem = null } = {}) => {
++  if (activeAsset || furnitureItem) {
++    const source = valueText(
++      activeAsset?._assetMeta?.nativeSourceType,
++      activeAsset?._assetMeta?.nativeSourceClass,
++      activeAsset?._assetMeta?.assetType,
++      furnitureItem?.assetCategory,
++      furnitureItem?.category,
++      furnitureItem?.type,
++      furnitureItem?.name,
++      activeAsset?.id,
++    );
++    if (/light|lamp|fixture|sconce/.test(source)) return 'light';
++    if (/door/.test(source)) return 'door';
++    if (/window/.test(source)) return 'window';
++    if (/ceiling/.test(source)) return 'ceiling';
++    return 'furniture';
++  }
++
++  const source = valueText(selectedObject?.type, selectedObject?.name, selectedObject?.category);
++  if (/ceiling/.test(source)) return 'ceiling';
++  if (/ifcslab|floor|slab|covering/.test(source)) return 'floor';
++  if (/ifcwall|curtainwall|wall/.test(source)) return 'wall';
++  if (/ifcdoor|door/.test(source)) return 'door';
++  if (/ifcwindow|window/.test(source)) return 'window';
++  if (/light|lamp|fixture/.test(source)) return 'light';
++  return selectedObject ? 'structure' : 'none';
++};
++
++export const getSelectionContextCopy = (kind) => ({
++  furniture: { label: 'Furniture', description: 'Move, rotate, resize and customise this item.' },
++  floor: { label: 'Floor / slab', description: 'Choose a floor finish and inspect the surface.' },
++  wall: { label: 'Wall', description: 'Choose a wall finish and select which face to update.' },
++  door: { label: 'Door', description: 'Inspect the opening, finish and placement constraints.' },
++  window: { label: 'Window', description: 'Inspect the opening, frame finish and placement constraints.' },
++  ceiling: { label: 'Ceiling', description: 'Edit ceiling appearance and visibility.' },
++  light: { label: 'Lighting', description: 'Adjust fixture power, brightness and appearance.' },
++  structure: { label: 'Building element', description: 'Inspect this native IFC element and its properties.' },
++  none: { label: 'No selection', description: 'Select an element to see relevant actions.' },
++}[kind] || { label: 'Building element', description: 'Inspect this element.' });
+--- a/src/engine/assets/selectionContext.test.mjs
++++ b/src/engine/assets/selectionContext.test.mjs
+@@ -0,0 +1,25 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { classifyEditorSelection, getSelectionContextCopy } from './selectionContext.mjs';
++
++test('classifies IFC floor/slab before generic building elements', () => {
++  assert.equal(classifyEditorSelection({ selectedObject: { type: 'IfcSlab', name: 'Ground Floor' } }), 'floor');
++});
++
++test('classifies walls, doors, windows and ceilings contextually', () => {
++  assert.equal(classifyEditorSelection({ selectedObject: { type: 'IfcWallStandardCase' } }), 'wall');
++  assert.equal(classifyEditorSelection({ selectedObject: { type: 'IfcDoor' } }), 'door');
++  assert.equal(classifyEditorSelection({ selectedObject: { type: 'IfcWindow' } }), 'window');
++  assert.equal(classifyEditorSelection({ selectedObject: { type: 'IfcCovering', name: 'Ceiling finish' } }), 'ceiling');
++});
++
++test('catalogue assets classify from asset metadata and user-facing item names', () => {
++  assert.equal(classifyEditorSelection({ activeAsset: { _assetMeta: { assetType: 'Furniture' } }, furnitureItem: { name: 'Fur Sofa' } }), 'furniture');
++  assert.equal(classifyEditorSelection({ furnitureItem: { category: 'Lighting', name: 'Pendant lamp' } }), 'light');
++  assert.equal(classifyEditorSelection({ furnitureItem: { type: 'door', name: 'Flush Door' } }), 'door');
++});
++
++test('returns useful contextual copy for the compact inspector', () => {
++  assert.match(getSelectionContextCopy('floor').description, /floor finish/i);
++  assert.match(getSelectionContextCopy('furniture').description, /move, rotate, resize/i);
++});
+--- a/src/engine/assets/smartObjectEditing.mjs
++++ b/src/engine/assets/smartObjectEditing.mjs
+@@ -1,6 +1,7 @@
+ const EPSILON = 1e-8;
+ 
+ export const DEFAULT_SMART_OBJECT_SETTINGS = Object.freeze({
++  enabled: true,
+   gridSnap: true,
+   gridSize: 0.05,
+   wallSnap: true,
+@@ -30,6 +31,7 @@
+     ? Number(source.rotationStep)
+     : DEFAULT_SMART_OBJECT_SETTINGS.rotationStep;
+   return {
++    enabled: source.enabled !== false,
+     gridSnap: source.gridSnap !== false,
+     gridSize,
+     wallSnap: source.wallSnap !== false,
+@@ -246,8 +248,8 @@
+   const originalPosition = vector3(startPosition);
+   let nextPosition = vector3(position, originalPosition);
+   const startBounds = validAabb(startAabb) ? aabbArray(startAabb) : null;
+-  if (!startBounds) {
+-    return { position: nextPosition, rotationY: finite(startRotationY), blocked: false, snapped: false, snapTypes: [], aabb: null };
++  if (!startBounds || !safeSettings.enabled) {
++    return { position: nextPosition, rotationY: finite(startRotationY), blocked: false, snapped: false, snapTypes: [], aabb: startBounds };
+   }
+ 
+   const snapTypes = [];
+--- a/src/engine/assets/smartObjectEditing.test.mjs
++++ b/src/engine/assets/smartObjectEditing.test.mjs
+@@ -215,3 +215,21 @@
+   assert.ok(Math.abs(result.rotationY) < 0.01 || Math.abs(result.rotationY - 180) < 0.01);
+   assert.ok(Math.abs(result.aabb[2] - 0.012) < 1e-6);
+ });
++
++test('Smart Assist defaults to enabled and can be explicitly disabled', () => {
++  assert.equal(normalizeSmartObjectSettings({}).enabled, true);
++  assert.equal(normalizeSmartObjectSettings({ enabled: false }).enabled, false);
++});
++
++
++test('disabled Smart Assist preserves the requested transform without snapping or blocking', () => {
++  const result = resolveSmartObjectPlacement({
++    ...base,
++    position: [2.123, 0, 0.62],
++    settings: { ...DEFAULT_SMART_OBJECT_SETTINGS, enabled: false, gridSnap: true, wallSnap: true, preventOverlap: true, keepInsideRoom: true },
++  });
++  assert.equal(normalizeSmartObjectSettings({ enabled: false }).enabled, false);
++  assert.deepEqual(result.position, [2.123, 0, 0.62]);
++  assert.equal(result.snapped, false);
++  assert.equal(result.blocked, false);
++});
+--- a/src/engine/useBIMEngine.js
++++ b/src/engine/useBIMEngine.js
+@@ -199,11 +199,30 @@
+   }, [objectEditSettings]);
+ 
+   const updateObjectEditSettings = (patch) => {
+-    setObjectEditSettings((previous) => {
+-      const next = normalizeSmartObjectSettings({ ...previous, ...(patch || {}) });
+-      objectEditSettingsRef.current = next;
+-      return next;
+-    });
++    const next = normalizeSmartObjectSettings({ ...objectEditSettingsRef.current, ...(patch || {}) });
++    objectEditSettingsRef.current = next;
++    setObjectEditSettings(next);
++
++    // The pointer palette can toggle Smart Assist while a move gesture is in
++    // progress. Update the active drag snapshot as well as React state so the
++    // next pointer frame immediately follows the new setting.
++    const activeDrag = stretchDragRef.current;
++    if (activeDrag?.type === 'move') {
++      activeDrag.smartSettings = next;
++      activeDrag.smartPlacementEnabled = next.enabled !== false && !activeDrag.hasStructuralHost && Boolean(activeDrag.startAabb);
++      activeDrag.smartPlacementUnavailableReason = next.enabled === false
++        ? 'Smart Assist is off · free movement'
++        : activeDrag.hasStructuralHost
++          ? 'This object is attached to a structural host; use its dedicated host controls.'
++          : !activeDrag.startAabb
++            ? '3D bounds are not available yet; movement remains free.'
++            : 'Smart Assist is ready · drag near a wall or another object to preview snapping and collision checks.';
++      setActiveStretchData((current) => current?.kind === 'move' ? {
++        ...current,
++        status: activeDrag.smartPlacementEnabled ? 'ready' : 'free',
++        message: activeDrag.smartPlacementUnavailableReason,
++      } : current);
++    }
+   };
+ 
+   const publishObjectEditFeedback = (nextFeedback) => {
+@@ -2050,9 +2069,10 @@
+           : [0, 0, 0]
+       ));
+ 
+-      const startAabb = targetObj.aabb && targetObj.aabb.length >= 6
++      const startAabbCandidate = (Array.isArray(targetObj.aabb) || ArrayBuffer.isView(targetObj.aabb)) && targetObj.aabb.length >= 6
+         ? Array.from(targetObj.aabb, Number).slice(0, 6)
+         : null;
++      const startAabb = startAabbCandidate?.every(Number.isFinite) ? startAabbCandidate : null;
+       const furnitureState = Array.isArray(projectStateRef.current?.furniture)
+         ? projectStateRef.current.furniture
+         : [];
+@@ -2085,6 +2105,14 @@
+       const hasStructuralHost = Boolean(
+         assetMeta.windowHostWallId || assetMeta.doorHostWallId || assetMeta.wallHostWallId || assetMeta.wallPlacementKind
+       );
++      const smartPlacementEnabled = moveSmartSettings.enabled !== false && !hasStructuralHost && Boolean(startAabb);
++      const smartPlacementUnavailableReason = moveSmartSettings.enabled === false
++        ? 'Smart Assist is off · free movement'
++        : hasStructuralHost
++          ? 'This object is attached to a structural host; use its dedicated host controls.'
++          : !startAabb
++            ? '3D bounds are not available yet; movement remains free.'
++            : 'Smart Assist is ready · drag near a wall or another object to preview snapping and collision checks.';
+ 
+       e.stopPropagation();
+       e.preventDefault();
+@@ -2104,7 +2132,9 @@
+         room: selectedRoomRef.current,
+         obstacles: obstacleAabbs,
+         smartSettings: moveSmartSettings,
+-        smartPlacementEnabled: !hasStructuralHost && Boolean(startAabb),
++        smartPlacementEnabled,
++        smartPlacementUnavailableReason,
++        hasStructuralHost,
+         startMatrix: isIFCMove && targetObj.matrix?.length === 16
+           ? Array.from(targetObj.matrix, Number)
+           : null,
+@@ -2119,7 +2149,7 @@
+       isStretchingRef.current = true;
+       setIsStretching(true);
+       canvas.style.cursor = 'grabbing';
+-      setActiveStretchData({ label: 'Move • drag to reposition', x: e.clientX, y: e.clientY });
++      setActiveStretchData({ label: 'Move • drag to reposition', kind: 'move', status: smartPlacementEnabled ? 'ready' : 'free', message: smartPlacementUnavailableReason, smartAssistAvailable: Boolean(startAabb) && !hasStructuralHost, x: e.clientX, y: e.clientY });
+       return true;
+     };
+ 
+@@ -2374,7 +2404,7 @@
+           if (placement.blocked) {
+             dragData.lastBlockedFeedback = placementFeedback;
+             publishObjectEditFeedback(placementFeedback);
+-            setActiveStretchData({ label: placementFeedback.message, x: e.clientX, y: e.clientY });
++            setActiveStretchData({ label: placementFeedback.message, kind: 'move', status: 'blocked', message: placementFeedback.message, x: e.clientX, y: e.clientY });
+             return;
+           }
+           resolvedPosition = placement.position;
+@@ -2430,7 +2460,7 @@
+ 
+         if (dragData.smartPlacementEnabled) publishObjectEditFeedback(placementFeedback);
+         const moveLabel = dragData.axisLock ? `Move · ${dragData.axisLock.toUpperCase()} axis locked` : (placementFeedback.message === 'Free placement' ? 'Move' : placementFeedback.message);
+-        setActiveStretchData({ label: moveLabel, x: e.clientX, y: e.clientY });
++        setActiveStretchData({ label: moveLabel, kind: 'move', status: dragData.smartPlacementEnabled ? placementFeedback.status : 'free', message: dragData.smartPlacementEnabled ? placementFeedback.message : dragData.smartPlacementUnavailableReason, smartAssistAvailable: Boolean(dragData.startAabb) && !dragData.hasStructuralHost, x: e.clientX, y: e.clientY });
+         return;
+       }
+ 
+@@ -2788,7 +2818,21 @@
+           setActiveStretchData({ label: 'Drag to rotate', x: e.clientX, y: e.clientY });
+         } else if (meta.type === 'move') {
+           canvas.style.cursor = 'grab';
+-          setActiveStretchData({ label: 'Move • drag to reposition', x: e.clientX, y: e.clientY });
++          const hoverTargetId = String(meta.targetId || selectedAssetIdRef.current || selectedAssetId || '');
++          const hoverModel = hoverTargetId ? viewer.scene.models?.[hoverTargetId] : null;
++          const hoverMeta = hoverModel?._assetMeta || {};
++          const hoverAabbReady = (Array.isArray(hoverModel?.aabb) || ArrayBuffer.isView(hoverModel?.aabb)) && hoverModel.aabb.length >= 6;
++          const hoverHasStructuralHost = Boolean(hoverMeta.windowHostWallId || hoverMeta.doorHostWallId || hoverMeta.wallHostWallId || hoverMeta.wallPlacementKind);
++          const hoverSettings = normalizeSmartObjectSettings(objectEditSettingsRef.current);
++          const hoverSmartEnabled = hoverSettings.enabled !== false && Boolean(hoverAabbReady) && !hoverHasStructuralHost;
++          const hoverSmartMessage = hoverSettings.enabled === false
++            ? 'Smart Assist is off · free movement'
++            : hoverHasStructuralHost
++              ? 'This item is attached to a structural host; use its dedicated controls.'
++              : !hoverAabbReady
++                ? '3D bounds are not ready; movement is available without assisted placement.'
++                : 'Smart Assist ready · drag near a wall or another item to preview snapping and collision checks.';
++          setActiveStretchData({ label: 'Move • drag to reposition', kind: 'move', status: hoverSmartEnabled ? 'ready' : 'free', message: hoverSmartMessage, smartAssistAvailable: Boolean(hoverAabbReady) && !hoverHasStructuralHost, x: e.clientX, y: e.clientY });
+         } else {
+           canvas.style.cursor = cursorForAxes(meta.axes);
+           const axisLabel = (axis) => axis === 0 ? 'Width' : axis === 1 ? 'Height' : 'Depth';

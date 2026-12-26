@@ -1,8 +1,9 @@
 import { useMemo, useState } from 'react';
-import { PanelLeftClose, Loader2, Layout, Orbit, ExternalLink, Box, Pencil, Trash2, X, AlertTriangle, FolderOpen, Layers, PackagePlus, PanelsTopLeft, Sparkles, ArrowRight, Eye, EyeOff, Layers3 } from 'lucide-react';
+import { PanelLeftClose, Loader2, Layout, Orbit, ExternalLink, Box, Pencil, Trash2, X, AlertTriangle, FolderOpen, Layers, PackagePlus, PanelsTopLeft, Sparkles, ArrowRight, Eye, EyeOff, Layers3, Palette } from 'lucide-react';
 import { LayoutMetadataForm } from './LayoutMetadataForm';
 import { CatalogTree } from './CatalogTree'; //[cite: 1]
 import { getCeilingLightingCatalog } from '../utils/ceilingLightingCatalog';
+import { MaterialCataloguePanel } from './MaterialCataloguePanel';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 const resolveBackendUrl = (value) => {
@@ -25,6 +26,10 @@ export const LeftPanel = ({
   hasDesignedCeilings = false, areDesignedCeilingsHidden = false, onToggleDesignedCeilings = null,
   designedCeilingCount = 0, detectedAreaCount = 0,
   catalogSearchTerm = '', onCatalogSearchTermChange = () => {}, activeRoomLabel = '',
+  materialLibrary = [], materialLibraryLoading = false, materialLibraryError = '', selectedMaterial = null,
+  materialSelectionLabel = 'Selected element', hasMaterialSelection = false, hasWallSelection = false,
+  wallSurfaceScope = 'both', onWallSurfaceScopeChange = () => {}, onApplyMaterial = null,
+  onApplyMaterialToAllWalls = null, currentColor = '#FFFFFF', onApplyCustomColor = null, materialCatalogContext = 'general',
 }) => {
   const [internalLeftTab, setInternalLeftTab] = useState('explorer');
   const leftTab = activeTab ?? internalLeftTab;
@@ -148,7 +153,7 @@ export const LeftPanel = ({
   );
 
   return (
-    <div className={`flex h-full flex-col border-r border-slate-200 bg-white transition-all duration-300 dark:border-slate-800 dark:bg-slate-900 ${isOpen ? 'w-80' : 'w-0 overflow-hidden border-none'}`}>
+    <div className={`flex h-full flex-col border-r border-slate-200 bg-white transition-all duration-300 dark:border-slate-800 dark:bg-slate-900 ${isOpen ? 'w-[300px]' : 'w-0 overflow-hidden border-none'}`}>
       <div className="flex shrink-0 items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-5 py-4 dark:border-slate-800 dark:bg-slate-900/50">
         <div className="flex min-w-0 items-center gap-3">
           <img src="/hci-logo.svg" alt="High Creation Interiors" className="hci-logo-badge hci-logo-badge--compact" />
@@ -170,10 +175,11 @@ export const LeftPanel = ({
         <button onClick={onClose} className="shrink-0 rounded p-1.5 text-slate-400 transition-colors hover:text-indigo-600 dark:hover:text-indigo-400" title="Close Panel"><PanelLeftClose className="h-4 w-4" /></button>
       </div>
 
-      <div className="grid shrink-0 grid-cols-3 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900" role="tablist" aria-label="Project tools">
+      <div className="grid shrink-0 grid-cols-4 border-b border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900" role="tablist" aria-label="Project tools">
         {[
           ['explorer', 'Model', Layers, 'Browse walls, doors and building elements'],
-          ['assets', 'Add items', PackagePlus, 'Browse furniture and building items'],
+          ['assets', 'Items', PackagePlus, 'Browse furniture and building items'],
+          ['materials', 'Materials', Palette, 'Browse colours, fabrics and textures'],
           ['templates', 'Designs', PanelsTopLeft, 'Open saved designs and starter layouts'],
         ].map(([id, label, Icon, description]) => (
           <button
@@ -183,7 +189,7 @@ export const LeftPanel = ({
             aria-selected={leftTab === id}
             title={description}
             onClick={() => { setLeftTab(id); if (id !== 'templates') resetLayoutNavigation(); }}
-            className={`group relative flex min-w-0 items-center justify-center gap-1.5 px-1.5 py-3 text-[11px] font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#ff914d] ${leftTab === id ? 'bg-orange-50/80 text-slate-900 dark:bg-orange-500/10 dark:text-white' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-white'}`}
+            className={`group relative flex min-w-0 flex-col items-center justify-center gap-1 px-1 py-2.5 text-[9px] font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#ff914d] ${leftTab === id ? 'bg-orange-50/80 text-slate-900 dark:bg-orange-500/10 dark:text-white' : 'text-slate-500 hover:bg-slate-50 hover:text-slate-800 dark:text-slate-400 dark:hover:bg-slate-800/70 dark:hover:text-white'}`}
           >
             {leftTab === id && <span className="absolute inset-x-3 bottom-0 h-[2px] rounded-full bg-[#ff914d]" />}
             <Icon className={`h-4 w-4 shrink-0 ${leftTab === id ? 'text-[#ff914d]' : 'text-slate-400 group-hover:text-slate-600 dark:group-hover:text-slate-300'}`} />
@@ -268,6 +274,25 @@ export const LeftPanel = ({
           searchQuery={catalogSearchTerm}
           onSearchQueryChange={onCatalogSearchTermChange}
           activeRoomLabel={activeRoomLabel}
+        />
+      </div>
+
+      <div className={`min-h-0 flex-1 overflow-hidden ${leftTab === 'materials' ? 'block' : 'hidden'}`}>
+        <MaterialCataloguePanel
+          materials={materialLibrary}
+          loading={materialLibraryLoading}
+          error={materialLibraryError}
+          selectedMaterial={selectedMaterial}
+          selectionLabel={materialSelectionLabel}
+          hasSelection={hasMaterialSelection}
+          hasWallSelection={hasWallSelection}
+          wallSurfaceScope={wallSurfaceScope}
+          onWallSurfaceScopeChange={onWallSurfaceScopeChange}
+          onApplyMaterial={onApplyMaterial}
+          onApplyToAllWalls={onApplyMaterialToAllWalls}
+          currentColor={currentColor}
+          onApplyCustomColor={onApplyCustomColor}
+          catalogContext={materialCatalogContext}
         />
       </div>
 

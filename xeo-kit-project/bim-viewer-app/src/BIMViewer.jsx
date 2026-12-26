@@ -7,6 +7,7 @@ import { RightPanel } from './components/RightPanel';
 import { CeilingDesignerModal } from './components/CeilingDesignerModal';
 import { CeilingPlanModal } from './components/CeilingPlanModal';
 import { RoomBrowserPanel } from './components/RoomBrowserPanel';
+import { RoomWorkspaceNavigator } from './components/RoomWorkspaceNavigator';
 import { ParametricFloorPlanEditor } from './components/ParametricFloorPlanEditor';
 import { getCeilingLightingCatalog } from './utils/ceilingLightingCatalog';
 import { BottomDock } from './components/BottomDock';
@@ -32,8 +33,12 @@ import { isRoomDiagnosticHelper } from './engine/RoomVisibilityController.js';
 import { getEditorChromeInsets } from './components/editorChromeLayout.mjs';
 import { getGLBPlacementTarget, getGLBRotation, getGLBScale, isGLBModel } from './engine/assets/GLBAssetTransform.js';
 import { buildBatchAlignment, buildBatchDistribution, buildBatchRotationY, buildBatchTranslation, buildBatchUniformScale } from './engine/assets/batchTransformOperations.mjs';
+import { resolveSmartObjectPlacement, resolveFurnitureAlignment, createOrientedBox, buildManualWallAlignmentSettings } from './engine/assets/smartObjectEditing.mjs';
+import { resolveAssetRoomContext, supportsWallAlignment, getWallAlignmentLabel } from './engine/assets/assetRoomContext.mjs';
+import { normalizeFloorTileSettings, withFloorTileSettings } from './engine/floorTileMaterial.mjs';
 import { createSketchDocumentFromDetectedRooms, normalizeSketchDocument } from './utils/sketchDocument.mjs';
 import { buildRoomNavigationModel } from './utils/roomNavigationModel.mjs';
+import { resolveRoomNavigatorData } from './engine/roomNavigatorData.mjs';
 
 const doorIntrinsicBoundsCache = new Map();
 
@@ -204,6 +209,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   const windowInsertionInFlightRef = useRef(false);
   const [isLeftPanelOpen, setIsLeftPanelOpen] = useState(true);
   const [isRightPanelOpen, setIsRightPanelOpen] = useState(true);
+  const roomWorkspacePanelLayoutRef = useRef(null);
   const [leftTab, setLeftTab] = useState('explorer');
   const [catalogSearchTerm, setCatalogSearchTerm] = useState('');
   const [isMaxView, setIsMaxView] = useState(false);
@@ -211,11 +217,27 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     leftPanelOpen: isLeftPanelOpen,
     rightPanelOpen: isRightPanelOpen,
     maxView: isMaxView,
-    leftPanelWidth: 320,
-    rightPanelWidth: 340,
+    leftPanelWidth: 300,
+    rightPanelWidth: 320,
     gutter: 16,
   }), [isLeftPanelOpen, isRightPanelOpen, isMaxView]);
   const [rightTab, setRightTab] = useState('properties');
+  const isRoomWorkspaceFocusLayout = !isLeftPanelOpen && !isRightPanelOpen;
+  const toggleRoomWorkspaceFocusLayout = useCallback(() => {
+    if (isLeftPanelOpen || isRightPanelOpen) {
+      roomWorkspacePanelLayoutRef.current = {
+        left: isLeftPanelOpen,
+        right: isRightPanelOpen,
+      };
+      setIsLeftPanelOpen(false);
+      setIsRightPanelOpen(false);
+      return;
+    }
+    const previous = roomWorkspacePanelLayoutRef.current || { left: true, right: true };
+    setIsLeftPanelOpen(previous.left !== false);
+    setIsRightPanelOpen(previous.right !== false);
+    roomWorkspacePanelLayoutRef.current = null;
+  }, [isLeftPanelOpen, isRightPanelOpen]);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showRenderStudio, setShowRenderStudio] = useState(false);
   const [showReplaceAssetModal, setShowReplaceAssetModal] = useState(false);
@@ -229,10 +251,11 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   const [lastClickPos, setLastClickPos] = useState({ x: 0, y: 0 });
   const [cameraProjection, setCameraProjection] = useState('perspective');
   const [showRoomBrowser, setShowRoomBrowser] = useState(false);
+  const [isRoomNavigatorVisible, setIsRoomNavigatorVisible] = useState(true);
   const [showSketchEditor, setShowSketchEditor] = useState(false);
   const [activeRoomContext, setActiveRoomContext] = useState(null);
   const [isRoomFocusEditing, setIsRoomFocusEditing] = useState(false);
-  const [roomVisibilityMode, setRoomVisibilityMode] = useState('room-only');
+  const [roomVisibilityMode, setRoomVisibilityMode] = useState('room-cutaway');
   const [roomCameraMode, setRoomCameraMode] = useState('free');
   const activeRoomContextRef = useRef(null);
   const attachActiveRoomMetadata = (asset, position) => {
@@ -254,6 +277,8 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   }, [file, jobId]);
   const [savedCameraViews, setSavedCameraViews] = useState([]);
   const [wallSurfaceScope, setWallSurfaceScope] = useState('both');
+  const [materialCatalogContext, setMaterialCatalogContext] = useState('general');
+  const [floorTileSettings, setFloorTileSettings] = useState({ repeat: [2, 2], uvRotation: 0 });
 
   // Add the useCatalog hook call[cite: 1]
   const { tree: catalogTree, loading: catalogLoading, error: catalogError } = useCatalog();
@@ -274,7 +299,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     projectState, projectStateRef, projectStateHydratedRef, saveStatus, lastSavedTime,
     availableAssets, availableLayouts, layoutsLoading, layoutsError, homeTemplates,
     savedLayouts, savedLayoutsLoading, savedLayoutsError, saveRenderedLayout, updateSavedLayout, updateSavedLayoutSnapshot, deleteSavedLayout,
-    toastMessage, customColor, applyMaterial, applyMaterialToAllWalls, applyMaterialDefinition, applyMaterialDefinitionToAllWalls, updateAsset, setFurnitureGroup,
+    toastMessage, customColor, applyMaterial, applyMaterialToAllWalls, applyMaterialDefinition, applyMaterialDefinitionToAllWalls, updateAsset, adjustWallArtPlacement, setFurnitureGroup,
     deleteAsset, replaceAsset, spawnAsset, applyTemplate, setCustomColor, adoptIsolatedAsset,
     updateStructuralEdit, setAssetLightEnabled, setAssetLightIntensity, setRoomCeilingDesigns, setCeilingHiddenEntityIds,
     transformFurnitureForCalibration, repairLegacyCalibrationState, setToastMessage,
@@ -375,6 +400,12 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     levels: roomAnalysisState.levels,
     roomProperties: projectState.roomProperties || {},
   }), [roomAnalysisState.rooms, roomAnalysisState.levels, projectState.sketchDocument, projectState.roomProperties]);
+  const roomNavigatorData = useMemo(() => resolveRoomNavigatorData({
+    canonicalRooms: roomNavigationModel.rooms,
+    detectedRooms: roomAnalysisState.rooms,
+    canonicalLevels: roomNavigationModel.levels,
+    detectedLevels: roomAnalysisState.levels,
+  }), [roomNavigationModel.rooms, roomNavigationModel.levels, roomAnalysisState.rooms, roomAnalysisState.levels]);
   const ceilingAuthoredRooms = useMemo(() => roomNavigationModel.rooms.filter((room) => (
     (room?.source === 'manual'
       || room?.source === '2d-authored'
@@ -746,7 +777,38 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     focusRoomForEditing: engineActions.camera?.focusRoomForEditing,
     updateRoomFocusRoom: engineActions.camera?.updateRoomFocusRoom,
     setRoomBoundaryLock: engineActions.camera?.setRoomBoundaryLock,
+    setViewportInsets: engineActions.camera?.setViewportInsets,
+    refitActiveRoom: engineActions.camera?.refitActiveRoom,
+    snapshot: engineActions.camera?.snapshot,
+    isRoomOrbitLocked: engineActions.camera?.isRoomOrbitLocked,
+    moveRoomCameraFromNavigator: engineActions.camera?.moveRoomCameraFromNavigator,
+    orbitRoomCameraFromNavigator: engineActions.camera?.orbitRoomCameraFromNavigator,
+    setRoomCameraHeadingFromNavigator: engineActions.camera?.setRoomCameraHeadingFromNavigator,
+    setRoomOrbitLock: engineActions.camera?.setRoomOrbitLock,
   };
+  const getRoomCameraPose = useCallback(() => roomCameraActionsRef.current.snapshot?.() || null, []);
+  const getRoomOrbitLocked = useCallback(() => roomCameraActionsRef.current.isRoomOrbitLocked?.() || false, []);
+  const moveRoomCameraFromNavigator = useCallback((position) => roomCameraActionsRef.current.moveRoomCameraFromNavigator?.(position) || false, []);
+  const orbitRoomCameraFromNavigator = useCallback((delta) => roomCameraActionsRef.current.orbitRoomCameraFromNavigator?.(delta) || false, []);
+  const rotateRoomCameraFromNavigator = useCallback((heading) => roomCameraActionsRef.current.setRoomCameraHeadingFromNavigator?.(heading) || false, []);
+  const setRoomOrbitLockFromNavigator = useCallback((enabled) => roomCameraActionsRef.current.setRoomOrbitLock?.(enabled, activeRoomContextRef.current) || false, []);
+
+  const lastRoomViewportInsetsRef = useRef(null);
+  useEffect(() => {
+    const insets = {
+      ...editorChromeInsets,
+      top: 82,
+      bottom: 108,
+    };
+    const previous = lastRoomViewportInsetsRef.current;
+    lastRoomViewportInsetsRef.current = insets;
+    roomCameraActionsRef.current.setViewportInsets?.(insets);
+    const layoutChanged = previous && ['left', 'right', 'top', 'bottom']
+      .some((key) => Math.abs(Number(previous[key] || 0) - Number(insets[key] || 0)) > 1);
+    if (layoutChanged && isRoomFocusEditing && activeRoomContextRef.current?.id) {
+      roomCameraActionsRef.current.refitActiveRoom?.({ duration: 0.26 });
+    }
+  }, [editorChromeInsets.left, editorChromeInsets.right, isRoomFocusEditing]);
 
   // Keep source IFC wall visibility and authored parametric replacements in one
   // project-history transaction. Undo therefore restores both the native wall
@@ -876,7 +938,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     setShowRoomBrowser(false);
     activeRoomContextRef.current = room;
     setActiveRoomContext(room);
-    setRoomVisibilityMode('room-only');
+    setRoomVisibilityMode(cameraMode === 'room-lock' ? 'room-only' : 'room-cutaway');
     engineActions.selectRoom?.(room);
     setIsRightPanelOpen(true);
     setRightTab('properties');
@@ -935,8 +997,8 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     activeRoomContextRef.current = room;
     setActiveRoomContext(room);
     setRoomCameraMode('free');
-    setRoomVisibilityMode('room-only');
-    const focused = engineActions.camera.focusRoomForEditing?.(room, { duration: 0.75 });
+    setRoomVisibilityMode('room-cutaway');
+    const focused = engineActions.camera.focusRoomForEditing?.(room, { duration: 0.75, preset: 'corner-a' });
     setIsRoomFocusEditing(Boolean(focused));
     setCameraProjection('perspective');
     return Boolean(focused);
@@ -955,7 +1017,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
       // a room for Walk must not be re-labelled as orbit editing by this effect.
       if (!wasSelectedFromRoomNavigator) {
         setRoomCameraMode('free');
-        setRoomVisibilityMode('room-only');
+        setRoomVisibilityMode(engineState.navMode === 'firstPerson' ? 'room-only' : 'room-cutaway');
         if (engineState.navMode === 'firstPerson') {
           setIsRoomFocusEditing(false);
         } else {
@@ -968,7 +1030,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   // camera actions are read through the latest-action ref above.
   }, [engineState.selectedRoom, engineState.navMode]);
 
-  // Keep the selected 3D room, room-only visibility filter and boundary lock in
+  // Keep the selected 3D room, room visibility/cutaway context and camera lock in
   // sync with the latest 2D sketch document. This matters when a user redraws a
   // room boundary while its 3D interior is open.
   useEffect(() => {
@@ -982,8 +1044,8 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
       if (String(engineState.selectedRoom?.id || '') === activeId) roomCameraActionsRef.current.selectRoom?.(updatedRoom);
       if (roomCameraMode === 'locked') roomCameraActionsRef.current.setRoomBoundaryLock?.(true, updatedRoom);
       else if (isRoomFocusEditing) roomCameraActionsRef.current.updateRoomFocusRoom?.(updatedRoom);
-      // The activeRoomContext update below drives the existing reversible
-      // RoomVisibilityController effect with this latest boundary.
+      // The activeRoomContext update below reapplies the reversible
+      // RoomVisibilityController state with this latest boundary.
     }
   }, [roomNavigationModel.rooms, engineState.selectedRoom, roomCameraMode, roomVisibilityMode, isRoomFocusEditing]);
 
@@ -1030,10 +1092,30 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     ? { ...activeRoomContext, label: activeRoomLabel }
     : null, [activeRoomContext, activeRoomLabel]);
 
+  const handleRoomCameraPreset = useCallback((preset) => {
+    const room = activeRoomContext || engineState.selectedRoom;
+    if (!room?.id) return false;
+    engineActions.selectRoom?.(room);
+    activeRoomContextRef.current = room;
+    setActiveRoomContext(room);
+    setRoomVisibilityMode('room-cutaway');
+    setRoomCameraMode('free');
+    const focused = engineActions.camera.focusRoomForEditing?.(room, {
+      duration: 0.62,
+      preset,
+    });
+    setIsRoomFocusEditing(Boolean(focused));
+    setCameraProjection(preset === 'top' ? 'ortho' : 'perspective');
+    setIsRightPanelOpen(true);
+    setRightTab('properties');
+    return Boolean(focused);
+  }, [activeRoomContext, engineState.selectedRoom, engineActions, setIsRightPanelOpen, setRightTab]);
+
   const returnToRoomOverview = useCallback(() => {
     if (!activeRoomContext) return;
     engineActions.selectRoom?.(activeRoomContext);
-    const focused = engineActions.camera.focusRoomForEditing?.(activeRoomContext, { duration: 0.75, eyeHeight: 1.55 });
+    setRoomVisibilityMode('room-cutaway');
+    const focused = engineActions.camera.focusRoomForEditing?.(activeRoomContext, { duration: 0.72, preset: 'corner-a' });
     setIsRoomFocusEditing(Boolean(focused));
     setRoomCameraMode('free');
     if (!focused) engineActions.camera.focusRoom?.(activeRoomContext, 'perspective', 0.6);
@@ -1346,29 +1428,6 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     return count;
   };
 
-  const handleCustomColorChange = (e, surfaceScope = wallSurfaceScope) => {
-    const targetKey = getSelectionTargets().map(target => target?.id).filter(Boolean).sort().join('|');
-    applyColorToSelection(e.target.value, surfaceScope, {
-      coalesceKey: `material-color-picker:${surfaceScope}:${targetKey}`,
-    });
-  };
-
-  const handleApplyColorToAllWalls = (hexColor = customColor, surfaceScope = wallSurfaceScope) => {
-    if (!hexColor || !/^#[0-9a-fA-F]{6}$/.test(hexColor)) return;
-    const r = parseInt(hexColor.substring(1, 3), 16) / 255;
-    const g = parseInt(hexColor.substring(3, 5), 16) / 255;
-    const b = parseInt(hexColor.substring(5, 7), 16) / 255;
-    const count = applyMaterialToAllWalls(refs.viewerRef, hexColor, [r, g, b], surfaceScope);
-    if (count > 0) {
-      setToastMessage(`Applied color to ${count} wall${count === 1 ? '' : 's'}.`);
-      setTimeout(() => setToastMessage(null), 2200);
-    } else {
-      setToastMessage('No native walls found in this scene.');
-      setTimeout(() => setToastMessage(null), 2200);
-    }
-    return count;
-  };
-
   const selectionTargets = getSelectionTargets();
   const firstSelectedMaterial = selectionTargets.length === 1
     ? projectState.materials?.[selectionTargets[0].id] || null
@@ -1380,6 +1439,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     color: String(definition.color || '').toUpperCase(),
     rgb: definition.rgb || null,
     repeat: definition.repeat || definition.texture?.repeat || null,
+    uvRotation: definition.uvRotation || 0,
   }) : null;
   const selectedMaterial = (() => {
     if (!firstSelectedMaterial) return null;
@@ -1395,14 +1455,24 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
       : null;
   })();
 
+  useEffect(() => {
+    const selectedType = [engineState.selectedObject?.type, engineState.selectedObject?.name].filter(Boolean).join(' ');
+    if (!/ifcslab|floor|slab|covering/i.test(selectedType)) return;
+    if (firstSelectedMaterial) setFloorTileSettings(normalizeFloorTileSettings(firstSelectedMaterial));
+  }, [engineState.selectedObject?.id, firstSelectedMaterial?.uvRotation, firstSelectedMaterial?.repeat?.[0], firstSelectedMaterial?.repeat?.[1]]);
+
   const applyLibraryMaterial = (material, surfaceScope = wallSurfaceScope) => {
     if (!material) return;
 
     const targets = getSelectionTargets();
     if (!targets.length) return;
+    const targetLooksLikeFloor = targets.some((target) => /ifcslab|floor|slab|covering/i.test(
+      [target?.type, target?.elementType, target?.name, target?.category].filter(Boolean).join(' ')
+    )) || /ifcslab|floor|slab|covering/i.test([engineState.selectedObject?.type, engineState.selectedObject?.name].filter(Boolean).join(' '));
+    const materialDefinition = targetLooksLikeFloor ? withFloorTileSettings(material, floorTileSettings) : { ...material };
 
     const count = applyMaterialToSelection(
-      { ...material },
+      materialDefinition,
       surfaceScope,
       targets.length > 1 ? `Apply ${material.name} to selection` : `Apply ${material.name}`,
     );
@@ -1458,11 +1528,82 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     const meta = activeAsset._assetMeta || {};
     const sourceType = String(meta.nativeSourceType || meta.nativeSourceClass || selectedFurnitureItem?.assetCategory || selectedFurnitureItem?.category || '').toLowerCase();
     if (meta.isNativeIsolation) return 'Unlocking creates an isolated IFC copy. Use the 3D gizmo for this element; exact TRS editing is reserved for catalogue assets.';
+    if (selectedFurnitureItem?.isWallArt || selectedFurnitureItem?.assetCategory === 'wall-art') return 'Use the Wall Placement controls to move or resize this painting along its host wall.';
     if (meta.windowHostWallId || meta.doorHostWallId || meta.wallHostWallId || meta.wallPlacementKind || selectedFurnitureItem?.windowHostWallId || selectedFurnitureItem?.doorHostWallId || selectedFurnitureItem?.wallHostWallId || selectedFurnitureItem?.wallPlacementKind) return 'This asset is attached to a structural host. Its transform is locked to preserve the physical wall opening or mounting relationship.';
     if (/(ifcwall|ifcslab|ifcwindow|ifcdoor|ifcopening|structural|wall|opening)/i.test(sourceType)) return 'Structural elements and hosted openings are protected from generic transform edits.';
     return '';
   })();
   const canEditSelectedTransform = Boolean(activeAsset && selectedFurnitureItem && !selectedAssetTransformBlockReason);
+  const selectedAssetBoundsReady = Boolean(
+    (Array.isArray(activeAsset?.aabb) || ArrayBuffer.isView(activeAsset?.aabb)) &&
+    activeAsset.aabb.length >= 6 && Array.from(activeAsset.aabb).slice(0, 6).every(Number.isFinite)
+  );
+  const canUseSmartPlacement = Boolean(canEditSelectedTransform && selectedAssetBoundsReady);
+
+  // Resolve the selected asset's actual room even when the user is in the
+  // whole-building editor. Room Focus is optional; placement tools should not
+  // mysteriously disappear just because a room hasn't been opened first.
+  const activeSmartEditRoom = resolveAssetRoomContext({
+    position: selectedAssetTransform?.position || selectedFurnitureItem?.position || null,
+    aabb: activeAsset?.aabb || null,
+    furnitureItem: selectedFurnitureItem,
+    rooms: roomNavigatorData.rooms,
+    activeRoom: activeRoomContext,
+    selectedRoom: engineState.selectedRoom,
+  });
+  const smartEditRoomHasBoundary = Array.isArray(activeSmartEditRoom?.boundary?.outer)
+    && activeSmartEditRoom.boundary.outer.length >= 3;
+  const selectedAssetSupportsWallAlignment = supportsWallAlignment(selectedFurnitureItem, activeAsset);
+  const wallAlignmentLabel = getWallAlignmentLabel(selectedFurnitureItem, activeAsset);
+
+  const getSmartPlacementObstacles = (excludeId) => {
+    const viewer = refs.viewerRef.current;
+    return (projectState.furniture || [])
+      .filter((item) => item?.instanceId && String(item.instanceId) !== String(excludeId))
+      .map((item) => {
+        const model = viewer?.scene?.models?.[item.instanceId];
+        if (!model || model.visible === false || !model.aabb || model.aabb.length < 6) return null;
+        const aabb = Array.from(model.aabb, Number).slice(0, 6);
+        const meta = model._assetMeta || {};
+        const scale = isGLBModel(model)
+          ? getGLBScale(model)
+          : (Array.isArray(model.scale) ? Array.from(model.scale, Number) : [1, 1, 1]);
+        const dimensions = Array.isArray(meta.assetDimensions) && meta.assetDimensions.length >= 3
+          ? meta.assetDimensions.map(Number).slice(0, 3)
+          : null;
+        const hasDimensions = dimensions?.every((value) => Number.isFinite(value) && value > 0);
+        const halfExtents = hasDimensions
+          ? dimensions.map((value, axis) => Math.max(0.001, value * Math.abs(scale[axis] || 1) / 2))
+          : [(aabb[3] - aabb[0]) / 2, (aabb[4] - aabb[1]) / 2, (aabb[5] - aabb[2]) / 2];
+        const yaw = hasDimensions
+          ? (isGLBModel(model) ? getGLBRotation(model)[1] : Number(model.rotation?.[1]) || 0)
+          : 0;
+        const obb = createOrientedBox({
+          center: [(aabb[0] + aabb[3]) / 2, (aabb[1] + aabb[4]) / 2, (aabb[2] + aabb[5]) / 2],
+          halfExtents,
+          yaw,
+        });
+        return {
+          id: String(item.instanceId),
+          name: String(item.name || item.assetName || item.category || 'another placed item'),
+          aabb,
+          obb,
+        };
+      })
+      .filter(Boolean);
+  };
+
+  const getSmartLocalHalfExtents = (model, scaleOverride = null) => {
+    const dimensions = model?._assetMeta?.assetDimensions;
+    if (!Array.isArray(dimensions) || dimensions.length < 3) return null;
+    const scale = Array.isArray(scaleOverride) && scaleOverride.length >= 3
+      ? scaleOverride.map((value) => Math.abs(Number(value)) || 1)
+      : (isGLBModel(model)
+        ? getGLBScale(model)
+        : (Array.isArray(model.scale) ? Array.from(model.scale, Number) : [1, 1, 1]));
+    const half = dimensions.slice(0, 3).map((value, axis) => Number(value) * Math.abs(Number(scale[axis]) || 1) / 2);
+    return half.every((value) => Number.isFinite(value) && value > 0) ? half : null;
+  };
 
   const batchTransformSelection = useMemo(() => {
     const records = (engineState.selectedElements || []).filter((record) => record?.id && record.id !== '__multi_selection__');
@@ -1536,7 +1677,143 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
 
   const commitSelectedAssetTransform = (nextTransform) => {
     if (!canEditSelectedTransform || !engineState.selectedAssetId || !nextTransform) return false;
-    return commitAssetTransforms([{ id: engineState.selectedAssetId, ...nextTransform }], 'Edit exact asset transform');
+    const currentPosition = selectedAssetTransform?.position || [0, 0, 0];
+    const candidatePosition = Array.isArray(nextTransform.position) ? nextTransform.position : currentPosition;
+    const smartAssistEnabled = engineState.objectEditSettings?.enabled !== false;
+    const boundsReady = (Array.isArray(activeAsset?.aabb) || ArrayBuffer.isView(activeAsset?.aabb)) && activeAsset.aabb.length >= 6;
+    if (!smartAssistEnabled || !boundsReady) {
+      return commitAssetTransforms([{
+        id: engineState.selectedAssetId,
+        ...nextTransform,
+        position: candidatePosition,
+      }], 'Edit exact asset transform');
+    }
+    const placement = resolveSmartObjectPlacement({
+      position: candidatePosition,
+      startPosition: currentPosition,
+      startAabb: activeAsset?.aabb,
+      startRotationY: selectedAssetTransform?.rotation?.[1] || 0,
+      candidateRotationY: Array.isArray(nextTransform.rotation) ? Number(nextTransform.rotation[1]) || 0 : (selectedAssetTransform?.rotation?.[1] || 0),
+      localHalfExtents: getSmartLocalHalfExtents(activeAsset),
+      candidateLocalHalfExtents: getSmartLocalHalfExtents(activeAsset, nextTransform.scale),
+      room: activeSmartEditRoom,
+      obstacles: getSmartPlacementObstacles(engineState.selectedAssetId),
+      settings: engineState.objectEditSettings,
+      // Numeric transform fields are exact values. Keep validation but don't
+      // silently round the user's typed position to the drag snap grid.
+      disableSnap: true,
+      allowWallRotation: false,
+    });
+    if (placement.blocked) {
+      setToastMessage(placement.reason || 'This transform is not a valid placement.');
+      window.setTimeout(() => setToastMessage(null), 2600);
+      return false;
+    }
+    return commitAssetTransforms([{
+      id: engineState.selectedAssetId,
+      ...nextTransform,
+      position: candidatePosition,
+    }], 'Edit exact asset transform');
+  };
+
+  const canAlignSelectedAssetToWall = Boolean(
+    canEditSelectedTransform && selectedAssetBoundsReady && selectedAssetSupportsWallAlignment && smartEditRoomHasBoundary
+  );
+  const wallAlignmentHint = !canEditSelectedTransform
+    ? (selectedAssetTransformBlockReason || 'Select a movable catalogue item.')
+    : !selectedAssetBoundsReady
+      ? 'Waiting for this item’s 3D bounds to finish loading.'
+      : !smartEditRoomHasBoundary
+        ? 'Place the item inside a detected room, or select its room on the floor map.'
+        : 'Aligns this item’s footprint and orientation to the nearest usable room wall. This manual action works even when automatic Smart Assist is off.';
+
+  const canAlignSelectedAssetToFurniture = Boolean(
+    canEditSelectedTransform && selectedAssetBoundsReady && engineState.objectEditSettings?.enabled !== false &&
+    (projectState.furniture || []).some((item) => {
+      if (!item?.instanceId || String(item.instanceId) === String(engineState.selectedAssetId)) return false;
+      const model = refs.viewerRef.current?.scene?.models?.[item.instanceId];
+      return Boolean(model && model.visible !== false && (Array.isArray(model.aabb) || ArrayBuffer.isView(model.aabb)) && model.aabb.length >= 6);
+    })
+  );
+
+  const alignSelectedAssetToNearestWall = () => {
+    if (!canAlignSelectedAssetToWall || !activeAsset || !engineState.selectedAssetId) return false;
+    const currentPosition = selectedAssetTransform?.position || [0, 0, 0];
+    const currentRotation = selectedAssetTransform?.rotation || [0, 0, 0];
+    const placement = resolveSmartObjectPlacement({
+      position: currentPosition,
+      startPosition: currentPosition,
+      startAabb: activeAsset.aabb,
+      startRotationY: currentRotation[1] || 0,
+      localHalfExtents: getSmartLocalHalfExtents(activeAsset),
+      room: activeSmartEditRoom,
+      obstacles: getSmartPlacementObstacles(engineState.selectedAssetId),
+      settings: buildManualWallAlignmentSettings(engineState.objectEditSettings),
+      forceWallSnap: true,
+      allowWallRotation: isGLBModel(activeAsset),
+    });
+    if (!placement.wallSnap) {
+      setToastMessage('Could not identify a usable wall edge for this room.');
+      window.setTimeout(() => setToastMessage(null), 2400);
+      return false;
+    }
+    if (placement.blocked) {
+      setToastMessage(placement.reason || 'The aligned position is obstructed.');
+      window.setTimeout(() => setToastMessage(null), 2600);
+      return false;
+    }
+    const nextRotation = [...currentRotation];
+    nextRotation[1] = placement.rotationY;
+    return commitAssetTransforms([{
+      id: engineState.selectedAssetId,
+      position: placement.position,
+      rotation: nextRotation,
+      scale: selectedAssetTransform?.scale || [1, 1, 1],
+    }], 'Align object to nearest room wall');
+  };
+
+  const alignSelectedAssetToNearestFurniture = () => {
+    if (!canAlignSelectedAssetToFurniture || !activeAsset || !engineState.selectedAssetId) return false;
+    const currentPosition = selectedAssetTransform?.position || [0, 0, 0];
+    const currentRotation = selectedAssetTransform?.rotation || [0, 0, 0];
+    const placement = resolveFurnitureAlignment({
+      position: currentPosition,
+      startAabb: activeAsset.aabb,
+      rotationY: currentRotation[1] || 0,
+      localHalfExtents: getSmartLocalHalfExtents(activeAsset),
+      obstacles: getSmartPlacementObstacles(engineState.selectedAssetId),
+      room: activeSmartEditRoom,
+      gap: engineState.objectEditSettings?.objectSnapGap ?? 0.08,
+      settings: engineState.objectEditSettings,
+    });
+    if (!placement) {
+      setToastMessage('No nearby furniture has a clear alignment position.');
+      window.setTimeout(() => setToastMessage(null), 2400);
+      return false;
+    }
+    const nextRotation = [...currentRotation];
+    nextRotation[1] = placement.rotationY;
+    const committed = commitSelectedAssetTransform({
+      position: placement.position,
+      rotation: nextRotation,
+      scale: selectedAssetTransform?.scale || [1, 1, 1],
+    });
+    if (committed) {
+      setToastMessage(`Aligned beside ${placement.targetName || 'nearby furniture'} · ${Math.round((engineState.objectEditSettings?.objectSnapGap ?? 0.08) * 100)} cm gap`);
+      window.setTimeout(() => setToastMessage(null), 2400);
+    }
+    return committed;
+  };
+
+  const rotateSelectedAssetBy90 = () => {
+    if (!canEditSelectedTransform || !engineState.selectedAssetId) return false;
+    const rotation = [...(selectedAssetTransform?.rotation || [0, 0, 0])];
+    rotation[1] = ((Number(rotation[1] || 0) + 90) % 360 + 360) % 360;
+    return commitSelectedAssetTransform({
+      position: selectedAssetTransform?.position || [0, 0, 0],
+      rotation,
+      scale: selectedAssetTransform?.scale || [1, 1, 1],
+    });
   };
 
   const runBatchTransform = (builder, label) => {
@@ -2041,8 +2318,8 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
         await insertDoor(asset, dropData);
       } else if (asset.placementSurface === 'wall' || asset.wallPlacementKind) {
         const wallPlacement = engineActions.getWallHostData(canvasPos, asset);
-        if (!wallPlacement) {
-          setToastMessage('Drop this item onto a detected vertical wall surface.');
+        if (!wallPlacement?.wallHost) {
+          setToastMessage(wallPlacement?.placementError || 'Drop this item onto a detected vertical wall surface.');
           setTimeout(() => setToastMessage(null), 3200);
           return;
         }
@@ -2167,10 +2444,12 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
       if (engineActions.clearMeasurements) engineActions.clearMeasurements();
       setIsLeftPanelOpen(true);
       setIsRightPanelOpen(true);
+      setIsRoomNavigatorVisible(true);
     } else {
       setIsLeftPanelOpen(false);
       setIsRightPanelOpen(false);
       setShowRenderStudio(false);
+      setIsRoomNavigatorVisible(true);
     }
   }, [file, jobId]);
 
@@ -2196,16 +2475,24 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   };
 
   const openSelectionAppearance = () => {
-    setIsRightPanelOpen(true);
-    setIsMaxView(false);
-    setRightTab('properties');
-    // Wait for the panel to be visible before scrolling to the finish controls.
-    window.setTimeout(() => {
-      const section = document.getElementById('hci-surface-finish-section');
-      section?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-      const collapsedPicker = section?.querySelector('button[aria-expanded="false"]');
-      collapsedPicker?.click();
-    }, 140);
+    setMaterialCatalogContext('general');
+    openLeftPanelTab('materials');
+  };
+  const openFloorMaterialCatalogue = () => {
+    setMaterialCatalogContext('floor');
+    openLeftPanelTab('materials');
+  };
+  const updateFloorTileSettings = (patch) => {
+    const next = normalizeFloorTileSettings({ ...floorTileSettings, ...patch });
+    setFloorTileSettings(next);
+    if (selectedMaterial && selectionTargets.length === 1) {
+      const definition = withFloorTileSettings(selectedMaterial, next);
+      const count = applyMaterialToSelection(definition, wallSurfaceScope, 'Update floor tile layout');
+      if (count) {
+        setToastMessage('Floor tile layout updated.');
+        window.setTimeout(() => setToastMessage(null), 1800);
+      }
+    }
   };
 
   return (
@@ -2243,6 +2530,9 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           roomsOpen={showRoomBrowser}
           roomCount={roomAnalysisState.rooms.length}
           roomsLoading={roomAnalysisState.status === 'loading'}
+          roomMapAvailable={Boolean(file)}
+          cameraMapOpen={isRoomNavigatorVisible}
+          onToggleCameraMap={() => setIsRoomNavigatorVisible((open) => !open)}
           isMaxView={isMaxView}
           isFullscreen={isFullscreen}
           navMode={engineState.navMode}
@@ -2326,7 +2616,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             error={roomAnalysisState.error}
             selectedRoomId={engineState.selectedRoom?.id || null}
             roomProperties={projectState.roomProperties || {}}
-            onSelectRoom={(room) => selectRoomInEditor(room, { cameraMode: 'room-lock', focus: true })}
+            onSelectRoom={(room) => selectRoomInEditor(room, { cameraMode: 'focus', focus: true })}
             onRetry={() => loadRoomAnalysis({ forceRebuild: true })}
             isDarkMode={isDarkMode}
             leftOffset={isLeftPanelOpen ? 352 : 16}
@@ -2370,7 +2660,17 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
         <StretchTooltipOverlay 
           visible={true}
           label={engineState.activeStretchData.label}
-          rightOffset={isRightPanelOpen ? 356 : 16}
+          status={engineState.activeStretchData.status || 'ready'}
+          message={engineState.activeStretchData.message || ''}
+          kind={engineState.activeStretchData.kind || null}
+          x={engineState.activeStretchData.x}
+          y={engineState.activeStretchData.y}
+          guides={engineState.activeStretchData.guides || []}
+          guideViewport={engineState.activeStretchData.guideViewport || null}
+          smartAssistEnabled={engineState.objectEditSettings?.enabled !== false}
+          smartAssistAvailable={engineState.activeStretchData.smartAssistAvailable !== false}
+          onToggleSmartAssist={() => engineActions.updateObjectEditSettings({ enabled: engineState.objectEditSettings?.enabled === false })}
+          onOpenAppearance={openSelectionAppearance}
         />
       )}
       {/* TOOLTIP OVERLAY FOR EDITING */}
@@ -2418,20 +2718,6 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
               setTimeout(() => setToastMessage(null), 3500);
             }
           }}
-          materialLibrary={materialLibrary}
-          selectedMaterial={selectedMaterial}
-          onMaterialSelect={applyLibraryMaterial}
-          canApplyToAllWalls={!!engineState.selectedObject && String(engineState.selectedObject.type || '').toLowerCase().includes('ifcwall')}
-          wallSurfaceScope={wallSurfaceScope}
-          onWallSurfaceScopeChange={setWallSurfaceScope}
-          onApplyMaterialToAllWalls={applyLibraryMaterialToAllWalls}
-          onColorChange={(hex, surfaceScope = wallSurfaceScope) => {
-            const targetKey = getSelectionTargets().map(target => target?.id).filter(Boolean).sort().join('|');
-            applyColorToSelection(hex, surfaceScope, {
-              coalesceKey: `material-color-picker:${surfaceScope}:${targetKey}`,
-            });
-          }}
-          currentColor={customColor}
           onDelete={handleDeleteSelection}
         />
       )}
@@ -2504,12 +2790,44 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           </div>
         )}
         <div
-          className={`absolute bottom-[88px] z-20 w-[152px] h-[152px] rounded-full border backdrop-blur-xl shadow-2xl flex items-center justify-center transition-all duration-200 ${isRightPanelOpen ? 'right-[356px]' : 'right-4'} ${isDarkMode ? 'bg-[#07111d]/72 border-slate-700/70 shadow-black/35' : 'bg-white/76 border-slate-200 shadow-slate-900/10'}`}
+          className={`absolute bottom-[88px] z-20 w-[152px] h-[152px] rounded-full border backdrop-blur-xl shadow-2xl flex items-center justify-center transition-all duration-200 ${isRightPanelOpen ? 'right-[336px]' : 'right-4'} ${isDarkMode ? 'bg-[#07111d]/72 border-slate-700/70 shadow-black/35' : 'bg-white/76 border-slate-200 shadow-slate-900/10'}`}
           aria-label="View orientation"
         >
           <div className={`absolute inset-[8px] rounded-full border ${isDarkMode ? 'border-slate-800/80' : 'border-slate-200/80'}`} />
           <canvas id="myNavCubeCanvas" ref={refs.navCubeCanvasRef} className="relative z-10 w-[128px] h-[128px]" />
         </div>
+        {file && isRoomNavigatorVisible && !showSketchEditor && (
+          <RoomWorkspaceNavigator
+            rooms={roomNavigatorData.rooms}
+            levels={roomNavigatorData.levels}
+            activeRoom={activeRoomContext || engineState.selectedRoom || null}
+            activeRoomId={activeRoomContext?.id || engineState.selectedRoom?.id || null}
+            jobId={jobId}
+            expectedSourceSha256={roomAnalysisState.analysis?.sourceIfcSha256 || null}
+            roomProperties={projectState.roomProperties || {}}
+            getCameraPose={getRoomCameraPose}
+            getOrbitLocked={getRoomOrbitLocked}
+            onMoveCamera={moveRoomCameraFromNavigator}
+            onOrbitCamera={orbitRoomCameraFromNavigator}
+            onRotateCamera={rotateRoomCameraFromNavigator}
+            onSetOrbitLock={setRoomOrbitLockFromNavigator}
+            onSelectRoom={selectRoomInEditor}
+            onFitRoom={returnToRoomOverview}
+            onWalk={walkSelectedRoom}
+            onOpenFloorPlan={showRoomPlan}
+            isWalking={engineState.navMode === 'firstPerson'}
+            isPlanView={engineState.navMode === 'planView'}
+            isRoomFocusEditing={isRoomFocusEditing}
+            isRightPanelOpen={isRightPanelOpen}
+            isFocusLayout={isRoomWorkspaceFocusLayout}
+            onToggleFocusLayout={toggleRoomWorkspaceFocusLayout}
+            roomVisibilityMode={roomVisibilityMode}
+            onRoomVisibilityModeChange={setRoomVisibilityMode}
+            roomPickMode={engineState.roomPickMode}
+            onRoomPickModeChange={engineActions.setRoomPickMode}
+            isDarkMode={isDarkMode}
+          />
+        )}
       </div>
 
       {engineState.placementMode && !engineState.isMeasuring && (
@@ -2519,7 +2837,9 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             {engineState.placementMode.placementSurface === 'wall'
               ? (engineState.placementMode.wallPlacementKind === 'opening'
                 ? `Select a wall to validate the host for ${engineState.placementMode.name}`
-                : `Click a vertical wall to mount ${engineState.placementMode.name}`)
+                : (engineState.placementMode.isWallArt || engineState.placementMode.assetCategory === 'wall-art'
+                ? `Click the wall where the centre of ${engineState.placementMode.name} should sit. It will face into the room.`
+                : `Click a vertical wall to mount ${engineState.placementMode.name}`))
               : engineState.placementMode.placementSurface === 'surface'
                 ? `Click a ceiling surface to place ${engineState.placementMode.name}`
                 : `Click canvas to place ${engineState.placementMode.name}`}
@@ -2581,7 +2901,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
       )}
 
       {file && (
-        <div className={`absolute inset-y-0 left-0 w-80 z-30 transition-transform duration-300 ${isLeftPanelOpen ? 'translate-x-0' : '-translate-x-full'}`}>
+        <div className={`absolute inset-y-0 left-0 w-[300px] z-30 transition-transform duration-300 ${isLeftPanelOpen ? 'translate-x-0' : '-translate-x-full'}`}>
           <LeftPanel
             isOpen={isLeftPanelOpen}
             activeTab={leftTab}
@@ -2625,12 +2945,29 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             detectedAreaCount={roomAnalysisState.rooms.length}
             areDesignedCeilingsHidden={renderableDesignedCeilings.length > 0 && renderableDesignedCeilings.every((ceiling) => ceiling.visible === false)}
             onToggleDesignedCeilings={handleToggleDesignedCeilings}
+            materialLibrary={materialLibrary}
+            materialLibraryLoading={materialLibraryLoading}
+            materialLibraryError={materialLibraryError}
+            selectedMaterial={selectedMaterial}
+            materialCatalogContext={materialCatalogContext}
+            materialSelectionLabel={activeAsset?.name || engineState.selectedObject?.name || (engineState.selectedObject?.type ? String(engineState.selectedObject.type).replace(/^Ifc/, '') : 'Selected element')}
+            hasMaterialSelection={selectionTargets.length > 0}
+            hasWallSelection={selectionTargets.some((target) => target?.isWall || /ifcwall|wall/i.test(String(target?.type || target?.elementType || target?.name || ''))) || /ifcwall|wall/i.test(String(engineState.selectedObject?.type || engineState.selectedObject?.elementType || engineState.selectedObject?.name || ''))}
+            wallSurfaceScope={wallSurfaceScope}
+            onWallSurfaceScopeChange={setWallSurfaceScope}
+            onApplyMaterial={applyLibraryMaterial}
+            onApplyMaterialToAllWalls={applyLibraryMaterialToAllWalls}
+            currentColor={customColor}
+            onApplyCustomColor={(hex) => {
+              const targetKey = getSelectionTargets().map((target) => target?.id).filter(Boolean).sort().join('|');
+              applyColorToSelection(hex, wallSurfaceScope, { coalesceKey: `material-color-picker:${wallSurfaceScope}:${targetKey}` });
+            }}
           />
         </div>
       )}
 
       {file && (
-        <div className={`absolute inset-y-0 right-0 w-[340px] z-30 transition-transform duration-300 ${isRightPanelOpen ? 'translate-x-0' : 'translate-x-full'}`}>
+        <div className={`absolute inset-y-0 right-0 w-[320px] z-30 transition-transform duration-300 ${isRightPanelOpen ? 'translate-x-0' : 'translate-x-full'}`}>
           <RightPanel
             isOpen={isRightPanelOpen}
             onClose={() => { setIsRightPanelOpen(false); setIsMaxView(false); }}
@@ -2640,30 +2977,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             selectedRoom={engineState.selectedRoom}
             roomContext={roomContextForPanel}
             onReturnToRoom={returnToRoomOverview}
-            roomMapRooms={roomNavigationModel.rooms}
-            roomMapLevels={roomNavigationModel.levels}
-            roomMapAnalysis={roomAnalysisState.analysis}
-            roomMapStatus={roomAnalysisState.status}
-            roomMapError={roomAnalysisState.error}
-            roomMapJobId={jobId}
-            roomMapSourceSha256={roomAnalysisState.analysis?.sourceIfcSha256 || null}
-            onRetryRoomMap={() => loadRoomAnalysis({ forceRebuild: true })}
-            activeRoomId={activeRoomContext?.id || engineState.selectedRoom?.id || null}
-            roomNavMode={engineState.navMode}
-            roomCameraMode={roomCameraMode}
-            onRoomCameraModeChange={changeRoomCameraMode}
             roomPickMode={engineState.roomPickMode}
-            onRoomPickModeChange={engineActions.setRoomPickMode}
-            onEnableSurfaceSelection={() => {
-              engineActions.setRoomPickMode?.(false);
-              engineActions.setTransformMode?.('select');
-              if (activeRoomContext && engineState.navMode === 'firstPerson') changeRoomCameraMode('free');
-              setToastMessage('Surface selection is ready. Click the actual floor/slab in the 3D view, then apply your tile material.');
-              setTimeout(() => setToastMessage(null), 2600);
-            }}
-            onSelectMapRoom={selectRoomInEditor}
-            onExitRoomMode={exitRoomCamera}
-            onPlanMapRoom={showRoomPlan}
             onSetTransformMode={engineActions.setTransformMode}
             roomFurniture={roomFurniture}
             nativeRoomElements={nativeRoomElements}
@@ -2676,12 +2990,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             onDeleteRoomAsset={deleteRoomAsset}
             roomProperties={projectState.roomProperties || {}}
             onUpdateRoom={setRoomProperties}
-            onFocusRoom={() => { const room = activeRoomContext || engineState.selectedRoom; if (room) selectRoomInEditor(room); }}
-            onWalkRoom={walkSelectedRoom}
             isRoomFocusEditing={isRoomFocusEditing}
-            isRoomWalking={engineState.navMode === 'firstPerson' && Boolean(activeRoomContext || engineState.selectedRoom)}
-            roomVisibilityMode={roomVisibilityMode}
-            onRoomVisibilityModeChange={setRoomVisibilityMode}
             onPlanRoom={() => showRoomPlan(activeRoomContext || engineState.selectedRoom)}
             onPlanCamera={() => {
               const room = activeRoomContext || engineState.selectedRoom;
@@ -2712,6 +3021,18 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             canEditSelectedTransform={canEditSelectedTransform}
             selectedTransformEditReason={selectedAssetTransformBlockReason}
             onApplyAssetTransform={commitSelectedAssetTransform}
+            onAdjustWallArt={(change) => adjustWallArtPlacement(refs.viewerRef, engineState.selectedAssetId, change)}
+            objectEditSettings={engineState.objectEditSettings}
+            objectEditFeedback={engineState.objectEditFeedback}
+            onObjectEditSettingsChange={engineActions.updateObjectEditSettings}
+            canAlignSelectedAssetToWall={canAlignSelectedAssetToWall}
+            wallAlignmentLabel={wallAlignmentLabel}
+            wallAlignmentHint={wallAlignmentHint}
+            showWallAlignmentAction={Boolean(activeAsset && selectedAssetSupportsWallAlignment)}
+            onAlignSelectedAssetToWall={alignSelectedAssetToNearestWall}
+            canAlignSelectedAssetToFurniture={canAlignSelectedAssetToFurniture}
+            onAlignSelectedAssetToFurniture={alignSelectedAssetToNearestFurniture}
+            onRotateSelectedAsset90={rotateSelectedAssetBy90}
             batchTransformCanEdit={batchTransformSelection.canEdit}
             batchTransformEditReason={batchTransformSelection.reason}
             batchGroupId={batchGroupId}
@@ -2724,17 +3045,21 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             onUngroupSelection={handleUngroupSelection}
             activeAsset={activeAsset}
             selectedAssetId={engineState.selectedAssetId}
-            customColor={customColor}
-            handleCustomColorChange={handleCustomColorChange}
-            onApplyToAllWalls={handleApplyColorToAllWalls}
-            materialLibrary={materialLibrary}
-            materialLibraryLoading={materialLibraryLoading}
-            materialLibraryError={materialLibraryError}
             selectedMaterial={selectedMaterial}
-            onApplyMaterial={applyLibraryMaterial}
-            onApplyMaterialToAllWalls={applyLibraryMaterialToAllWalls}
             wallSurfaceScope={wallSurfaceScope}
             onWallSurfaceScopeChange={setWallSurfaceScope}
+            onBrowseMaterials={openSelectionAppearance}
+            onBrowseFloorMaterials={openFloorMaterialCatalogue}
+            floorTileSettings={floorTileSettings}
+            onFloorTileSettingsChange={updateFloorTileSettings}
+            smartPlacementDisabledReason={!canEditSelectedTransform ? (selectedAssetTransformBlockReason || 'Select a movable catalogue item to use Smart Assist.') : !selectedAssetBoundsReady ? 'This item has no valid 3D bounds yet. Wait for its GLB to finish loading, then reselect it.' : ''}
+            smartAssistAvailable={canUseSmartPlacement}
+            onEnableSurfaceSelection={() => {
+              engineActions.setRoomPickMode?.(false);
+              engineActions.setTransformMode?.('select');
+              setToastMessage('Select the floor face in the viewport, then choose a finish from the Materials catalogue.');
+              window.setTimeout(() => setToastMessage(null), 2400);
+            }}
             updateSelectedAsset={(axis, val, rot) =>
               updateAsset(refs.viewerRef, engineState.selectedAssetId, axis, val, rot)
             }

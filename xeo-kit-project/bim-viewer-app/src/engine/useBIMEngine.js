@@ -610,6 +610,8 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
         ...(model._assetMeta || {}),
         wallHost: item.wallHost,
         wallPlacementKind: item.wallPlacementKind || 'surface',
+        isWallArt: item.isWallArt === true || item.assetCategory === 'wall-art',
+        wallArtDimensions: item.wallArtDimensions || null,
         ...(item.windowHostWallId ? { windowHostWallId: item.windowHostWallId, windowDimensions: item.windowDimensions || null } : {}),
       };
     }
@@ -847,6 +849,8 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
             wallHost: item.wallHost || null,
             pivotMode: item.wallHost?.anchorMode === 'center' ? 'center' : (item.pivotMode || null),
             assetCategory: item.assetCategory || null,
+            isWallArt: item.isWallArt === true || item.assetCategory === 'wall-art',
+            wallArtDimensions: item.wallArtDimensions || null,
             isLightFixture: item.isLightFixture === true || item.assetCategory === 'lighting',
             lightEnabled: item.lightEnabled === true,
             persistedMatrix: (isGLBAsset || hasPersistedNativeIFCMatrix) && hasPersistedMatrix ? item.matrix : null,
@@ -1822,9 +1826,9 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
         const activePlacement = placementModeRef.current;
         if (activePlacement.placementSurface === 'wall' || activePlacement.wallPlacementKind) {
           const wallHostPlacement = getWallHostData(viewerRef, pickResult.canvasPos, activePlacement);
-          if (!wallHostPlacement) {
+          if (!wallHostPlacement?.wallHost) {
             window.dispatchEvent(new CustomEvent('hci:placement-warning', {
-              detail: { message: 'Select a vertical wall surface. Furniture fronts and unsupported surfaces cannot host this item.' },
+              detail: { message: wallHostPlacement?.placementError || 'Select a vertical wall surface. Furniture fronts and unsupported surfaces cannot host this item.' },
             }));
             return;
           }

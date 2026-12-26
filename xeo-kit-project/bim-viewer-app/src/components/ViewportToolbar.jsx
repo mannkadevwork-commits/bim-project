@@ -9,6 +9,7 @@ import {
   Crosshair,
   Box,
   Grid2X2,
+  Map,
   DoorOpen,
   ScanSearch,
   Bookmark,
@@ -76,6 +77,9 @@ export const ViewportToolbar = ({
   roomsOpen = false,
   roomCount = 0,
   roomsLoading = false,
+  roomMapAvailable = false,
+  cameraMapOpen = true,
+  onToggleCameraMap,
   onSelect,
   onMeasure,
   onClip,
@@ -350,6 +354,12 @@ export const ViewportToolbar = ({
             {roomsLoading ? <Loader2 className="h-4.5 w-4.5 animate-spin" /> : <DoorOpen className="h-4.5 w-4.5" />}
             <span className="hidden xl:inline text-[11px] font-semibold">Rooms &amp; zones{roomCount ? ` (${roomCount})` : ''}</span>
           </button>
+          {roomMapAvailable && (
+            <button type="button" className={item(cameraMapOpen)} onClick={onToggleCameraMap} title={cameraMapOpen ? 'Hide the Camera & Floor Plan navigator' : 'Open the Camera & Floor Plan navigator'} aria-label="Toggle camera and floor map" aria-pressed={cameraMapOpen}>
+              <Map className="h-4.5 w-4.5" />
+              <span className="hidden xl:inline text-[11px] font-semibold">Camera map</span>
+            </button>
+          )}
 
           <button type="button" className={item(navMode === 'planView')} onClick={() => onNavMode?.(navMode === 'planView' ? 'orbit' : 'planView')} title="Lock the camera to a top-down floor plan" aria-label="Toggle plan view">
             <Grid2X2 className="h-4.5 w-4.5" />

@@ -1,0 +1,11 @@
+src/BIMViewer.jsx
+src/components/LeftPanel.jsx
+src/components/MaterialCataloguePanel.jsx
+src/components/ObjectEditingControls.jsx
+src/components/RightPanel.jsx
+src/components/StretchTooltipOverlay.jsx
+src/engine/assets/selectionContext.mjs
+src/engine/assets/selectionContext.test.mjs
+src/engine/assets/smartObjectEditing.mjs
+src/engine/assets/smartObjectEditing.test.mjs
+src/engine/useBIMEngine.js

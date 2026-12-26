@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { AlertTriangle, Loader2, LockKeyhole, MapPinned, MousePointerClick, Orbit, RefreshCw, Scan, Search } from 'lucide-react';
+import { AlertTriangle, Footprints, Loader2, MapPinned, MousePointerClick, Orbit, RefreshCw, Scan, Search, Unlock } from 'lucide-react';
 import { API_BASE_URL } from '../engine/utils/constants';
 import { loadCanonicalIfcFloorPlanPreview } from '../utils/ifcFloorPlanPreview';
 import { buildIfcFloorMapModel, getIfcPlanForLevel, projectIfcFloorMapPoint } from '../utils/ifcSketchPlan.mjs';
@@ -349,8 +349,10 @@ export const RoomMapNavigator = ({
             <p className={`text-[8px] ${muted}`}>
               {activeRoom
                 ? (roomCameraMode === 'locked'
-                  ? `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Walk mode · drag to look · WASD to move · scroll to walk`
-                  : `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Room focus · orbit and pan stay room-scoped`)
+                  ? `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Walk · camera stays inside the room boundary`
+                  : roomCameraMode === 'focus'
+                    ? `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Room focus · orbit target and zoom stay room-scoped`
+                    : `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Free camera · orbit, pan and zoom are unrestricted`)
                 : (visibleRooms.length ? 'Choose any imported IFC room or 2D region to edit it' : 'No rooms detected on this floor')}
             </p>
           </div>
@@ -358,9 +360,10 @@ export const RoomMapNavigator = ({
             <button type="button" onClick={() => activeRoom && onPlanRoom(activeRoom)} disabled={!activeRoom} className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1.5 text-[9px] font-semibold disabled:opacity-40 ${isDarkMode ? 'border-slate-700 text-slate-300 hover:border-[#ff914d]' : 'border-slate-200 text-slate-600 hover:border-orange-300'}`} title="Switch to 2D plan view"><Scan className="h-3.5 w-3.5" /><span>2D</span></button>
           )}
         </div>
-        <div className={`grid grid-cols-2 gap-1 rounded-lg p-1 ${isDarkMode ? 'bg-slate-950/70' : 'bg-slate-100'}`}>
-          <button type="button" onClick={() => onRoomCameraModeChange?.('locked')} disabled={!activeRoom} className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[9px] font-bold disabled:opacity-40 ${roomCameraMode === 'locked' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Enter first-person Walk mode and keep camera movement inside the selected room"><LockKeyhole className="h-3.5 w-3.5" /> Walk · locked</button>
-          <button type="button" onClick={() => onRoomCameraModeChange?.('free')} className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[9px] font-bold ${roomCameraMode === 'free' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Orbit around the selected room. The focus point stays within its boundary; choose Ghost or Building for more context"><Orbit className="h-3.5 w-3.5" /> Focus view</button>
+        <div className={`grid grid-cols-3 gap-1 rounded-lg p-1 ${isDarkMode ? 'bg-slate-950/70' : 'bg-slate-100'}`}>
+          <button type="button" onClick={() => onRoomCameraModeChange?.('focus')} disabled={!activeRoom} aria-pressed={roomCameraMode === 'focus'} className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1.5 text-[9px] font-bold disabled:opacity-40 ${roomCameraMode === 'focus' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Room-scoped orbit camera. Pan target and zoom range stay within a comfortable room scale"><Orbit className="h-3.5 w-3.5" /> Focus</button>
+          <button type="button" onClick={() => onRoomCameraModeChange?.('free')} disabled={!activeRoom} aria-pressed={roomCameraMode === 'free'} className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1.5 text-[9px] font-bold disabled:opacity-40 ${roomCameraMode === 'free' ? 'bg-emerald-600 text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Unlock room camera constraints. Orbit, pan and zoom freely without leaving the room workspace"><Unlock className="h-3.5 w-3.5" /> Free</button>
+          <button type="button" onClick={() => onRoomCameraModeChange?.('locked')} disabled={!activeRoom} aria-pressed={roomCameraMode === 'locked'} className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1.5 text-[9px] font-bold disabled:opacity-40 ${roomCameraMode === 'locked' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Enter first-person Walk mode with movement constrained to the selected room"><Footprints className="h-3.5 w-3.5" /> Walk</button>
         </div>
       </div>
     </section>

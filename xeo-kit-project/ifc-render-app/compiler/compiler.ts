@@ -78,11 +78,23 @@ interface FurnitureItem {
     sillHeight?: number;
     axisYawCorrection?: number;
   };
+  placementSurface?: string;
+  assetCategory?: string | null;
+  isWallArt?: boolean;
   wallHost?: {
     hostType?: string;
     hostGlobalId?: string | null;
     hitPoint?: [number, number, number];
+    anchorMode?: string;
+    forwardAxis?: string;
+    normal?: [number, number, number];
+    tangent?: [number, number, number];
+    up?: [number, number, number];
+    standoff?: number;
+    bounds?: { min: [number, number, number]; max: [number, number, number] } | null;
+    localAnchor?: { u: number; v: number };
   };
+  wallArtDimensions?: { width?: number; height?: number; depth?: number };
   /**
    * The editor persists GLB positions as semantic pivot targets. Reuse the
    * same pivot descriptor during compilation when it is available.
@@ -113,6 +125,7 @@ interface MaterialEntry {
   // Backwards-compatible fields for projects saved before nested texture metadata was standardized.
   textureSrc?: string;
   repeat?: [number, number];
+  uvRotation?: number;
   roughness?: number;
   metallic?: number;
 }
@@ -710,9 +723,11 @@ function getCatalogFurniturePivot(
   const bounds = measureGlbDoorBounds(sourceDocument);
   if (!bounds) return null;
 
+  const centerAnchored = item.wallHost?.anchorMode === 'center' ||
+    item.placementSurface === 'wall' || item.isWallArt === true || item.assetCategory === 'wall-art';
   return [
     (bounds.min[0] + bounds.max[0]) / 2,
-    bounds.min[1],
+    centerAnchored ? (bounds.min[1] + bounds.max[1]) / 2 : bounds.min[1],
     (bounds.min[2] + bounds.max[2]) / 2,
   ];
 }
