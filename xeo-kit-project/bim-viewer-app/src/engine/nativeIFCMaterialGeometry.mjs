@@ -115,3 +115,19 @@ export function createNativeOverlayTransformConfig(sourceModel, geometryOrigin =
     transform,
   };
 }
+
+
+/**
+ * Returns the base-color factor used by the native IFC editor overlay.
+ * Whole-element IFC texture overrides mirror compiler/geometry.ts, which
+ * multiplies the image texture by the saved RGB tint. Scoped wall surfaces use
+ * a neutral factor because the backend's scoped-wall primitive does the same.
+ */
+export function getNativeIFCMaterialTint(definition = {}, surface = null) {
+  if (surface) return [1, 1, 1];
+  const rgb = Array.isArray(definition?.rgb) ? definition.rgb : [1, 1, 1];
+  return [0, 1, 2].map((axis) => {
+    const value = Number(rgb[axis]);
+    return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
+  });
+}

@@ -120,28 +120,61 @@ export const clampCameraEyeToRoom = (room, target, desiredEye, { margin = 0.22, 
   return [best.x, Math.max(minY, Math.min(requestedY, maxY)), best.z];
 };
 
-/**
- * Computes a high three-quarter overview pose that frames the complete room.
- * The elevated eye clears the estimated wall top so near walls are less likely
- * to obscure the furniture layout. The camera remains in orbit mode.
- */
-export const getRoomOverviewCameraPose = (room, { fov = 54, padding = 1.2, direction = [1, 1.18, 1.08] } = {}) => {
+const normalize3 = (vector) => {
+  const length = Math.hypot(...vector) || 1;
+  return vector.map((value) => value / length);
+};
+
+const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+
+const getRoomCameraBounds = (room, explicitBounds = null) => {
   const outer = normalizeRing(room?.boundary?.outer);
   if (outer.length < 3) return null;
   const xs = outer.map((point) => point.x);
   const zs = outer.map((point) => point.z);
-  const minX = Math.min(...xs), maxX = Math.max(...xs);
-  const minZ = Math.min(...zs), maxZ = Math.max(...zs);
-  const floorY = finite(room?.floorY, 0);
-  const ceilingY = finite(room?.recommendedCeilingY, floorY + 2.8);
-  const height = Math.max(ceilingY - floorY, 2.0);
+  const supplied = Array.isArray(explicitBounds) && explicitBounds.length >= 6
+    ? explicitBounds.map(Number)
+    : null;
+  const roomBounds = Array.isArray(room?.cameraBounds) && room.cameraBounds.length >= 6
+    ? room.cameraBounds.map(Number)
+    : (Array.isArray(room?.renderBounds) && room.renderBounds.length >= 6 ? room.renderBounds.map(Number) : null);
+  const source = supplied?.every(Number.isFinite) ? supplied : (roomBounds?.every(Number.isFinite) ? roomBounds : null);
+  const minX = Math.min(Math.min(...xs), source?.[0] ?? Infinity);
+  const maxX = Math.max(Math.max(...xs), source?.[3] ?? -Infinity);
+  const minZ = Math.min(Math.min(...zs), source?.[2] ?? Infinity);
+  const maxZ = Math.max(Math.max(...zs), source?.[5] ?? -Infinity);
+  const requestedFloor = finite(room?.floorY, source?.[1] ?? 0);
+  const requestedCeiling = finite(room?.recommendedCeilingY, requestedFloor + 2.8);
+  const minY = Math.min(requestedFloor, source?.[1] ?? requestedFloor);
+  const maxY = Math.max(requestedCeiling, source?.[4] ?? requestedCeiling);
+  return [minX, minY, minZ, maxX, Math.max(minY + 2, maxY), maxZ];
+};
+
+/**
+ * Fits the complete room volume into the usable editor viewport. The fit is
+ * calculated against all eight bounds corners in camera space instead of a
+ * bounding sphere, so narrow rooms and tall walls do not waste the viewport.
+ */
+export const getRoomOverviewCameraPose = (room, {
+  fov = 52,
+  padding = 1.22,
+  direction = [1, 1.12, 1],
+  aspectRatio = 1.1,
+  bounds = null,
+} = {}) => {
+  const outer = normalizeRing(room?.boundary?.outer);
+  if (outer.length < 3) return null;
+  const aabb = getRoomCameraBounds(room, bounds);
+  if (!aabb) return null;
+  const [minX, minY, minZ, maxX, maxY, maxZ] = aabb;
+  const floorY = minY;
+  const ceilingY = maxY;
+  const height = Math.max(ceilingY - floorY, 2);
   const spanX = Math.max(maxX - minX, 0.5);
   const spanZ = Math.max(maxZ - minZ, 0.5);
 
-  // Prefer the polygon area centroid so concave/L-shaped rooms don't focus the
-  // camera into an unrelated corner of their bounding rectangle. If the
-  // centroid falls outside a concave footprint or inside a hole, use the pole
-  // of inaccessibility as a guaranteed interior target.
+  // Polygon centroid is best for convex rooms; the pole-of-inaccessibility is
+  // used whenever a concave room or hole would put the centroid outside.
   let twiceArea = 0;
   let centroidX = 0;
   let centroidZ = 0;
@@ -156,33 +189,108 @@ export const getRoomOverviewCameraPose = (room, { fov = 54, padding = 1.2, direc
   const polygonCentroid = Math.abs(twiceArea) > 1e-8
     ? { x: centroidX / (3 * twiceArea), z: centroidZ / (3 * twiceArea) }
     : null;
-  const centroidValid = polygonCentroid && pointInRoom(
-    polygonCentroid,
-    outer,
-    (Array.isArray(room?.boundary?.holes) ? room.boundary.holes : []).map(normalizeRing).filter((ring) => ring.length >= 3),
-  );
-  const interior = centroidValid
-    ? polygonCentroid
-    : findRoomInteriorPoint(room, 48, { avoidFurniture: false });
+  const holes = (Array.isArray(room?.boundary?.holes) ? room.boundary.holes : [])
+    .map(normalizeRing).filter((ring) => ring.length >= 3);
+  const centroidValid = polygonCentroid && pointInRoom(polygonCentroid, outer, holes);
+  const interior = centroidValid ? polygonCentroid : findRoomInteriorPoint(room, 56, { avoidFurniture: false });
   const centerX = interior?.x ?? ((minX + maxX) / 2);
   const centerZ = interior?.z ?? ((minZ + maxZ) / 2);
-  const center = [centerX, floorY + height * 0.42, centerZ];
-  const horizontalRadius = Math.max(...outer.map((point) => Math.hypot(point.x - centerX, point.z - centerZ)));
-  const radius = Math.hypot(horizontalRadius, height / 2);
-  const dirLength = Math.hypot(...direction.map((value) => finite(value, 0))) || 1;
-  const unit = direction.map((value) => finite(value, 0) / dirLength);
-  const safeFov = Math.max(35, Math.min(75, finite(fov, 54)));
-  const distanceForBounds = (radius / Math.sin((safeFov * Math.PI / 180) / 2)) * padding;
-  const minEyeY = ceilingY + Math.max(0.9, Math.max(spanX, spanZ) * 0.28);
-  const distanceForWallClearance = Math.max(0, minEyeY - center[1]) / Math.max(unit[1], 0.1);
-  const distance = Math.max(distanceForBounds, distanceForWallClearance, 2.2);
-  const eye = [
-    center[0] + unit[0] * distance,
-    center[1] + unit[1] * distance,
-    center[2] + unit[2] * distance,
-  ];
-  const aabb = [minX, floorY, minZ, maxX, ceilingY, maxZ];
-  return { roomId: room?.id ? String(room.id) : null, center, eye, look: center, up: [0, 1, 0], aabb, radius, distance, fov: safeFov };
+  const look = [centerX, floorY + height * 0.38, centerZ];
+
+  const viewDirection = normalize3(direction.map((value) => finite(value, 0)));
+  const forward = viewDirection.map((value) => -value);
+  const worldUp = [0, 1, 0];
+  const right = normalize3([
+    forward[1] * worldUp[2] - forward[2] * worldUp[1],
+    forward[2] * worldUp[0] - forward[0] * worldUp[2],
+    forward[0] * worldUp[1] - forward[1] * worldUp[0],
+  ]);
+  const cameraUp = normalize3([
+    right[1] * forward[2] - right[2] * forward[1],
+    right[2] * forward[0] - right[0] * forward[2],
+    right[0] * forward[1] - right[1] * forward[0],
+  ]);
+
+  const safeFov = Math.max(35, Math.min(75, finite(fov, 52)));
+  const halfVerticalFov = safeFov * Math.PI / 360;
+  const safeAspect = Math.max(0.32, Math.min(3.5, finite(aspectRatio, 1.1)));
+  const tanHalfVertical = Math.tan(halfVerticalFov);
+  const tanHalfHorizontal = Math.max(0.04, tanHalfVertical * safeAspect);
+  const corners = [];
+  for (const x of [minX, maxX]) {
+    for (const y of [minY, maxY]) {
+      for (const z of [minZ, maxZ]) corners.push([x, y, z]);
+    }
+  }
+
+  let distance = 0;
+  const safePadding = Math.max(1.08, Math.min(1.65, finite(padding, 1.22)));
+  for (const corner of corners) {
+    const relative = corner.map((value, index) => value - look[index]);
+    const towardCamera = dot3(relative, viewDirection);
+    const horizontal = Math.abs(dot3(relative, right));
+    const vertical = Math.abs(dot3(relative, cameraUp));
+    distance = Math.max(
+      distance,
+      towardCamera + (horizontal / tanHalfHorizontal) * safePadding,
+      towardCamera + (vertical / tanHalfVertical) * safePadding,
+    );
+  }
+
+  // Keep enough elevation to see over the perimeter wall tops without turning
+  // the room view into a near-vertical plan. Cutaway removes the nearest wall.
+  const minEyeY = ceilingY + Math.max(0.35, Math.min(0.85, height * 0.18));
+  distance = Math.max(distance + 0.18, (minEyeY - look[1]) / Math.max(viewDirection[1], 0.18), 1.8);
+  const eye = look.map((value, index) => value + viewDirection[index] * distance);
+  const radius = Math.max(Math.hypot(spanX, height, spanZ) / 2, 0.5);
+  return {
+    roomId: room?.id ? String(room.id) : null,
+    center: look,
+    eye,
+    look,
+    up: [0, 1, 0],
+    aabb,
+    radius,
+    distance,
+    fov: safeFov,
+    aspectRatio: safeAspect,
+    projection: 'perspective',
+  };
+};
+
+/**
+ * A top-plan camera fitted to the room footprint. It deliberately ignores wall
+ * height when calculating orthographic scale; the slab ownership filter keeps
+ * whole-floor plates from being mistaken for this room's floor surface.
+ */
+export const getRoomTopCameraPose = (room, { padding = 1.24, aspectRatio = 1.1, bounds = null } = {}) => {
+  const outer = normalizeRing(room?.boundary?.outer);
+  if (outer.length < 3) return null;
+  const aabb = getRoomCameraBounds(room, bounds);
+  if (!aabb) return null;
+  const [minX, minY, minZ, maxX, , maxZ] = aabb;
+  const spanX = Math.max(maxX - minX, 0.5);
+  const spanZ = Math.max(maxZ - minZ, 0.5);
+  const interior = findRoomInteriorPoint(room, 56, { avoidFurniture: false });
+  const centerX = interior?.x ?? (minX + maxX) / 2;
+  const centerZ = interior?.z ?? (minZ + maxZ) / 2;
+  const safeAspect = Math.max(0.32, Math.min(3.5, finite(aspectRatio, 1.1)));
+  const orthoScale = Math.max(spanZ, spanX / safeAspect, 1) * Math.max(1.12, finite(padding, 1.24));
+  const floorY = minY;
+  const ceilingY = aabb[4];
+  const lift = Math.max(ceilingY - floorY, 2.4) + Math.max(spanX, spanZ) * 0.85 + 2;
+  const look = [centerX, floorY + 0.025, centerZ];
+  return {
+    roomId: room?.id ? String(room.id) : null,
+    center: look,
+    eye: [centerX, floorY + lift, centerZ],
+    look,
+    up: [0, 0, -1],
+    projection: 'ortho',
+    orthoScale,
+    radius: Math.max(spanX, spanZ, ceilingY - floorY) / 2,
+    aabb,
+  };
 };
 
 /**

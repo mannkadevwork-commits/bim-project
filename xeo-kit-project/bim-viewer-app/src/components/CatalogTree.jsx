@@ -58,7 +58,7 @@ function containsSearchMatch(node, query) {
   return (node.children || []).some((child) => containsSearchMatch(child, query));
 }
 
-function CatalogItemCard({ item, placementMode, setPlacementMode, resetSelection }) {
+function CatalogItemCard({ item, placementMode, setPlacementMode, resetSelection, categoryPath = [] }) {
   const placementId = `cat_${item.id}`;
   const isActive = placementMode?.id === placementId;
   const modelUrl = assetUrl(item.model_url || item.url);
@@ -91,7 +91,8 @@ function CatalogItemCard({ item, placementMode, setPlacementMode, resetSelection
     itemName.includes('revolving door')
   );
 
-  const wallPlacementIntent = inferredDoor ? null : resolveWallPlacementIntent(item);
+  const placementContextItem = { ...item, categoryPath };
+  const wallPlacementIntent = inferredDoor ? null : resolveWallPlacementIntent(placementContextItem);
   const wallMountedLight = Boolean(wallPlacementIntent?.wallPlacementKind === 'surface' && (
     /lighting|light|lamp|sconce/i.test(`${itemCategory} ${itemName}`)
   ));
@@ -157,7 +158,7 @@ function CatalogItemCard({ item, placementMode, setPlacementMode, resetSelection
           {item.name}
         </span>
         {wallPlacementIntent?.wallPlacementKind === 'surface' && (
-          <span className="ml-auto text-[8px] font-bold text-emerald-600 dark:text-emerald-400 uppercase shrink-0">Wall mount</span>
+          <span className="ml-auto text-[8px] font-bold text-emerald-600 dark:text-emerald-400 uppercase shrink-0">{wallPlacementIntent.isWallArt ? 'Wall art' : 'Wall mount'}</span>
         )}
         {wallPlacementIntent?.wallPlacementKind === 'opening' && (
           <span className="ml-auto text-[8px] font-bold text-amber-600 dark:text-amber-400 uppercase shrink-0">Wall opening</span>
@@ -170,11 +171,12 @@ function CatalogItemCard({ item, placementMode, setPlacementMode, resetSelection
   );
 }
 
-function CategoryNode({ node, depth, placementMode, setPlacementMode, resetSelection, searchQuery, isOpenControlled, onToggleRoot }) {
+function CategoryNode({ node, depth, placementMode, setPlacementMode, resetSelection, searchQuery, isOpenControlled, onToggleRoot, categoryPath = [] }) {
   const [isOpen, setIsOpen] = useState(false);
   const open = depth === 0 ? isOpenControlled : isOpen;
   const handleToggle = depth === 0 ? onToggleRoot : () => setIsOpen(o => !o);
 
+  const currentCategoryPath = [...categoryPath, node.name].filter(Boolean);
   const hasChildren = node.children?.length > 0;
   const hasItems = node.items?.length > 0;
   const hasContent = hasChildren || hasItems;
@@ -235,6 +237,7 @@ function CategoryNode({ node, depth, placementMode, setPlacementMode, resetSelec
               setPlacementMode={setPlacementMode}
               resetSelection={resetSelection}
               searchQuery={searchQuery}
+              categoryPath={currentCategoryPath}
             />
           ))}
           {filteredItems?.length > 0 && (
@@ -249,6 +252,7 @@ function CategoryNode({ node, depth, placementMode, setPlacementMode, resetSelec
                   placementMode={placementMode}
                   setPlacementMode={setPlacementMode}
                   resetSelection={resetSelection}
+                  categoryPath={currentCategoryPath}
                 />
               ))}
             </div>

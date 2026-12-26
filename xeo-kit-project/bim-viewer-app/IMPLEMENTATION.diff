@@ -1,0 +1,1265 @@
+--- a/src/BIMViewer.jsx
++++ b/src/BIMViewer.jsx
+@@ -33,7 +33,7 @@
+ import { getEditorChromeInsets } from './components/editorChromeLayout.mjs';
+ import { getGLBPlacementTarget, getGLBRotation, getGLBScale, isGLBModel } from './engine/assets/GLBAssetTransform.js';
+ import { buildBatchAlignment, buildBatchDistribution, buildBatchRotationY, buildBatchTranslation, buildBatchUniformScale } from './engine/assets/batchTransformOperations.mjs';
+-import { resolveSmartObjectPlacement } from './engine/assets/smartObjectEditing.mjs';
++import { resolveSmartObjectPlacement, resolveFurnitureAlignment, createOrientedBox } from './engine/assets/smartObjectEditing.mjs';
+ import { createSketchDocumentFromDetectedRooms, normalizeSketchDocument } from './utils/sketchDocument.mjs';
+ import { buildRoomNavigationModel } from './utils/roomNavigationModel.mjs';
+ 
+@@ -1527,10 +1527,31 @@
+       .map((item) => {
+         const model = viewer?.scene?.models?.[item.instanceId];
+         if (!model || model.visible === false || !model.aabb || model.aabb.length < 6) return null;
++        const aabb = Array.from(model.aabb, Number).slice(0, 6);
++        const meta = model._assetMeta || {};
++        const scale = isGLBModel(model)
++          ? getGLBScale(model)
++          : (Array.isArray(model.scale) ? Array.from(model.scale, Number) : [1, 1, 1]);
++        const dimensions = Array.isArray(meta.assetDimensions) && meta.assetDimensions.length >= 3
++          ? meta.assetDimensions.map(Number).slice(0, 3)
++          : null;
++        const hasDimensions = dimensions?.every((value) => Number.isFinite(value) && value > 0);
++        const halfExtents = hasDimensions
++          ? dimensions.map((value, axis) => Math.max(0.001, value * Math.abs(scale[axis] || 1) / 2))
++          : [(aabb[3] - aabb[0]) / 2, (aabb[4] - aabb[1]) / 2, (aabb[5] - aabb[2]) / 2];
++        const yaw = hasDimensions
++          ? (isGLBModel(model) ? getGLBRotation(model)[1] : Number(model.rotation?.[1]) || 0)
++          : 0;
++        const obb = createOrientedBox({
++          center: [(aabb[0] + aabb[3]) / 2, (aabb[1] + aabb[4]) / 2, (aabb[2] + aabb[5]) / 2],
++          halfExtents,
++          yaw,
++        });
+         return {
+           id: String(item.instanceId),
+           name: String(item.name || item.assetName || item.category || 'another placed item'),
+-          aabb: Array.from(model.aabb, Number).slice(0, 6),
++          aabb,
++          obb,
+         };
+       })
+       .filter(Boolean);
+@@ -1663,6 +1684,15 @@
+     canEditSelectedTransform && selectedAssetBoundsReady && engineState.objectEditSettings?.enabled !== false && smartEditRoomHasBoundary && engineState.objectEditSettings?.wallSnap !== false
+   );
+ 
++  const canAlignSelectedAssetToFurniture = Boolean(
++    canEditSelectedTransform && selectedAssetBoundsReady && engineState.objectEditSettings?.enabled !== false &&
++    (projectState.furniture || []).some((item) => {
++      if (!item?.instanceId || String(item.instanceId) === String(engineState.selectedAssetId)) return false;
++      const model = refs.viewerRef.current?.scene?.models?.[item.instanceId];
++      return Boolean(model && model.visible !== false && (Array.isArray(model.aabb) || ArrayBuffer.isView(model.aabb)) && model.aabb.length >= 6);
++    })
++  );
++
+   const alignSelectedAssetToNearestWall = () => {
+     if (!canAlignSelectedAssetToWall || !activeAsset || !engineState.selectedAssetId) return false;
+     const currentPosition = selectedAssetTransform?.position || [0, 0, 0];
+@@ -1699,6 +1729,39 @@
+     }], 'Align object to nearest room wall');
+   };
+ 
++  const alignSelectedAssetToNearestFurniture = () => {
++    if (!canAlignSelectedAssetToFurniture || !activeAsset || !engineState.selectedAssetId) return false;
++    const currentPosition = selectedAssetTransform?.position || [0, 0, 0];
++    const currentRotation = selectedAssetTransform?.rotation || [0, 0, 0];
++    const placement = resolveFurnitureAlignment({
++      position: currentPosition,
++      startAabb: activeAsset.aabb,
++      rotationY: currentRotation[1] || 0,
++      localHalfExtents: getSmartLocalHalfExtents(activeAsset),
++      obstacles: getSmartPlacementObstacles(engineState.selectedAssetId),
++      room: activeSmartEditRoom,
++      gap: engineState.objectEditSettings?.objectSnapGap ?? 0.08,
++      settings: engineState.objectEditSettings,
++    });
++    if (!placement) {
++      setToastMessage('No nearby furniture has a clear alignment position.');
++      window.setTimeout(() => setToastMessage(null), 2400);
++      return false;
++    }
++    const nextRotation = [...currentRotation];
++    nextRotation[1] = placement.rotationY;
++    const committed = commitSelectedAssetTransform({
++      position: placement.position,
++      rotation: nextRotation,
++      scale: selectedAssetTransform?.scale || [1, 1, 1],
++    });
++    if (committed) {
++      setToastMessage(`Aligned beside ${placement.targetName || 'nearby furniture'} · ${Math.round((engineState.objectEditSettings?.objectSnapGap ?? 0.08) * 100)} cm gap`);
++      window.setTimeout(() => setToastMessage(null), 2400);
++    }
++    return committed;
++  };
++
+   const rotateSelectedAssetBy90 = () => {
+     if (!canEditSelectedTransform || !engineState.selectedAssetId) return false;
+     const rotation = [...(selectedAssetTransform?.rotation || [0, 0, 0])];
+@@ -2535,6 +2598,8 @@
+           kind={engineState.activeStretchData.kind || null}
+           x={engineState.activeStretchData.x}
+           y={engineState.activeStretchData.y}
++          guides={engineState.activeStretchData.guides || []}
++          guideViewport={engineState.activeStretchData.guideViewport || null}
+           smartAssistEnabled={engineState.objectEditSettings?.enabled !== false}
+           smartAssistAvailable={engineState.activeStretchData.smartAssistAvailable !== false}
+           onToggleSmartAssist={() => engineActions.updateObjectEditSettings({ enabled: engineState.objectEditSettings?.enabled === false })}
+@@ -2916,6 +2981,8 @@
+             onObjectEditSettingsChange={engineActions.updateObjectEditSettings}
+             canAlignSelectedAssetToWall={canAlignSelectedAssetToWall}
+             onAlignSelectedAssetToWall={alignSelectedAssetToNearestWall}
++            canAlignSelectedAssetToFurniture={canAlignSelectedAssetToFurniture}
++            onAlignSelectedAssetToFurniture={alignSelectedAssetToNearestFurniture}
+             onRotateSelectedAsset90={rotateSelectedAssetBy90}
+             batchTransformCanEdit={batchTransformSelection.canEdit}
+             batchTransformEditReason={batchTransformSelection.reason}
+--- a/src/components/ObjectEditingControls.jsx
++++ b/src/components/ObjectEditingControls.jsx
+@@ -38,6 +38,8 @@
+   smartAssistUnavailableReason = '',
+   canAlignToWall = false,
+   onAlignToWall,
++  canAlignToFurniture = false,
++  onAlignToFurniture,
+   onRotate90,
+ }) => {
+   const [showAdvanced, setShowAdvanced] = useState(false);
+@@ -82,9 +84,10 @@
+             <RuleChip checked={settings.gridSnap !== false} disabled={rulesDisabled} label="Grid snap" icon={Grid3X3} onChange={(value) => update({ gridSnap: value })} />
+             <RuleChip checked={settings.preventOverlap !== false} disabled={rulesDisabled} label="Avoid overlap" icon={ShieldCheck} onChange={(value) => update({ preventOverlap: value })} />
+           </div>
+-          <div className="mt-2 flex items-center gap-2">
++          <div className="mt-2 grid grid-cols-2 gap-2">
+             <button type="button" disabled={rulesDisabled || !canAlignToWall} onClick={onAlignToWall} className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"><Magnet className="h-3.5 w-3.5" /> Align to wall</button>
+-            <button type="button" disabled={disabled || !enabled} onClick={onRotate90} className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"><RotateCw className="h-3.5 w-3.5" /> Rotate 90°</button>
++            <button type="button" disabled={rulesDisabled || !canAlignToFurniture} onClick={onAlignToFurniture} className="inline-flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"><Magnet className="h-3.5 w-3.5" /> Align to item</button>
++            <button type="button" disabled={disabled || !enabled} onClick={onRotate90} className="col-span-2 inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-200 px-2 py-2 text-[9px] font-bold text-slate-600 transition hover:border-[#ff914d]/60 hover:text-[#d96b25] disabled:cursor-not-allowed disabled:opacity-40 dark:border-slate-700 dark:text-slate-300"><RotateCw className="h-3.5 w-3.5" /> Rotate 90°</button>
+           </div>
+ 
+           <div className={`mt-3 flex items-start gap-2 rounded-lg border px-2.5 py-2 ${statusTone}`}>
+@@ -102,6 +105,7 @@
+           {showAdvanced && (
+             <div className="mt-1 space-y-2 rounded-lg bg-slate-50 p-2.5 dark:bg-slate-950/45">
+               <RuleChip checked={settings.wallSnap !== false} disabled={rulesDisabled || !canAlignToWall} label="Wall snapping" icon={Magnet} onChange={(value) => update({ wallSnap: value })} />
++              <RuleChip checked={settings.objectSnap !== false} disabled={rulesDisabled} label="Furniture alignment" icon={Magnet} onChange={(value) => update({ objectSnap: value })} />
+               <RuleChip checked={settings.keepInsideRoom === true} disabled={!enabled} label="Keep inside room" icon={Move} onChange={(value) => update({ keepInsideRoom: value })} />
+               <RuleChip checked={settings.floorSnap === true} disabled={!enabled} label="Floor alignment" icon={Waves} onChange={(value) => update({ floorSnap: value })} />
+               <RuleChip checked={settings.rotationSnap !== false} disabled={!enabled} label="Angle snapping" icon={RotateCw} onChange={(value) => update({ rotationSnap: value })} />
+@@ -109,7 +113,11 @@
+                 <label className="min-w-0"><span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Grid spacing</span><select value={String(settings.gridSize ?? 0.05)} disabled={!enabled || settings.gridSnap === false} onChange={(event) => update({ gridSize: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[9px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"><option value="0.01">1 cm</option><option value="0.025">2.5 cm</option><option value="0.05">5 cm</option><option value="0.1">10 cm</option><option value="0.25">25 cm</option></select></label>
+                 <label className="min-w-0"><span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Rotation step</span><select value={String(settings.rotationStep ?? 15)} disabled={!enabled || settings.rotationSnap === false} onChange={(event) => update({ rotationStep: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[9px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">{[5, 10, 15, 30, 45, 90].map((step) => <option key={step} value={step}>{step}°</option>)}</select></label>
+               </div>
+-              <div className="space-y-1 text-[8px] leading-4 text-slate-400"><p><strong className="text-slate-500 dark:text-slate-300">Try it:</strong> choose Move, grab the centre handle, then drag close to a wall or another object.</p><p>Shift locks X/Z. Alt bypasses snapping; collision and room guards stay active.</p></div>
++              <div className="grid grid-cols-2 gap-2">
++                <label className="min-w-0"><span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Object snap range</span><select value={String(settings.objectSnapDistance ?? 0.12)} disabled={!enabled || settings.objectSnap === false} onChange={(event) => update({ objectSnapDistance: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[9px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"><option value="0.05">5 cm</option><option value="0.08">8 cm</option><option value="0.12">12 cm</option><option value="0.2">20 cm</option></select></label>
++                <label className="min-w-0"><span className="mb-1 block text-[8px] font-bold uppercase tracking-wider text-slate-400">Furniture gap</span><select value={String(settings.objectSnapGap ?? 0.04)} disabled={!enabled || settings.objectSnap === false} onChange={(event) => update({ objectSnapGap: Number(event.target.value) })} className="w-full rounded-lg border border-slate-200 bg-white px-2 py-2 text-[9px] font-semibold text-slate-700 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"><option value="0.02">2 cm</option><option value="0.04">4 cm</option><option value="0.08">8 cm</option><option value="0.12">12 cm</option></select></label>
++              </div>
++              <div className="space-y-1 text-[8px] leading-4 text-slate-400"><p><strong className="text-slate-500 dark:text-slate-300">Try it:</strong> choose Move, grab the centre handle, then drag close to a wall or another item. Alignment guides appear on snap.</p><p>Shift locks X/Z. Alt bypasses snapping; collision and room guards stay active.</p></div>
+             </div>
+           )}
+         </>
+--- a/src/components/RightPanel.jsx
++++ b/src/components/RightPanel.jsx
+@@ -46,7 +46,7 @@
+   isSelectedLightFixture = false, selectedLightEnabled = false, selectedLightIntensity = 0.30, selectedLightTemperature = 4000, onToggleSelectedLight = null, onSetSelectedLightIntensity = null,
+   selectedAssetTransform = null, canEditSelectedTransform = false, selectedTransformEditReason = '', onApplyAssetTransform = null,
+   objectEditSettings = {}, objectEditFeedback = null, onObjectEditSettingsChange = null,
+-  canAlignSelectedAssetToWall = false, onAlignSelectedAssetToWall = null, onRotateSelectedAsset90 = null,
++  canAlignSelectedAssetToWall = false, onAlignSelectedAssetToWall = null, canAlignSelectedAssetToFurniture = false, onAlignSelectedAssetToFurniture = null, onRotateSelectedAsset90 = null,
+   batchTransformCanEdit = false, batchTransformEditReason = '', batchGroupId = null,
+   onBatchTranslate = null, onBatchRotate = null, onBatchScale = null, onBatchAlign = null, onBatchDistribute = null,
+   onGroupSelection = null, onUngroupSelection = null, onBrowseMaterials = null,
+@@ -510,6 +510,8 @@
+                                       onChange={onObjectEditSettingsChange}
+                                       canAlignToWall={canAlignSelectedAssetToWall}
+                                       onAlignToWall={onAlignSelectedAssetToWall}
++                                      canAlignToFurniture={canAlignSelectedAssetToFurniture}
++                                      onAlignToFurniture={onAlignSelectedAssetToFurniture}
+                                       onRotate90={onRotateSelectedAsset90}
+                                     />
+                                     <details className="rounded-xl border border-slate-200 bg-white dark:border-slate-700 dark:bg-slate-900/40">
+--- a/src/components/StretchTooltipOverlay.jsx
++++ b/src/components/StretchTooltipOverlay.jsx
+@@ -23,7 +23,7 @@
+   rotate: { icon: RotateCw, accent: 'text-sky-200', tone: 'text-sky-300 bg-sky-400/10 border-sky-300/20', chip: 'DRAG ARC' },
+ };
+ 
+-export const StretchTooltipOverlay = ({ visible, label, status = 'ready', message = '', kind = null, x = null, y = null, smartAssistEnabled = true, smartAssistAvailable = true, onToggleSmartAssist = null, onOpenAppearance = null }) => {
++export const StretchTooltipOverlay = ({ visible, label, status = 'ready', message = '', kind = null, x = null, y = null, smartAssistEnabled = true, smartAssistAvailable = true, onToggleSmartAssist = null, onOpenAppearance = null, guides = [], guideViewport = null }) => {
+   const [manualPosition, setManualPosition] = useState(null);
+   const dragRef = useRef(null);
+   const rootRef = useRef(null);
+@@ -89,7 +89,33 @@
+       : 'border-white/10 bg-white/[0.04] text-slate-300';
+ 
+   return (
+-    <div
++    <>
++      {Array.isArray(guides) && guides.length > 0 && guideViewport?.width > 0 && guideViewport?.height > 0 && (
++        <svg
++          className="pointer-events-none fixed z-[130] overflow-visible"
++          aria-hidden="true"
++          style={{ left: `${guideViewport.left}px`, top: `${guideViewport.top}px`, width: `${guideViewport.width}px`, height: `${guideViewport.height}px` }}
++          viewBox={`0 0 ${guideViewport.width} ${guideViewport.height}`}
++        >
++          {guides.map((guide, index) => {
++            const isGap = guide.type === 'object-gap';
++            const isWall = guide.type === 'wall';
++            const stroke = isGap ? '#fbbf24' : isWall ? '#38bdf8' : '#34d399';
++            const midX = (guide.x1 + guide.x2) / 2;
++            const midY = (guide.y1 + guide.y2) / 2;
++            return (
++              <g key={`${guide.type || 'guide'}-${index}`}>
++                <line x1={guide.x1} y1={guide.y1} x2={guide.x2} y2={guide.y2} stroke={stroke} strokeWidth="5" opacity="0.14" />
++                <line x1={guide.x1} y1={guide.y1} x2={guide.x2} y2={guide.y2} stroke={stroke} strokeWidth="1.6" strokeDasharray={isGap ? '3 3' : '7 4'} opacity="0.96" />
++                <circle cx={guide.x1} cy={guide.y1} r="2.5" fill={stroke} />
++                <circle cx={guide.x2} cy={guide.y2} r="2.5" fill={stroke} />
++                {guide.label && <text x={midX + 7} y={midY - 7} fill={stroke} fontSize="10" fontWeight="700" paintOrder="stroke" stroke="#0f172a" strokeWidth="3" strokeLinejoin="round">{guide.label}</text>}
++              </g>
++            );
++          })}
++        </svg>
++      )}
++      <div
+       ref={rootRef}
+       className="fixed z-[150] w-[min(260px,calc(100vw-24px))] overflow-hidden rounded-2xl border border-white/10 bg-slate-950/95 text-white shadow-[0_16px_48px_rgba(0,0,0,0.5)] backdrop-blur-xl pointer-events-auto"
+       style={style}
+@@ -134,6 +160,7 @@
+           </button>
+         </div>
+       )}
+-    </div>
++      </div>
++    </>
+   );
+ };
+--- a/src/engine/assets/smartObjectEditing.mjs
++++ b/src/engine/assets/smartObjectEditing.mjs
+@@ -6,6 +6,9 @@
+   gridSize: 0.05,
+   wallSnap: true,
+   wallSnapDistance: 0.18,
++  objectSnap: true,
++  objectSnapDistance: 0.12,
++  objectSnapGap: 0.04,
+   floorSnap: false,
+   preventOverlap: true,
+   keepInsideRoom: false,
+@@ -36,6 +39,9 @@
+     gridSize,
+     wallSnap: source.wallSnap !== false,
+     wallSnapDistance: Math.min(1, Math.max(0.02, finite(source.wallSnapDistance, DEFAULT_SMART_OBJECT_SETTINGS.wallSnapDistance))),
++    objectSnap: source.objectSnap !== false,
++    objectSnapDistance: Math.min(0.5, Math.max(0.01, finite(source.objectSnapDistance, DEFAULT_SMART_OBJECT_SETTINGS.objectSnapDistance))),
++    objectSnapGap: Math.min(0.5, Math.max(0, finite(source.objectSnapGap, DEFAULT_SMART_OBJECT_SETTINGS.objectSnapGap))),
+     floorSnap: source.floorSnap === true,
+     preventOverlap: source.preventOverlap !== false,
+     keepInsideRoom: source.keepInsideRoom === true,
+@@ -203,32 +209,263 @@
+   center[0] + halfExtents[0], center[1] + halfExtents[1], center[2] + halfExtents[2],
+ ];
+ 
+-const intersectionVolume = (a, b, clearance = 0) => {
+-  if (!validAabb(a) || !validAabb(b)) return 0;
+-  const overlapX = Math.min(a[3], b[3] + clearance) - Math.max(a[0], b[0] - clearance);
+-  const overlapY = Math.min(a[4], b[4] + clearance) - Math.max(a[1], b[1] - clearance);
+-  const overlapZ = Math.min(a[5], b[5] + clearance) - Math.max(a[2], b[2] - clearance);
+-  if (overlapX <= 0.005 || overlapY <= 0.04 || overlapZ <= 0.005) return 0;
+-  return overlapX * overlapY * overlapZ;
++const obbAxes = (yawDegrees = 0) => {
++  const radians = finite(yawDegrees) * Math.PI / 180;
++  const cosine = Math.cos(radians);
++  const sine = Math.sin(radians);
++  // Match the editor's Y-rotation convention: local X=(cos,-sin), local Z=(sin,cos).
++  return [
++    { x: cosine, z: -sine },
++    { x: sine, z: cosine },
++  ];
++};
++
++export const createOrientedBox = ({ center, halfExtents, yaw = 0 } = {}) => {
++  const safeCenter = vector3(center);
++  const safeHalf = vector3(halfExtents, [0.001, 0.001, 0.001]).map((value) => Math.max(0.001, Math.abs(value)));
++  const axes = obbAxes(yaw);
++  return {
++    center: safeCenter,
++    halfExtents: safeHalf,
++    yaw: finite(yaw),
++    axes,
++  };
++};
++
++const normalizeObb = (value, fallbackAabb = null) => {
++  if (value?.center && value?.halfExtents) {
++    return createOrientedBox(value);
++  }
++  if (!validAabb(fallbackAabb)) return null;
++  const aabb = aabbArray(fallbackAabb);
++  return createOrientedBox({ center: aabbCenter(aabb), halfExtents: aabbHalfExtents(aabb), yaw: 0 });
++};
++
++const obbProjectedRadius = (obb, axis) => {
++  const [axisX, axisZ] = obb.axes || obbAxes(obb.yaw);
++  return Math.abs(axis.x * axisX.x + axis.z * axisX.z) * obb.halfExtents[0]
++    + Math.abs(axis.x * axisZ.x + axis.z * axisZ.z) * obb.halfExtents[2];
++};
++
++export const getOrientedBoxCorners = (value) => {
++  const obb = normalizeObb(value);
++  if (!obb) return [];
++  const [axisX, axisZ] = obb.axes;
++  const [halfX, , halfZ] = obb.halfExtents;
++  return [
++    [-1, -1], [1, -1], [1, 1], [-1, 1],
++  ].map(([sx, sz]) => ({
++    x: obb.center[0] + axisX.x * halfX * sx + axisZ.x * halfZ * sz,
++    z: obb.center[2] + axisX.z * halfX * sx + axisZ.z * halfZ * sz,
++  }));
++};
++
++export const orientedBoxToAabb = (value) => {
++  const obb = normalizeObb(value);
++  if (!obb) return null;
++  const [axisX, axisZ] = obb.axes;
++  const halfX = Math.abs(axisX.x) * obb.halfExtents[0] + Math.abs(axisZ.x) * obb.halfExtents[2];
++  const halfZ = Math.abs(axisX.z) * obb.halfExtents[0] + Math.abs(axisZ.z) * obb.halfExtents[2];
++  return makeAabbFromCenter(obb.center, [halfX, obb.halfExtents[1], halfZ]);
++};
++
++const obbProjection = (obb, axis) => {
++  const center = obb.center[0] * axis.x + obb.center[2] * axis.z;
++  const radius = obbProjectedRadius(obb, axis);
++  return { min: center - radius, max: center + radius, center, radius };
++};
++
++const cross2 = (a, b, c) => (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x);
++const segmentsIntersect = (a, b, c, d) => {
++  const ab1 = cross2(a, b, c);
++  const ab2 = cross2(a, b, d);
++  const cd1 = cross2(c, d, a);
++  const cd2 = cross2(c, d, b);
++  return ab1 * ab2 < -1e-9 && cd1 * cd2 < -1e-9;
++};
++
++const pointInConvexPolygon = (point, polygon) => {
++  if (!point || polygon.length < 3) return false;
++  let sign = 0;
++  for (let index = 0; index < polygon.length; index += 1) {
++    const value = cross2(polygon[index], polygon[(index + 1) % polygon.length], point);
++    if (Math.abs(value) <= 1e-8) continue;
++    const nextSign = Math.sign(value);
++    if (sign && nextSign !== sign) return false;
++    sign = nextSign;
++  }
++  return true;
+ };
+ 
+-const isAabbInsideRoom = (aabb, room) => {
+-  if (!validAabb(aabb)) return false;
++const polygonIntersectionArea = (subjectPolygon, clipPolygon) => {
++  let output = subjectPolygon.map((point) => ({ x: point.x, z: point.z }));
++  if (output.length < 3 || clipPolygon.length < 3) return 0;
++  const clipArea = polygonArea(clipPolygon);
++  const orientation = clipArea >= 0 ? 1 : -1;
++  for (let edgeIndex = 0; edgeIndex < clipPolygon.length; edgeIndex += 1) {
++    const edgeStart = clipPolygon[edgeIndex];
++    const edgeEnd = clipPolygon[(edgeIndex + 1) % clipPolygon.length];
++    const input = output;
++    output = [];
++    if (!input.length) break;
++    const inside = (point) => orientation * cross2(edgeStart, edgeEnd, point) >= -1e-8;
++    const intersection = (start, end) => {
++      const dx1 = end.x - start.x;
++      const dz1 = end.z - start.z;
++      const dx2 = edgeEnd.x - edgeStart.x;
++      const dz2 = edgeEnd.z - edgeStart.z;
++      const denominator = dx1 * dz2 - dz1 * dx2;
++      if (Math.abs(denominator) <= EPSILON) return { x: end.x, z: end.z };
++      const t = ((edgeStart.x - start.x) * dz2 - (edgeStart.z - start.z) * dx2) / denominator;
++      return { x: start.x + t * dx1, z: start.z + t * dz1 };
++    };
++    let previous = input[input.length - 1];
++    for (const current of input) {
++      const currentInside = inside(current);
++      const previousInside = inside(previous);
++      if (currentInside) {
++        if (!previousInside) output.push(intersection(previous, current));
++        output.push(current);
++      } else if (previousInside) {
++        output.push(intersection(previous, current));
++      }
++      previous = current;
++    }
++  }
++  return output.length >= 3 ? Math.abs(polygonArea(output)) : 0;
++};
++
++/** Exact 2D footprint intersection (convex rectangle clipping) × vertical overlap. */
++export const orientedBoxIntersectionVolume = (firstValue, secondValue, clearance = 0) => {
++  const first = normalizeObb(firstValue);
++  const second = normalizeObb(secondValue);
++  if (!first || !second) return 0;
++  const verticalOverlap = Math.min(
++    first.center[1] + first.halfExtents[1],
++    second.center[1] + second.halfExtents[1],
++  ) - Math.max(
++    first.center[1] - first.halfExtents[1],
++    second.center[1] - second.halfExtents[1],
++  );
++  if (verticalOverlap <= 0.04) return 0;
++  const inflate = Math.max(0, finite(clearance));
++  const firstInflated = createOrientedBox({ ...first, halfExtents: [first.halfExtents[0] + inflate, first.halfExtents[1], first.halfExtents[2] + inflate] });
++  const firstCorners = getOrientedBoxCorners(firstInflated);
++  const secondCorners = getOrientedBoxCorners(second);
++  // SAT first: cheaply reject separated oriented footprints before clipping.
++  const axes = [...first.axes, ...second.axes];
++  for (const axis of axes) {
++    const a = obbProjection(firstInflated, axis);
++    const b = obbProjection(second, axis);
++    if (Math.min(a.max, b.max) - Math.max(a.min, b.min) <= 0.005) return 0;
++  }
++  const area = polygonIntersectionArea(firstCorners, secondCorners);
++  return area > 1e-8 ? area * verticalOverlap : 0;
++};
++
++const guideLine = (start, end, type, label = '') => ({
++  type,
++  label,
++  start: Array.from(start, Number),
++  end: Array.from(end, Number),
++});
++
++const buildWorldAabbFromObb = orientedBoxToAabb;
++
++const intersectionVolume = (first, second, clearance = 0) => {
++  const firstObb = first?.center && first?.halfExtents ? first : normalizeObb(null, first);
++  const secondObb = second?.center && second?.halfExtents ? second : normalizeObb(null, second);
++  return firstObb && secondObb
++    ? orientedBoxIntersectionVolume(firstObb, secondObb, clearance)
++    : 0;
++};
++
++const isOrientedFootprintInsideRoom = (obb, room) => {
++  if (!obb) return false;
+   const outer = normalizeRing(room?.boundary?.outer);
+   if (outer.length < 3) return false;
+-  const holes = (Array.isArray(room?.boundary?.holes) ? room.boundary.holes : []).map(normalizeRing).filter((ring) => ring.length >= 3);
+-  const corners = [
+-    { x: aabb[0], z: aabb[2] }, { x: aabb[0], z: aabb[5] },
+-    { x: aabb[3], z: aabb[2] }, { x: aabb[3], z: aabb[5] },
+-    { x: (aabb[0] + aabb[3]) / 2, z: (aabb[2] + aabb[5]) / 2 },
+-  ];
+-  return corners.every((corner) => pointInRing(corner, outer) && !holes.some((hole) => pointInRing(corner, hole)));
++  const holes = (Array.isArray(room?.boundary?.holes) ? room.boundary.holes : [])
++    .map(normalizeRing).filter((ring) => ring.length >= 3);
++  const corners = getOrientedBoxCorners(obb);
++  if (!corners.every((corner) => pointInRing(corner, outer) && !holes.some((hole) => pointInRing(corner, hole)))) return false;
++  const footprintEdges = corners.map((point, index) => [point, corners[(index + 1) % corners.length]]);
++  const ringEdges = (ring) => ring.map((point, index) => [point, ring[(index + 1) % ring.length]]);
++  // A concave room boundary can cross a footprint even when all four corners
++  // happen to be inside. Reject those edge crossings explicitly.
++  for (const [a, b] of footprintEdges) {
++    for (const [c, d] of ringEdges(outer)) if (segmentsIntersect(a, b, c, d)) return false;
++    for (const hole of holes) {
++      for (const [c, d] of ringEdges(hole)) if (segmentsIntersect(a, b, c, d)) return false;
++    }
++  }
++  // A small hole can sit wholly underneath the furniture without touching its
++  // four corners, so test the hole vertices against the oriented footprint.
++  if (holes.some((hole) => hole.some((point) => pointInConvexPolygon(point, corners)))) return false;
++  return true;
++};
++
++const obbVerticalOverlap = (first, second) => Math.min(
++  first.center[1] + first.halfExtents[1],
++  second.center[1] + second.halfExtents[1],
++) - Math.max(
++  first.center[1] - first.halfExtents[1],
++  second.center[1] - second.halfExtents[1],
++);
++
++const objectSnapCandidate = ({ candidateObb, obstacles, threshold, gap }) => {
++  if (!candidateObb || !Array.isArray(obstacles) || !obstacles.length) return null;
++  const proposals = [];
++  for (const obstacle of obstacles) {
++    if (!obstacle?.id || !validAabb(obstacle.aabb)) continue;
++    const obstacleObb = normalizeObb(obstacle.obb, obstacle.aabb);
++    if (!obstacleObb || obbVerticalOverlap(candidateObb, obstacleObb) < 0.25) continue;
++    for (let axisIndex = 0; axisIndex < 2; axisIndex += 1) {
++      const primaryAxis = obstacleObb.axes[axisIndex];
++      const crossAxis = obstacleObb.axes[1 - axisIndex];
++      const candidatePrimary = obbProjection(candidateObb, primaryAxis);
++      const obstaclePrimary = obbProjection(obstacleObb, primaryAxis);
++      const candidateCross = obbProjection(candidateObb, crossAxis);
++      const obstacleCross = obbProjection(obstacleObb, crossAxis);
++      const signedSide = candidatePrimary.center >= obstaclePrimary.center ? 1 : -1;
++      const currentGap = (candidatePrimary.center - obstaclePrimary.center) * signedSide
++        - candidatePrimary.radius - obstaclePrimary.radius;
++      const alongCorrection = signedSide * (gap - currentGap);
++      const crossCorrection = obstacleCross.center - candidateCross.center;
++      if (Math.abs(currentGap - gap) > threshold || Math.abs(crossCorrection) > threshold) continue;
++      const correctionLength = Math.hypot(alongCorrection, crossCorrection);
++      if (correctionLength <= 1e-5 || correctionLength > threshold * 1.45) continue;
++      const nextCenter = [
++        candidateObb.center[0] + primaryAxis.x * alongCorrection + crossAxis.x * crossCorrection,
++        candidateObb.center[1],
++        candidateObb.center[2] + primaryAxis.z * alongCorrection + crossAxis.z * crossCorrection,
++      ];
++      const nextObb = createOrientedBox({ center: nextCenter, halfExtents: candidateObb.halfExtents, yaw: candidateObb.yaw });
++      if (orientedBoxIntersectionVolume(nextObb, obstacleObb, 0.002) > 1e-5) continue;
++      proposals.push({
++        obb: nextObb,
++        distance: correctionLength,
++        obstacle,
++        guides: [
++          guideLine(
++            [obstacleObb.center[0] - primaryAxis.x * (obstaclePrimary.radius + 0.45), candidateObb.center[1], obstacleObb.center[2] - primaryAxis.z * (obstaclePrimary.radius + 0.45)],
++            [obstacleObb.center[0] + primaryAxis.x * (obstaclePrimary.radius + 0.45), candidateObb.center[1], obstacleObb.center[2] + primaryAxis.z * (obstaclePrimary.radius + 0.45)],
++            'object-align',
++            'Aligned with nearby furniture',
++          ),
++          guideLine(
++            [obstacleObb.center[0] + primaryAxis.x * obstaclePrimary.radius, candidateObb.center[1] + 0.025, obstacleObb.center[2] + primaryAxis.z * obstaclePrimary.radius],
++            [nextObb.center[0] - primaryAxis.x * candidatePrimary.radius, nextObb.center[1] + 0.025, nextObb.center[2] - primaryAxis.z * candidatePrimary.radius],
++            'object-gap',
++            `${Math.round(gap * 100)} cm spacing`,
++          ),
++        ],
++      });
++    }
++  }
++  proposals.sort((a, b) => a.distance - b.distance);
++  return proposals[0] || null;
+ };
+ 
+-/**
+- * Resolves one live furniture move against the active room and other placed assets.
+- * AABB overlap is treated as a placement warning/guard, not a physical simulation.
+- */
+ export const resolveSmartObjectPlacement = ({
+   position,
+   startPosition,
+@@ -249,13 +486,13 @@
+   let nextPosition = vector3(position, originalPosition);
+   const startBounds = validAabb(startAabb) ? aabbArray(startAabb) : null;
+   if (!startBounds || !safeSettings.enabled) {
+-    return { position: nextPosition, rotationY: finite(startRotationY), blocked: false, snapped: false, snapTypes: [], aabb: startBounds };
++    return { position: nextPosition, rotationY: finite(candidateRotationY, finite(startRotationY)), blocked: false, snapped: false, snapTypes: [], guides: [], aabb: startBounds };
+   }
+ 
+   const snapTypes = [];
++  let guides = [];
+   let nextYaw = finite(candidateRotationY, finite(startRotationY));
+   const snappingActive = !disableSnap;
+-
+   if (snappingActive && safeSettings.gridSnap) {
+     const x = snapValueToStep(nextPosition[0], safeSettings.gridSize);
+     const z = snapValueToStep(nextPosition[2], safeSettings.gridSize);
+@@ -270,39 +507,33 @@
+   const candidateLocalHalf = Array.isArray(candidateLocalHalfExtents) && candidateLocalHalfExtents.length >= 3 && candidateLocalHalfExtents.slice(0, 3).every((value) => Number.isFinite(Number(value)) && Number(value) > 0)
+     ? vector3(candidateLocalHalfExtents)
+     : localHalf;
+-  const canComputeRotatedFootprint = Array.isArray(localHalfExtents) && localHalfExtents.length >= 3;
+-  const canComputeCandidateFootprint = canComputeRotatedFootprint || Array.isArray(candidateLocalHalfExtents);
+ 
+-  const buildCandidateAabb = (candidatePosition, yaw) => {
+-    const candidateCenter = candidatePosition.map((value, axis) => value + pivotOffset[axis]);
+-    const half = canComputeCandidateFootprint
+-      ? rotateFootprintHalfExtents(candidateLocalHalf, yaw)
+-      : aabbHalfExtents(startBounds);
+-    return makeAabbFromCenter(candidateCenter, half);
+-  };
+-
+-  let candidateAabb = buildCandidateAabb(nextPosition, nextYaw);
++  const buildCandidateObb = (candidatePosition, yaw) => createOrientedBox({
++    center: candidatePosition.map((value, axis) => value + pivotOffset[axis]),
++    halfExtents: candidateLocalHalf,
++    yaw,
++  });
++  let candidateObb = buildCandidateObb(nextPosition, nextYaw);
++  let candidateAabb = buildWorldAabbFromObb(candidateObb);
+   let wallSnap = null;
+ 
+-  // Optional floor snap keeps the object's lowest point on the active room's
+-  // floor plane. It is deliberately opt-in for wall-mounted/decorative assets.
+   if (snappingActive && safeSettings.floorSnap && Number.isFinite(Number(room?.floorY))) {
+     const floorCorrection = Number(room.floorY) - candidateAabb[1];
+     if (Math.abs(floorCorrection) > EPSILON) {
+       nextPosition = [nextPosition[0], nextPosition[1] + floorCorrection, nextPosition[2]];
+-      candidateAabb = buildCandidateAabb(nextPosition, nextYaw);
++      candidateObb = buildCandidateObb(nextPosition, nextYaw);
++      candidateAabb = buildWorldAabbFromObb(candidateObb);
+       snapTypes.push('floor');
+     }
+   }
+ 
+   if (room?.boundary?.outer && ((snappingActive && safeSettings.wallSnap) || forceWallSnap)) {
+-    let center = aabbCenter(candidateAabb);
++    const center = candidateObb.center;
+     let nearest = nearestOuterWall({ x: center[0], z: center[2] }, room);
+     if (nearest) {
+       const initialSignedDistance = (center[0] - nearest.x) * nearest.inward.x + (center[2] - nearest.z) * nearest.inward.z;
+-      const initialHalfExtent = Math.abs(nearest.inward.x) * (candidateAabb[3] - candidateAabb[0]) / 2 +
+-        Math.abs(nearest.inward.z) * (candidateAabb[5] - candidateAabb[2]) / 2;
+-      const initialGap = initialSignedDistance - initialHalfExtent;
++      const initialRadius = obbProjectedRadius(candidateObb, nearest.inward);
++      const initialGap = initialSignedDistance - initialRadius;
+       const withinSnapRange = forceWallSnap || (initialGap >= -0.08 && initialGap <= safeSettings.wallSnapDistance);
+       if (withinSnapRange) {
+         if (allowWallRotation) {
+@@ -316,67 +547,77 @@
+             snapTypes.push('wall-angle');
+           }
+         }
+-
+-        // Rebuild footprint after wall rotation, then calculate clearance using
+-        // the rotated dimensions. This avoids pushing long objects into walls.
+-        candidateAabb = buildCandidateAabb(nextPosition, nextYaw);
+-        center = aabbCenter(candidateAabb);
+-        nearest = nearestOuterWall({ x: center[0], z: center[2] }, room) || nearest;
+-        const signedDistance = (center[0] - nearest.x) * nearest.inward.x + (center[2] - nearest.z) * nearest.inward.z;
+-        const halfExtentIntoWall = Math.abs(nearest.inward.x) * (candidateAabb[3] - candidateAabb[0]) / 2 +
+-          Math.abs(nearest.inward.z) * (candidateAabb[5] - candidateAabb[2]) / 2;
+-        const gap = signedDistance - halfExtentIntoWall;
++        candidateObb = buildCandidateObb(nextPosition, nextYaw);
++        candidateAabb = buildWorldAabbFromObb(candidateObb);
++        nearest = nearestOuterWall({ x: candidateObb.center[0], z: candidateObb.center[2] }, room) || nearest;
++        const signedDistance = (candidateObb.center[0] - nearest.x) * nearest.inward.x + (candidateObb.center[2] - nearest.z) * nearest.inward.z;
++        const radius = obbProjectedRadius(candidateObb, nearest.inward);
++        const gap = signedDistance - radius;
+         const correction = 0.012 - gap;
+         const correctedCenter = [
+-          center[0] + nearest.inward.x * correction,
+-          center[1],
+-          center[2] + nearest.inward.z * correction,
++          candidateObb.center[0] + nearest.inward.x * correction,
++          candidateObb.center[1],
++          candidateObb.center[2] + nearest.inward.z * correction,
+         ];
+-        const correctedPosition = correctedCenter.map((value, axis) => value - pivotOffset[axis]);
+-        nextPosition = [correctedPosition[0], nextPosition[1], correctedPosition[2]];
++        nextPosition = correctedCenter.map((value, axis) => value - pivotOffset[axis]);
++        candidateObb = buildCandidateObb(nextPosition, nextYaw);
++        candidateAabb = buildWorldAabbFromObb(candidateObb);
+         wallSnap = { segmentIndex: nearest.segmentIndex, gapBefore: initialGap, distance: nearest.distance };
+         snapTypes.push('wall');
+-        candidateAabb = buildCandidateAabb(nextPosition, nextYaw);
++        const ring = normalizeRing(room.boundary.outer);
++        const wallStart = ring[nearest.segmentIndex];
++        const wallEnd = ring[(nearest.segmentIndex + 1) % ring.length];
++        guides.push(guideLine([wallStart.x, candidateObb.center[1] + 0.04, wallStart.z], [wallEnd.x, candidateObb.center[1] + 0.04, wallEnd.z], 'wall', 'Wall alignment'));
+       }
+     }
+   }
+ 
++  let objectSnap = null;
++  if (snappingActive && safeSettings.objectSnap && !wallSnap) {
++    objectSnap = objectSnapCandidate({
++      candidateObb,
++      obstacles,
++      threshold: safeSettings.objectSnapDistance,
++      gap: safeSettings.objectSnapGap,
++    });
++    if (objectSnap) {
++      candidateObb = objectSnap.obb;
++      candidateAabb = buildWorldAabbFromObb(candidateObb);
++      nextPosition = candidateObb.center.map((value, axis) => value - pivotOffset[axis]);
++      guides = [...guides, ...objectSnap.guides];
++      snapTypes.push('object-align', 'object-gap');
++    }
++  }
++
+   const hasRoomBoundary = Array.isArray(room?.boundary?.outer) && room.boundary.outer.length >= 3;
+-  if (safeSettings.keepInsideRoom && hasRoomBoundary && !isAabbInsideRoom(candidateAabb, room)) {
++  if (safeSettings.keepInsideRoom && hasRoomBoundary && !isOrientedFootprintInsideRoom(candidateObb, room)) {
+     return {
+-      position: nextPosition,
+-      rotationY: nextYaw,
+-      aabb: candidateAabb,
+-      snapped: snapTypes.length > 0,
+-      snapTypes,
+-      wallSnap,
+-      blocked: true,
+-      reason: 'This item would extend outside the active room.',
+-      blockingAssetId: null,
++      position: nextPosition, rotationY: nextYaw, aabb: candidateAabb, obb: candidateObb,
++      snapped: false, snapTypes: [], guides: [], wallSnap: null, objectSnap: null,
++      blocked: true, reason: 'This item would extend outside the active room.', blockingAssetId: null,
+     };
+   }
+ 
+   if (safeSettings.preventOverlap) {
+     const clearance = safeSettings.collisionClearance;
++    const startCenter = originalPosition.map((value, axis) => value + pivotOffset[axis]);
++    const startObb = createOrientedBox({ center: startCenter, halfExtents: localHalf, yaw: startRotationY });
+     const baselineCollisions = new Map();
+     for (const obstacle of obstacles || []) {
+       if (!obstacle?.id || !validAabb(obstacle.aabb)) continue;
+-      baselineCollisions.set(String(obstacle.id), intersectionVolume(startBounds, obstacle.aabb, clearance));
++      const obstacleObb = normalizeObb(obstacle.obb, obstacle.aabb);
++      baselineCollisions.set(String(obstacle.id), intersectionVolume(startObb, obstacleObb, clearance));
+     }
+     for (const obstacle of obstacles || []) {
+       if (!obstacle?.id || !validAabb(obstacle.aabb)) continue;
+-      const nextOverlap = intersectionVolume(candidateAabb, obstacle.aabb, clearance);
++      const obstacleObb = normalizeObb(obstacle.obb, obstacle.aabb);
++      const nextOverlap = intersectionVolume(candidateObb, obstacleObb, clearance);
+       const baselineOverlap = baselineCollisions.get(String(obstacle.id)) || 0;
+       if (nextOverlap > Math.max(1e-5, baselineOverlap + 1e-4)) {
+         return {
+-          position: nextPosition,
+-          rotationY: nextYaw,
+-          aabb: candidateAabb,
+-          snapped: snapTypes.length > 0,
+-          snapTypes,
+-          wallSnap,
+-          blocked: true,
+-          reason: `This position overlaps ${obstacle.name || 'another placed item'}.`,
++          position: nextPosition, rotationY: nextYaw, aabb: candidateAabb, obb: candidateObb,
++          snapped: false, snapTypes: [], guides: [], wallSnap: null, objectSnap: null,
++          blocked: true, reason: `This position overlaps ${obstacle.name || 'another placed item'}.`,
+           blockingAssetId: String(obstacle.id),
+         };
+       }
+@@ -384,18 +625,113 @@
+   }
+ 
+   return {
+-    position: nextPosition,
+-    rotationY: nextYaw,
+-    aabb: candidateAabb,
+-    snapped: snapTypes.length > 0,
+-    snapTypes,
+-    wallSnap,
+-    blocked: false,
+-    reason: '',
+-    blockingAssetId: null,
++    position: nextPosition, rotationY: nextYaw, aabb: candidateAabb, obb: candidateObb,
++    snapped: snapTypes.length > 0, snapTypes, guides, wallSnap, objectSnap,
++    blocked: false, reason: '', blockingAssetId: null,
+   };
+ };
+ 
++/**
++ * Aligns a selected catalogue item beside its nearest placed neighbour. Both
++ * boxes are oriented; the result keeps their long axes parallel and applies a
++ * configurable clear gap while centring the cross-axis alignment.
++ */
++export const resolveFurnitureAlignment = ({
++  position,
++  startAabb = null,
++  rotationY = 0,
++  localHalfExtents,
++  obstacles = [],
++  gap = 0.08,
++  maxDistance = 2.5,
++  room = null,
++  settings = DEFAULT_SMART_OBJECT_SETTINGS,
++}) => {
++  const half = vector3(localHalfExtents, [0.001, 0.001, 0.001]);
++  if (!Array.isArray(position) || position.length < 3 || !obstacles.length) return null;
++  const startPosition = vector3(position);
++  const pivotOffset = validAabb(startAabb) ? aabbCenter(aabbArray(startAabb)).map((value, axis) => value - startPosition[axis]) : [0, 0, 0];
++  const currentWorldCenter = startPosition.map((value, axis) => value + pivotOffset[axis]);
++  const candidates = [];
++  for (const obstacle of obstacles) {
++    if (!obstacle?.id || !validAabb(obstacle.aabb)) continue;
++    const target = normalizeObb(obstacle.obb, obstacle.aabb);
++    if (!target) continue;
++    const yaw = target.yaw;
++    const candidateAtOrigin = createOrientedBox({ center: currentWorldCenter, halfExtents: half, yaw });
++    if (obbVerticalOverlap(candidateAtOrigin, target) < 0.25) continue;
++    const dx = currentWorldCenter[0] - target.center[0];
++    const dz = currentWorldCenter[2] - target.center[2];
++    const localX = dx * target.axes[0].x + dz * target.axes[0].z;
++    const localZ = dx * target.axes[1].x + dz * target.axes[1].z;
++    const axisIndex = Math.abs(localX) >= Math.abs(localZ) ? 0 : 1;
++    const primaryAxis = target.axes[axisIndex];
++    const crossAxis = target.axes[1 - axisIndex];
++    const candidateRadiusPrimary = obbProjectedRadius(candidateAtOrigin, primaryAxis);
++    const targetRadiusPrimary = obbProjectedRadius(target, primaryAxis);
++    const side = (dx * primaryAxis.x + dz * primaryAxis.z) >= 0 ? 1 : -1;
++    const nextCenter = [
++      target.center[0] + primaryAxis.x * side * (targetRadiusPrimary + candidateRadiusPrimary + Math.max(0, finite(gap, 0.08))) + crossAxis.x * 0,
++      currentWorldCenter[1],
++      target.center[2] + primaryAxis.z * side * (targetRadiusPrimary + candidateRadiusPrimary + Math.max(0, finite(gap, 0.08))) + crossAxis.z * 0,
++    ];
++    const candidate = createOrientedBox({ center: nextCenter, halfExtents: half, yaw });
++    // Project the selected and target centres onto the cross axis and remove
++    // that offset so the two objects form a clean, parallel furniture row.
++    const crossDelta = (target.center[0] - candidate.center[0]) * crossAxis.x + (target.center[2] - candidate.center[2]) * crossAxis.z;
++    candidate.center[0] += crossAxis.x * crossDelta;
++    candidate.center[2] += crossAxis.z * crossDelta;
++    const candidatePosition = candidate.center.map((value, axis) => value - pivotOffset[axis]);
++    const placement = resolveSmartObjectPlacement({
++      position: candidatePosition,
++      startPosition,
++      startAabb: validAabb(startAabb) ? startAabb : makeAabbFromCenter(startPosition, rotateFootprintHalfExtents(half, rotationY)),
++      startRotationY: rotationY,
++      candidateRotationY: yaw,
++      localHalfExtents: half,
++      room,
++      obstacles,
++      settings: {
++        ...settings,
++        gridSnap: false,
++        wallSnap: false,
++        objectSnap: false,
++        keepInsideRoom: Boolean(room?.boundary?.outer?.length >= 3),
++      },
++      disableSnap: true,
++      allowWallRotation: false,
++    });
++    if (placement.blocked) continue;
++    const nextCenter2D = placement.position;
++    const distance = Math.hypot(nextCenter2D[0] - startPosition[0], nextCenter2D[2] - startPosition[2]);
++    if (distance > Math.max(0, finite(maxDistance, 2.5))) continue;
++    candidates.push({
++      ...placement,
++      position: nextCenter2D,
++      rotationY: yaw,
++      targetId: String(obstacle.id),
++      targetName: obstacle.name || 'nearby furniture',
++      distance,
++      guides: [
++        guideLine(
++          [target.center[0] - primaryAxis.x * (targetRadiusPrimary + 0.45), target.center[1], target.center[2] - primaryAxis.z * (targetRadiusPrimary + 0.45)],
++          [target.center[0] + primaryAxis.x * (targetRadiusPrimary + 0.45), target.center[1], target.center[2] + primaryAxis.z * (targetRadiusPrimary + 0.45)],
++          'object-align',
++          'Furniture centreline',
++        ),
++        guideLine(
++          [target.center[0] + primaryAxis.x * targetRadiusPrimary, target.center[1] + 0.03, target.center[2] + primaryAxis.z * targetRadiusPrimary],
++          [candidate.center[0] - primaryAxis.x * candidateRadiusPrimary, candidate.center[1] + 0.03, candidate.center[2] - primaryAxis.z * candidateRadiusPrimary],
++          'object-gap',
++          `${Math.round(Math.max(0, finite(gap, 0.08)) * 100)} cm gap`,
++        ),
++      ],
++    });
++  }
++  candidates.sort((a, b) => a.distance - b.distance);
++  return candidates[0] || null;
++};
++
+ export const formatSmartPlacementFeedback = (placement, settings = DEFAULT_SMART_OBJECT_SETTINGS) => {
+   if (placement?.blocked) return { status: 'blocked', message: placement.reason || 'Placement blocked.' };
+   const types = Array.isArray(placement?.snapTypes) ? placement.snapTypes : [];
+@@ -405,5 +741,7 @@
+   if (types.includes('wall')) labels.push('Wall aligned');
+   if (types.includes('floor')) labels.push('Floor aligned');
+   if (types.includes('wall-angle')) labels.push('Angle aligned');
++  if (types.includes('object-align')) labels.push('Aligned with nearby furniture');
++  if (types.includes('object-gap')) labels.push('Spacing matched');
+   return { status: 'snapped', message: labels.join(' · ') || 'Smart snap applied' };
+ };
+--- a/src/engine/assets/smartObjectEditing.test.mjs
++++ b/src/engine/assets/smartObjectEditing.test.mjs
+@@ -8,6 +8,10 @@
+   resolveAxisLockedDelta,
+   snapAngleToStep,
+   snapValueToStep,
++  createOrientedBox,
++  orientedBoxToAabb,
++  orientedBoxIntersectionVolume,
++  resolveFurnitureAlignment,
+ } from './smartObjectEditing.mjs';
+ 
+ const rectangularRoom = {
+@@ -64,6 +68,7 @@
+   });
+   assert.equal(result.blocked, false);
+   assert.ok(result.snapTypes.includes('wall'));
++  assert.ok(result.guides.some((guide) => guide.type === 'wall'));
+   assert.ok(Math.abs(result.aabb[2] - 0.012) < 1e-6);
+ });
+ 
+@@ -233,3 +238,184 @@
+   assert.equal(result.snapped, false);
+   assert.equal(result.blocked, false);
+ });
++
++
++test('oriented collision allows two diagonal sofas whose world AABBs overlap but footprints do not', () => {
++  const yaw = 45;
++  const first = createOrientedBox({ center: [0, 0.5, 0], halfExtents: [1, 0.5, 0.1], yaw });
++  const normal = first.axes[1];
++  const second = createOrientedBox({
++    center: [normal.x * 0.25, 0.5, normal.z * 0.25],
++    halfExtents: [1, 0.5, 0.1],
++    yaw,
++  });
++  const firstAabb = orientedBoxToAabb(first);
++  const secondAabb = orientedBoxToAabb(second);
++  const aabbOverlap = Math.min(firstAabb[3], secondAabb[3]) - Math.max(firstAabb[0], secondAabb[0]);
++  assert.ok(aabbOverlap > 0, 'world AABBs overlap along X');
++  assert.equal(orientedBoxIntersectionVolume(first, second, 0), 0);
++});
++
++test('oriented collision detects actual overlap between rotated furniture footprints', () => {
++  const yaw = 45;
++  const first = createOrientedBox({ center: [0, 0.5, 0], halfExtents: [1, 0.5, 0.1], yaw });
++  const normal = first.axes[1];
++  const second = createOrientedBox({
++    center: [normal.x * 0.15, 0.5, normal.z * 0.15],
++    halfExtents: [1, 0.5, 0.1],
++    yaw,
++  });
++  assert.ok(orientedBoxIntersectionVolume(first, second, 0) > 0.01);
++});
++
++test('furniture snapping provides a shared centerline and configured spacing guide', () => {
++  const target = createOrientedBox({ center: [2, 0.5, 2], halfExtents: [1, 0.5, 0.4], yaw: 0 });
++  const targetAabb = orientedBoxToAabb(target);
++  const candidatePosition = [2, 0, 2.87];
++  const result = resolveSmartObjectPlacement({
++    position: candidatePosition,
++    startPosition: candidatePosition,
++    startAabb: [1.5, 0, 2.37, 2.5, 1, 3.37],
++    localHalfExtents: [0.5, 0.5, 0.5],
++    room: null,
++    obstacles: [{ id: 'target-sofa', name: 'Target sofa', aabb: targetAabb, obb: target }],
++    settings: { ...DEFAULT_SMART_OBJECT_SETTINGS, gridSnap: false, wallSnap: false, objectSnap: true, objectSnapDistance: 0.12, objectSnapGap: 0.04 },
++  });
++  assert.equal(result.blocked, false);
++  assert.equal(result.snapped, true);
++  assert.ok(result.snapTypes.includes('object-align'));
++  assert.ok(result.guides.some((guide) => guide.type === 'object-align'));
++  assert.ok(result.guides.some((guide) => guide.type === 'object-gap'));
++  assert.ok(Math.abs(result.position[2] - 2.94) < 1e-6);
++});
++
++test('align beside nearest furniture matches orientation and keeps a precise clear gap', () => {
++  const target = createOrientedBox({ center: [2, 0.5, 2], halfExtents: [1, 0.5, 0.4], yaw: 30 });
++  const targetAabb = orientedBoxToAabb(target);
++  const result = resolveFurnitureAlignment({
++    position: [3.2, 0, 2],
++    startAabb: [2.7, 0, 1.5, 3.7, 1, 2.5],
++    rotationY: 0,
++    localHalfExtents: [0.5, 0.5, 0.5],
++    obstacles: [{ id: 'table', name: 'Dining table', aabb: targetAabb, obb: target }],
++    gap: 0.08,
++    room: null,
++    settings: { ...DEFAULT_SMART_OBJECT_SETTINGS, preventOverlap: true, gridSnap: false, wallSnap: false },
++  });
++  assert.ok(result);
++  assert.equal(result.targetId, 'table');
++  assert.ok(Math.abs(result.rotationY - 30) < 1e-6);
++  assert.ok(result.guides.some((guide) => guide.type === 'object-gap'));
++  assert.ok(result.guides.some((guide) => guide.type === 'object-align'));
++});
++
++ test('rotated room containment checks the oriented footprint rather than its larger AABB', () => {
++  const narrowRoom = {
++    boundary: { outer: [{ x: 0, z: 0 }, { x: 3, z: 0 }, { x: 3, z: 3 }, { x: 0, z: 3 }], holes: [] },
++  };
++  const rotated = resolveSmartObjectPlacement({
++    position: [1.5, 0, 1.5],
++    startPosition: [1.5, 0, 1.5],
++    startAabb: [0.5, 0, 1.4, 2.5, 1, 1.6],
++    startRotationY: 45,
++    candidateRotationY: 45,
++    localHalfExtents: [1, 0.5, 0.1],
++    room: narrowRoom,
++    settings: { ...DEFAULT_SMART_OBJECT_SETTINGS, gridSnap: false, wallSnap: false, keepInsideRoom: true },
++  });
++  assert.equal(rotated.blocked, false);
++});
++
++
++test('placement resolver uses oriented collision data instead of false-positive world AABB overlap', () => {
++  const yaw = 45;
++  const first = createOrientedBox({ center: [0, 0.5, 0], halfExtents: [1, 0.5, 0.1], yaw });
++  const normal = first.axes[1];
++  const second = createOrientedBox({
++    center: [normal.x * 0.25, 0.5, normal.z * 0.25],
++    halfExtents: [1, 0.5, 0.1],
++    yaw,
++  });
++  const startAabb = orientedBoxToAabb(first);
++  const obstacleAabb = orientedBoxToAabb(second);
++  const result = resolveSmartObjectPlacement({
++    position: [0, 0, 0],
++    startPosition: [0, 0, 0],
++    startAabb,
++    startRotationY: yaw,
++    localHalfExtents: [1, 0.5, 0.1],
++    room: null,
++    obstacles: [{ id: 'angled-neighbour', aabb: obstacleAabb, obb: second }],
++    settings: { ...DEFAULT_SMART_OBJECT_SETTINGS, gridSnap: false, wallSnap: false, objectSnap: false },
++  });
++  assert.equal(result.blocked, false);
++});
++
++test('rotation validation blocks a proposed yaw that newly intersects another object', () => {
++  const result = resolveSmartObjectPlacement({
++    position: [2, 0, 2],
++    startPosition: [2, 0, 2],
++    startAabb: [1.2, 0, 1.8, 2.8, 1, 2.2],
++    startRotationY: 0,
++    candidateRotationY: 90,
++    localHalfExtents: [0.8, 0.5, 0.2],
++    room: null,
++    obstacles: [{ id: 'side-table', name: 'Side table', aabb: [1.7, 0, 2.4, 2.3, 1, 3.0] }],
++    settings: { ...DEFAULT_SMART_OBJECT_SETTINGS, gridSnap: false, wallSnap: false, objectSnap: false },
++    disableSnap: true,
++    allowWallRotation: false,
++  });
++  assert.equal(result.blocked, true);
++  assert.equal(result.blockingAssetId, 'side-table');
++});
++
++test('object snapping ignores vertically separated furniture such as wall-mounted shelves', () => {
++  const obstacleObb = createOrientedBox({ center: [2, 1.8, 2], halfExtents: [0.6, 0.15, 0.25], yaw: 0 });
++  const result = resolveSmartObjectPlacement({
++    ...base,
++    position: [2.55, 0, 2],
++    startPosition: [2.55, 0, 2],
++    startAabb: [2.05, 0, 1.5, 3.05, 1, 2.5],
++    localHalfExtents: [0.5, 0.5, 0.5],
++    obstacles: [{ id: 'wall-shelf', aabb: orientedBoxToAabb(obstacleObb), obb: obstacleObb }],
++    settings: { ...DEFAULT_SMART_OBJECT_SETTINGS, gridSnap: false, wallSnap: false, objectSnap: true },
++  });
++  assert.equal(result.snapped, false);
++  assert.deepEqual(result.position, [2.55, 0, 2]);
++});
++
++test('blocked placement does not publish misleading success alignment guides', () => {
++  const result = resolveSmartObjectPlacement({
++    ...base,
++    position: [4.8, 0, 2],
++    settings: { ...DEFAULT_SMART_OBJECT_SETTINGS, gridSnap: false, wallSnap: false, keepInsideRoom: true },
++  });
++  assert.equal(result.blocked, true);
++  assert.deepEqual(result.guides, []);
++  assert.equal(formatSmartPlacementFeedback(result).status, 'blocked');
++});
++
++test('Align to item refuses to jump to furniture farther than the comfortable alignment radius', () => {
++  const farObstacle = { id: 'far-wardrobe', name: 'Wardrobe', aabb: [5.2, 0, 1.5, 6.2, 2, 2.5] };
++  const result = resolveFurnitureAlignment({
++    position: [1, 0, 2],
++    startAabb: [0.5, 0, 1.5, 1.5, 1, 2.5],
++    localHalfExtents: [0.5, 0.5, 0.5],
++    obstacles: [farObstacle],
++    maxDistance: 2.5,
++    room: rectangularRoom,
++  });
++  assert.equal(result, null);
++});
++
++test('Align to item ignores objects on a different vertical level', () => {
++  const upperShelf = createOrientedBox({ center: [2.2, 2.2, 2], halfExtents: [0.5, 0.15, 0.3], yaw: 0 });
++  const result = resolveFurnitureAlignment({
++    position: [1.2, 0, 2],
++    startAabb: [0.7, 0, 1.7, 1.7, 1, 2.3],
++    localHalfExtents: [0.5, 0.5, 0.3],
++    obstacles: [{ id: 'upper-shelf', aabb: orientedBoxToAabb(upperShelf), obb: upperShelf }],
++    room: rectangularRoom,
++  });
++  assert.equal(result, null);
++});
+--- a/src/engine/useBIMEngine.js
++++ b/src/engine/useBIMEngine.js
+@@ -44,6 +44,7 @@
+   formatSmartPlacementFeedback,
+   normalizeSmartObjectSettings,
+   resolveSmartObjectPlacement,
++  createOrientedBox,
+   resolveAxisLockedDelta,
+   snapAngleToStep,
+ } from './assets/smartObjectEditing.mjs';
+@@ -209,6 +210,7 @@
+     const activeDrag = stretchDragRef.current;
+     if (activeDrag?.type === 'move') {
+       activeDrag.smartSettings = next;
++      if (next.enabled === false) activeDrag.lastGuides = { guides: [], guideViewport: null };
+       activeDrag.smartPlacementEnabled = next.enabled !== false && !activeDrag.hasStructuralHost && Boolean(activeDrag.startAabb);
+       activeDrag.smartPlacementUnavailableReason = next.enabled === false
+         ? 'Smart Assist is off · free movement'
+@@ -2043,6 +2045,44 @@
+       return best && bestDistanceSq <= hitRadius * hitRadius ? best : null;
+     };
+ 
++    const buildSmartObstacleRecords = (excludeId) => {
++      const furnitureState = Array.isArray(projectStateRef.current?.furniture)
++        ? projectStateRef.current.furniture
++        : [];
++      return furnitureState
++        .filter((item) => item?.instanceId && String(item.instanceId) !== String(excludeId))
++        .map((item) => {
++          const obstacleModel = viewer.scene.models?.[item.instanceId];
++          if (!obstacleModel || obstacleModel.visible === false || !obstacleModel.aabb || obstacleModel.aabb.length < 6) return null;
++          const obstacleAabb = Array.from(obstacleModel.aabb, Number).slice(0, 6);
++          const obstacleMeta = obstacleModel._assetMeta || {};
++          const obstacleScale = isGLBModel(obstacleModel)
++            ? getGLBScale(obstacleModel)
++            : (Array.isArray(obstacleModel.scale) ? Array.from(obstacleModel.scale, Number) : [1, 1, 1]);
++          const obstacleDimensions = Array.isArray(obstacleMeta.assetDimensions) && obstacleMeta.assetDimensions.length >= 3
++            ? obstacleMeta.assetDimensions.map(Number).slice(0, 3)
++            : null;
++          const hasOrientedDimensions = obstacleDimensions?.every((value) => Number.isFinite(value) && value > 0);
++          const obstacleHalf = hasOrientedDimensions
++            ? obstacleDimensions.map((value, axis) => Math.max(0.001, value * Math.abs(obstacleScale[axis] || 1) / 2))
++            : [(obstacleAabb[3] - obstacleAabb[0]) / 2, (obstacleAabb[4] - obstacleAabb[1]) / 2, (obstacleAabb[5] - obstacleAabb[2]) / 2];
++          const obstacleYaw = hasOrientedDimensions
++            ? (isGLBModel(obstacleModel) ? getGLBRotation(obstacleModel)[1] : Number(obstacleModel.rotation?.[1]) || 0)
++            : 0;
++          return {
++            id: String(item.instanceId),
++            name: String(item.name || item.assetName || item.category || 'another placed item'),
++            aabb: obstacleAabb,
++            obb: createOrientedBox({
++              center: [(obstacleAabb[0] + obstacleAabb[3]) / 2, (obstacleAabb[1] + obstacleAabb[4]) / 2, (obstacleAabb[2] + obstacleAabb[5]) / 2],
++              halfExtents: obstacleHalf,
++              yaw: obstacleYaw,
++            }),
++          };
++        })
++        .filter(Boolean);
++    };
++
+     const startMoveDrag = (e, canvasPos, meta) => {
+       if (!meta || meta.transformMode !== 'move') return false;
+ 
+@@ -2073,21 +2113,7 @@
+         ? Array.from(targetObj.aabb, Number).slice(0, 6)
+         : null;
+       const startAabb = startAabbCandidate?.every(Number.isFinite) ? startAabbCandidate : null;
+-      const furnitureState = Array.isArray(projectStateRef.current?.furniture)
+-        ? projectStateRef.current.furniture
+-        : [];
+-      const obstacleAabbs = furnitureState
+-        .filter((item) => item?.instanceId && String(item.instanceId) !== String(targetId))
+-        .map((item) => {
+-          const obstacleModel = viewer.scene.models?.[item.instanceId];
+-          if (!obstacleModel || obstacleModel.visible === false || !obstacleModel.aabb || obstacleModel.aabb.length < 6) return null;
+-          return {
+-            id: String(item.instanceId),
+-            name: String(item.name || item.assetName || item.category || 'another placed item'),
+-            aabb: Array.from(obstacleModel.aabb, Number).slice(0, 6),
+-          };
+-        })
+-        .filter(Boolean);
++      const obstacleAabbs = buildSmartObstacleRecords(targetId);
+       const assetMeta = targetObj._assetMeta || {};
+       const semanticScale = isGLBModel(targetObj)
+         ? getGLBScale(targetObj)
+@@ -2143,6 +2169,7 @@
+         lastValidPosition: [...startPosition],
+         lastPlacementFeedback: null,
+         lastBlockedFeedback: null,
++        lastGuides: { guides: [], guideViewport: null },
+         hasAppliedSmartMove: false,
+         axisLock: null,
+       };
+@@ -2256,6 +2283,18 @@
+           center,
+           startGrab: startGrab ? [...startGrab] : null,
+           startRotationY: isGLBModel(targetObj) ? getGLBRotation(targetObj)[1] : (targetObj.rotation?.[1] || 0),
++          startPosition: isGLBModel(targetObj) ? [...getGLBPlacementTarget(targetObj)] : [...(targetObj.position || [0, 0, 0])],
++          startAabb: (Array.isArray(targetObj.aabb) || ArrayBuffer.isView(targetObj.aabb)) ? Array.from(targetObj.aabb, Number).slice(0, 6) : null,
++          localHalfExtents: (() => {
++            const dimensions = targetObj._assetMeta?.assetDimensions;
++            if (!Array.isArray(dimensions) || dimensions.length < 3) return null;
++            const scale = isGLBModel(targetObj) ? getGLBScale(targetObj) : (Array.isArray(targetObj.scale) ? targetObj.scale : [1, 1, 1]);
++            const half = dimensions.slice(0, 3).map((value, axis) => Number(value) * Math.abs(Number(scale[axis]) || 1) / 2);
++            return half.every((value) => Number.isFinite(value) && value > 0) ? half : null;
++          })(),
++          room: selectedRoomRef.current,
++          obstacles: buildSmartObstacleRecords(targetId),
++          smartPlacementEnabled: isGLBModel(targetObj) && objectEditSettingsRef.current?.enabled !== false && Boolean(targetObj.aabb?.length >= 6) && Boolean(targetObj._assetMeta?.assetDimensions?.length >= 3),
+           smartSettings: normalizeSmartObjectSettings(objectEditSettingsRef.current),
+           rotationGizmoMeshes: stretchHandlesRef.current.filter(mesh => (
+             mesh?._stretchMeta?.type === 'rotate' &&
+@@ -2351,6 +2390,25 @@
+       viewer.cameraControl.active = true;
+     };
+ 
++    const projectSmartGuides = (guides = []) => {
++      const canvasRect = canvas.getBoundingClientRect();
++      const projectedGuides = (Array.isArray(guides) ? guides : []).map((guide) => {
++        const start = projectWorldToCanvas(viewerRef, canvas, guide.start);
++        const end = projectWorldToCanvas(viewerRef, canvas, guide.end);
++        if (!start || !end) return null;
++        return { x1: start[0], y1: start[1], x2: end[0], y2: end[1], type: guide.type || 'alignment', label: guide.label || '' };
++      }).filter(Boolean);
++      return {
++        guides: projectedGuides,
++        guideViewport: {
++          left: canvasRect.left,
++          top: canvasRect.top,
++          width: canvas.clientWidth || canvasRect.width,
++          height: canvas.clientHeight || canvasRect.height,
++        },
++      };
++    };
++
+     const onDocMouseMove = (e) => {
+       if (!viewerAlive || viewerRef.current !== viewer || !viewer.scene?.models) return;
+       if (!isStretchingRef.current || !stretchDragRef.current) return;
+@@ -2401,10 +2459,12 @@
+             allowWallRotation: isGLBModel(targetObj),
+           });
+           placementFeedback = formatSmartPlacementFeedback(placement, dragData.smartSettings);
++          const guidePresentation = projectSmartGuides(placement.guides);
++          dragData.lastGuides = guidePresentation;
+           if (placement.blocked) {
+             dragData.lastBlockedFeedback = placementFeedback;
+             publishObjectEditFeedback(placementFeedback);
+-            setActiveStretchData({ label: placementFeedback.message, kind: 'move', status: 'blocked', message: placementFeedback.message, x: e.clientX, y: e.clientY });
++            setActiveStretchData({ label: placementFeedback.message, kind: 'move', status: 'blocked', message: placementFeedback.message, x: e.clientX, y: e.clientY, ...guidePresentation });
+             return;
+           }
+           resolvedPosition = placement.position;
+@@ -2460,7 +2520,7 @@
+ 
+         if (dragData.smartPlacementEnabled) publishObjectEditFeedback(placementFeedback);
+         const moveLabel = dragData.axisLock ? `Move · ${dragData.axisLock.toUpperCase()} axis locked` : (placementFeedback.message === 'Free placement' ? 'Move' : placementFeedback.message);
+-        setActiveStretchData({ label: moveLabel, kind: 'move', status: dragData.smartPlacementEnabled ? placementFeedback.status : 'free', message: dragData.smartPlacementEnabled ? placementFeedback.message : dragData.smartPlacementUnavailableReason, smartAssistAvailable: Boolean(dragData.startAabb) && !dragData.hasStructuralHost, x: e.clientX, y: e.clientY });
++        setActiveStretchData({ label: moveLabel, kind: 'move', status: dragData.smartPlacementEnabled ? placementFeedback.status : 'free', message: dragData.smartPlacementEnabled ? placementFeedback.message : dragData.smartPlacementUnavailableReason, smartAssistAvailable: Boolean(dragData.startAabb) && !dragData.hasStructuralHost, x: e.clientX, y: e.clientY, ...(dragData.lastGuides || { guides: [], guideViewport: null }) });
+         return;
+       }
+ 
+@@ -2513,6 +2573,30 @@
+           nextRotation = snapAngleToStep(nextRotation, dragData.smartSettings.rotationStep);
+         }
+ 
++        if (dragData.smartPlacementEnabled && dragData.startAabb && dragData.localHalfExtents) {
++          const rotationPlacement = resolveSmartObjectPlacement({
++            position: dragData.startPosition,
++            startPosition: dragData.startPosition,
++            startAabb: dragData.startAabb,
++            startRotationY: dragData.startRotationY,
++            candidateRotationY: nextRotation,
++            localHalfExtents: dragData.localHalfExtents,
++            room: dragData.room,
++            obstacles: dragData.obstacles,
++            settings: { ...dragData.smartSettings, gridSnap: false, wallSnap: false, objectSnap: false },
++            disableSnap: true,
++            allowWallRotation: false,
++          });
++          if (rotationPlacement.blocked) {
++            const feedback = { status: 'blocked', message: rotationPlacement.reason || 'This rotation would overlap another object.' };
++            dragData.lastRotationBlocked = feedback;
++            publishObjectEditFeedback(feedback);
++            setActiveStretchData({ label: feedback.message, kind: 'rotate', status: 'blocked', message: feedback.message, x: e.clientX, y: e.clientY });
++            return;
++          }
++          dragData.lastRotationBlocked = null;
++        }
++
+         if (dragData.isAsset && isGLBModel(targetObj)) {
+           const currentTarget = getGLBPlacementTarget(targetObj);
+           const currentRotation = getGLBRotation(targetObj);
+@@ -2536,7 +2620,7 @@
+           });
+         }
+         
+-        setActiveStretchData({ label: `Rotate: ${nextRotation.toFixed(1)}°`, x: e.clientX, y: e.clientY });
++        setActiveStretchData({ label: `Rotate: ${nextRotation.toFixed(1)}°`, kind: 'rotate', status: dragData.lastRotationBlocked ? 'blocked' : 'ready', message: dragData.lastRotationBlocked?.message || 'Rotation fits the current room and nearby furniture.', x: e.clientX, y: e.clientY });
+         return;
+       }
+ 

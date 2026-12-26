@@ -4,6 +4,7 @@ import {
   createNativeOverlayTransformConfig,
   createRtcOverlayPositionData,
   getTriangleFaceNormal,
+  getNativeIFCMaterialTint,
 } from './nativeIFCMaterialGeometry.mjs';
 
 // Mirrors the xeokit RTC conversion contract: write centered positions into
@@ -104,4 +105,18 @@ test('uses an authored model matrix instead of stale TRS values', () => {
 
   assert.equal(config.origin, null);
   assert.deepEqual(config.transform, { matrix });
+});
+
+
+test('whole-element IFC texture overlays use the saved RGB tint used by final GLB export', () => {
+  assert.deepEqual(getNativeIFCMaterialTint({ rgb: [0.12, 0.16, 0.2] }), [0.12, 0.16, 0.2]);
+});
+
+test('scoped IFC wall-side texture overlays keep the neutral tint used by scoped GLB export', () => {
+  assert.deepEqual(getNativeIFCMaterialTint({ rgb: [0.12, 0.16, 0.2] }, 'interior'), [1, 1, 1]);
+});
+
+test('invalid IFC tint channels fall back safely and clamp to the material range', () => {
+  assert.deepEqual(getNativeIFCMaterialTint({ rgb: [-2, 0.5, 4] }), [0, 0.5, 1]);
+  assert.deepEqual(getNativeIFCMaterialTint({ rgb: [Number.NaN, 0.3, null] }), [1, 0.3, 0]);
 });

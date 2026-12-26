@@ -234,6 +234,8 @@ export const loadIFCAssetIntoScene = async (
         srcUrl,
         hybridThreeRenderer: isThreeGLBFurnitureRendererEnabled(),
         assetCategory: options.assetCategory || null,
+        isWallArt: options.isWallArt === true || options.assetCategory === 'wall-art',
+        wallArtDimensions: options.wallArtDimensions || null,
         isLightFixture: options.isLightFixture === true || options.assetCategory === 'lighting',
         wallHost: options.wallHost || null,
         wallPlacementKind: options.wallPlacementKind || (options.wallHost ? 'surface' : null),

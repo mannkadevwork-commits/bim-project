@@ -37,6 +37,33 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
   const [uploadProgress, setUploadProgress] = useState('');
   const [generatingThumb, setGeneratingThumb] = useState(false);
   const [isActive, setIsActive] = useState(initial?.is_active !== false);
+  const initialAttributes = (() => {
+    if (initial?.attributes && typeof initial.attributes === 'object') return initial.attributes;
+    if (typeof initial?.attributes === 'string') {
+      try { return JSON.parse(initial.attributes); } catch (_) { return {}; }
+    }
+    return {};
+  })();
+  const inferredWallArt = Boolean(
+    initialAttributes.isWallArt || initialAttributes.is_wall_art || initialAttributes.assetCategory === 'wall-art' ||
+    /wall art|painting|canvas|picture frame|poster/i.test(`${initial?.name || ''} ${initial?.category_name || ''}`)
+  );
+  const initialStoredWallAxis = initialAttributes.wallMountForwardAxis || initialAttributes.wall_mount_forward_axis || '';
+  const initialWallAxisFlagPresent = Object.prototype.hasOwnProperty.call(initialAttributes, 'wallMountForwardAxisExplicit') || Object.prototype.hasOwnProperty.call(initialAttributes, 'wall_mount_forward_axis_explicit');
+  const initialWallAxisExplicit = initialWallAxisFlagPresent
+    ? (initialAttributes.wallMountForwardAxisExplicit === true || initialAttributes.wall_mount_forward_axis_explicit === true)
+    : Boolean(initialStoredWallAxis && String(initialStoredWallAxis).toUpperCase() !== '-Z');
+  const initialWallForwardAxis = inferredWallArt && !initialWallAxisExplicit
+    ? '+Z'
+    : String(initialStoredWallAxis || (inferredWallArt ? '+Z' : '-Z'));
+  const [placementSurface, setPlacementSurface] = useState(String(initialAttributes.placementSurface || initialAttributes.placement_surface || (inferredWallArt || initialAttributes.wallMounted ? 'wall' : 'floor')));
+  const [isWallArt, setIsWallArt] = useState(inferredWallArt);
+  const [wallForwardAxis, setWallForwardAxis] = useState(initialWallForwardAxis);
+  const [wallForwardAxisExplicit, setWallForwardAxisExplicit] = useState(initialWallAxisExplicit);
+  const [wallMountDepth, setWallMountDepth] = useState(String(initialAttributes.wallMountDepth || initialAttributes.wall_mount_depth || ''));
+  const [wallMountWidth, setWallMountWidth] = useState(String(initialAttributes.wallMountWidth || initialAttributes.wall_mount_width || ''));
+  const [wallMountHeight, setWallMountHeight] = useState(String(initialAttributes.wallMountHeight || initialAttributes.wall_mount_height || ''));
+  const [wallMountOffset, setWallMountOffset] = useState(String(initialAttributes.wallMountOffset || initialAttributes.wall_mount_offset || ''));
 
   const isGlbItem = modelFile
     ? /\.glb$/i.test(modelFile.name)
@@ -105,13 +132,48 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
   const handleNameChange = (val) => {
     setName(val);
     if (!initial) setSlug(val.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, ''));
+    if (/\b(wall art|artwork|paintings?|canvases?|poster|picture frames?)\b/i.test(val)) {
+      setPlacementSurface('wall');
+      setIsWallArt(true);
+      if (!wallForwardAxisExplicit) setWallForwardAxis('+Z');
+    }
+  };
+
+  const handleCategoryChange = (value) => {
+    setCatId(value);
+    const selectedCategory = categories.find((category) => String(category.id) === String(value));
+    if (/\b(wall art|artwork|paintings?|canvases?|decorative art)\b/i.test(String(selectedCategory?.name || ''))) {
+      setPlacementSurface('wall');
+      setIsWallArt(true);
+      if (!wallForwardAxisExplicit) setWallForwardAxis('+Z');
+    }
   };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     if (!name.trim() || !slug.trim()) { setError('Name and slug are required'); return; }
     if (!initial && !modelFile) { setError('Model file (.ifc or .glb) is required'); return; }
-    try { JSON.parse(attributes); } catch { setError('Attributes must be valid JSON'); return; }
+    let mergedAttributes;
+    try { mergedAttributes = JSON.parse(attributes); } catch { setError('Attributes must be valid JSON'); return; }
+    if (!mergedAttributes || typeof mergedAttributes !== 'object' || Array.isArray(mergedAttributes)) { setError('Attributes must be a JSON object'); return; }
+    const numericAttribute = (value) => { const parsed = Number(value); return Number.isFinite(parsed) && parsed > 0 ? parsed : null; };
+    if (placementSurface === 'wall') {
+      mergedAttributes.placementSurface = 'wall';
+      mergedAttributes.wallMounted = true;
+      mergedAttributes.wallPlacementKind = 'surface';
+      mergedAttributes.pivotMode = 'center';
+      mergedAttributes.wallMountForwardAxis = ['-Z', '+Z', '-X', '+X'].includes(wallForwardAxis) ? wallForwardAxis : (isWallArt ? '+Z' : '-Z');
+      mergedAttributes.wallMountForwardAxisExplicit = wallForwardAxisExplicit;
+      if (isWallArt) { mergedAttributes.isWallArt = true; mergedAttributes.assetCategory = 'wall-art'; }
+      else { delete mergedAttributes.isWallArt; delete mergedAttributes.assetCategory; }
+      for (const [key, value] of Object.entries({ wallMountDepth, wallMountWidth, wallMountHeight, wallMountOffset })) {
+        const parsed = numericAttribute(value);
+        const outputKey = key;
+        if (parsed == null) delete mergedAttributes[outputKey]; else mergedAttributes[outputKey] = parsed;
+      }
+    } else {
+      ['placementSurface', 'wallMounted', 'wallPlacementKind', 'pivotMode', 'isWallArt', 'assetCategory', 'wallMountForwardAxis', 'wallMountForwardAxisExplicit', 'wallMountDepth', 'wallMountWidth', 'wallMountHeight', 'wallMountOffset'].forEach((key) => delete mergedAttributes[key]);
+    }
 
     setSaving(true);
     setError('');
@@ -124,7 +186,7 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
     // GLB appearance belongs to its embedded glTF materials/textures. Do not
     // send catalogue display colour metadata for a GLB item.
     if (!isGlbItem) fd.append('color_rgb', JSON.stringify(hexToRgb(colorHex)));
-    fd.append('attributes', attributes);
+    fd.append('attributes', JSON.stringify(mergedAttributes));
     fd.append('is_active', isActive);
     if (thumbnail) fd.append('thumbnail', thumbnail);
     if (modelFile) fd.append('model', modelFile);
@@ -166,7 +228,7 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
         <div className={isGlbItem ? 'grid grid-cols-1 gap-3' : 'grid grid-cols-2 gap-3'}>
           <div>
             <label className="text-[10px] text-slate-500 dark:text-slate-400 block mb-1">Category *</label>
-            <select value={catId} onChange={e => setCatId(e.target.value)}
+            <select value={catId} onChange={e => handleCategoryChange(e.target.value)}
               className="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 outline-none focus:border-indigo-400" required>
               <option value="">— Select category —</option>
               {categories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
@@ -193,6 +255,40 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
           <textarea value={description} onChange={e => setDescription(e.target.value)} placeholder="Optional description..." rows={2}
             className="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-800 dark:text-slate-200 outline-none focus:border-indigo-400 resize-none" />
         </div>
+        <section className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/80 dark:bg-slate-800/40 p-3 space-y-3">
+          <div>
+            <p className="text-xs font-bold text-slate-800 dark:text-slate-100">Placement behavior</p>
+            <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">Tell the editor how this GLB should be placed in the room.</p>
+          </div>
+          <div>
+            <label className="text-[10px] text-slate-500 dark:text-slate-400 block mb-1">Mounting surface</label>
+            <select value={placementSurface} onChange={(event) => setPlacementSurface(event.target.value)} className="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200">
+              <option value="floor">Floor / furniture</option>
+              <option value="wall">Wall mounted</option>
+              <option value="surface">Ceiling surface</option>
+            </select>
+          </div>
+          {placementSurface === 'wall' && (
+            <>
+              <label className="flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                <input type="checkbox" checked={isWallArt} onChange={(event) => { const checked = event.target.checked; setIsWallArt(checked); if (checked && !wallForwardAxisExplicit) setWallForwardAxis('+Z'); }} className="accent-indigo-600" />
+                Treat as painting / wall art
+              </label>
+              <div>
+                <label className="text-[10px] text-slate-500 dark:text-slate-400 block mb-1">Which local axis points out of the painting face?</label>
+                <select value={wallForwardAxis} onChange={(event) => { setWallForwardAxis(event.target.value); setWallForwardAxisExplicit(true); }} className="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200">
+                  <option value="+Z">+Z (front of supplied painting GLBs)</option><option value="-Z">-Z</option><option value="-X">-X</option><option value="+X">+X</option>
+                </select>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {[['wallMountWidth', 'Width (m)', wallMountWidth, setWallMountWidth], ['wallMountHeight', 'Height (m)', wallMountHeight, setWallMountHeight], ['wallMountDepth', 'Depth (m)', wallMountDepth, setWallMountDepth], ['wallMountOffset', 'Wall gap (m)', wallMountOffset, setWallMountOffset]].map(([key, label, value, setter]) => (
+                  <label key={key} className="text-[10px] text-slate-500 dark:text-slate-400">{label}<input type="number" min="0" step="0.01" value={value} onChange={(event) => setter(event.target.value)} placeholder="Auto" className="mt-1 w-full text-xs px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200" /></label>
+                ))}
+              </div>
+              <p className="text-[9px] leading-4 text-slate-500 dark:text-slate-400">Dimensions are optional. The GLB's measured bounds are used when these values are blank. The default pivot is the model centre.</p>
+            </>
+          )}
+        </section>
         <div>
           <label className="text-[10px] text-slate-500 dark:text-slate-400 block mb-1">Attributes (JSON)</label>
           <textarea value={attributes} onChange={e => setAttributes(e.target.value)} rows={3}

@@ -9,7 +9,9 @@ import {
   createNativeOverlayTransformConfig,
   createRtcOverlayPositionData,
   getTriangleFaceNormal,
+  getNativeIFCMaterialTint,
 } from './nativeIFCMaterialGeometry.mjs';
+import { mapFloorTileUv } from './floorTileMaterial.mjs';
 
 const MODEL_ID = 'main_structure';
 const EPSILON = 0.0008;
@@ -26,6 +28,9 @@ function normalizeDefinition(definition) {
       : Array.isArray(definition?.texture?.repeat)
         ? definition.texture.repeat
         : [2, 2],
+    uvRotation: Number.isFinite(Number(definition?.uvRotation))
+      ? Math.max(-180, Math.min(180, Number(definition.uvRotation)))
+      : 0,
     roughness: Number.isFinite(definition?.roughness) ? definition.roughness : 0.8,
   };
 }
@@ -47,15 +52,14 @@ function chooseProjection(meanNormal) {
   return [0, 1]; // wall facing Z: X/Y
 }
 
-function projectCoordinate(point, axisA, axisB, bounds, repeat) {
+function projectCoordinate(point, axisA, axisB, bounds, repeat, uvRotation = 0) {
   const aMin = bounds[axisA];
   const aSize = Math.max(bounds[axisA + 3] - aMin, 1e-5);
   const bMin = bounds[axisB];
   const bSize = Math.max(bounds[axisB + 3] - bMin, 1e-5);
-  return [
-    ((point[axisA] - aMin) / aSize) * repeat[0],
-    (1 - (point[axisB] - bMin) / bSize) * repeat[1],
-  ];
+  const u = (point[axisA] - aMin) / aSize;
+  const v = 1 - (point[axisB] - bMin) / bSize;
+  return mapFloorTileUv(u, v, repeat, uvRotation);
 }
 
 export class NativeIFCMaterialController {
@@ -122,7 +126,7 @@ export class NativeIFCMaterialController {
     }
   }
 
-  getNativeGeometry(globalId, repeat, surface = null) {
+  getNativeGeometry(globalId, repeat, surface = null, uvRotation = 0) {
     const expressIdValue = this.ifcAPI?.GetExpressIdFromGuid(this.ifcModelID, globalId);
     const expressID = Number(expressIdValue);
     if (!Number.isFinite(expressID) || expressID <= 0) return null;
@@ -277,8 +281,11 @@ export class NativeIFCMaterialController {
 
     if (!positions.length) return null;
 
-    // Projection uses the selected surface bounds where possible so texture
-    // mapping remains stable and does not stretch across the opposite wall side.
+    // Keep the UV frame identical to the final IFC compiler. Whole-element
+    // finishes (especially floors/slabs) use the bounds of the complete
+    // IfcProduct, not bounds recomputed from each visible face or mesh piece.
+    // Scoped wall-side finishes use their selected side bounds, matching the
+    // compiler's separate interior/exterior wall buckets.
     const selectedBounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
     points.forEach((p) => {
       selectedBounds[0] = Math.min(selectedBounds[0], p[0]);
@@ -294,6 +301,7 @@ export class NativeIFCMaterialController {
     // can select a wall projection axis for horizontal faces. Per-face
     // projection keeps finishes visible on both slab faces and on the exposed
     // vertical returns, regardless of IFC triangle winding.
+    const projectionBounds = isWallSurfaceRequest ? selectedBounds : maxBounds;
     const uvs = [];
     for (let i = 0; i < positions.length; i += 9) {
       const p0 = [positions[i], positions[i + 1], positions[i + 2]];
@@ -309,7 +317,7 @@ export class NativeIFCMaterialController {
       const length = Math.hypot(...faceNormal) || 1;
       const [axisA, axisB] = chooseProjection(faceNormal.map((value) => value / length));
       for (const point of [p0, p1, p2]) {
-        const uv = projectCoordinate(point, axisA, axisB, selectedBounds, repeat);
+        const uv = projectCoordinate(point, axisA, axisB, projectionBounds, repeat, uvRotation);
         uvs.push(uv[0], uv[1]);
       }
     }
@@ -350,7 +358,7 @@ export class NativeIFCMaterialController {
 
   async _createOverlay(targetId, definition, surface = null) {
     const repeat = Array.isArray(definition.repeat) ? definition.repeat : [2, 2];
-    const geometryData = this.getNativeGeometry(targetId, repeat, surface);
+    const geometryData = this.getNativeGeometry(targetId, repeat, surface, definition.uvRotation || 0);
     if (!geometryData) return null;
 
     let texture = null;
@@ -371,7 +379,11 @@ export class NativeIFCMaterialController {
       });
       material = new PhongMaterial(this.viewer.scene, {
         // Keep the diffuse map neutral; its texels define the visible base color.
-        diffuse: [1, 1, 1],
+        // IFC GLB export multiplies authored floor/slab image textures by the
+        // material RGB factor. Use the same factor here so live editor and 360
+        // presentation have the same albedo. Scoped wall-side finishes remain
+        // neutral because their compiler path intentionally uses white.
+        diffuse: getNativeIFCMaterialTint(definition, surface),
         diffuseMap: texture,
         emissive: [0, 0, 0],
         shininess: Math.max(8, Math.round((1 - (definition.roughness ?? 0.8)) * 100)),

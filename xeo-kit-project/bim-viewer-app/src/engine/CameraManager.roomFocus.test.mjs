@@ -469,3 +469,133 @@ test('room focus and room walk are separate states; entering walk disposes the o
   assert.equal(manager.isRoomBoundaryLocked(), true);
   assert.equal(camera.listenerCount, 1, 'only the first-person wall clamp should remain');
 });
+
+
+test('room camera fit uses the visible editor viewport after side-panel insets', () => {
+  const { viewer } = makeViewer();
+  viewer.scene.canvas = { canvas: { clientWidth: 1600, clientHeight: 900 } };
+  const manager = new CameraManager(viewer);
+  manager.setViewportInsets({ left: 300, right: 340, top: 82, bottom: 108 });
+  assert.ok(Math.abs(manager.getRoomViewportAspectRatio() - (960 / 710)) < 1e-6);
+});
+
+test('room render bounds refine floor and ceiling from linked IFC products', () => {
+  const { viewer } = makeViewer();
+  const linkedWall = { id: 'express-wall-1', aabb: [-0.12, -0.1, -0.08, 6.12, 3.18, 4.08] };
+  viewer.scene.objects[linkedWall.id] = linkedWall;
+  viewer.metaScene = { metaObjects: { [linkedWall.id]: { id: linkedWall.id, globalId: 'wall-gid-1', type: 'IfcWall' } } };
+  const roomWithWall = { ...room, elements: [{ globalId: 'wall-gid-1' }] };
+  const manager = new CameraManager(viewer);
+  const bounds = manager.getRoomRenderBounds(roomWithWall);
+  assert.ok(bounds[1] <= -0.1, 'actual wall lower bound refines the floor datum');
+  assert.ok(bounds[4] >= 3.18, 'actual wall top refines the estimated ceiling height');
+  assert.ok(bounds[0] < 0 && bounds[3] > 6, 'the camera fit includes a small perimeter margin');
+});
+
+test('room render bounds resolve GlobalId values stored inside IFC property sets', () => {
+  const { viewer } = makeViewer();
+  const linkedWall = { id: 'express-wall-property-set', aabb: [-0.1, -0.15, -0.1, 6.1, 3.24, 4.1] };
+  viewer.scene.objects[linkedWall.id] = linkedWall;
+  viewer.metaScene = {
+    metaObjects: {
+      [linkedWall.id]: {
+        id: linkedWall.id,
+        type: 'IfcWall',
+        propertySets: [{ properties: [{ name: 'GlobalId', value: { value: 'wall-gid-property-set' } }] }],
+      },
+    },
+  };
+  const roomWithWall = { ...room, elements: [{ globalId: 'wall-gid-property-set' }] };
+  const bounds = new CameraManager(viewer).getRoomRenderBounds(roomWithWall);
+  assert.ok(bounds[1] <= -0.15);
+  assert.ok(bounds[4] >= 3.24);
+});
+
+test('active room can be refitted after an editor layout change while retaining its preset', () => {
+  const { viewer, flights } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room, { preset: 'top', duration: 0.1 });
+  assert.equal(flights.at(-1).projection, 'ortho');
+  assert.ok(manager.refitActiveRoom({ duration: 0.2 }));
+  assert.equal(flights.at(-1).projection, 'ortho');
+  assert.equal(flights.at(-1).duration, 0.2);
+});
+
+test('room camera navigator can move the eye while preserving the focused look target', () => {
+  const { viewer, camera } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room);
+  const originalLook = [...camera.look];
+
+  const result = manager.moveRoomCameraFromNavigator({ x: 7.5, z: 2.2 });
+
+  assert.ok(result);
+  assert.ok(Math.abs(camera.eye[0] - 7.5) < 1e-9);
+  assert.ok(Math.abs(camera.eye[2] - 2.2) < 1e-9);
+  assert.deepEqual(camera.look, originalLook);
+});
+
+test('room camera navigator constrains the dragged camera to a room-sized envelope', () => {
+  const { viewer, camera } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room);
+
+  const result = manager.moveRoomCameraFromNavigator({ x: 1000, z: -1000 });
+
+  assert.ok(result);
+  assert.ok(camera.eye[0] < 12);
+  assert.ok(camera.eye[2] > -6);
+});
+
+test('room camera navigator rotates the view while keeping the target inside the room', () => {
+  const { viewer, camera } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room);
+  manager.moveRoomCameraFromNavigator({ x: 4.5, z: 4.5 });
+
+  const result = manager.setRoomCameraHeadingFromNavigator(-Math.PI / 2);
+
+  assert.ok(result);
+  assert.ok(camera.look[0] >= 0 && camera.look[0] <= 6);
+  assert.ok(camera.look[2] >= 0 && camera.look[2] <= 4);
+  assert.ok(Number.isFinite(camera.look[1]));
+});
+
+test('room orbit lock can be toggled independently from room focus', () => {
+  const { viewer } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room);
+
+  assert.equal(manager.isRoomFocusEditing(), true);
+  assert.equal(manager.setRoomOrbitLock(true, room), true);
+  assert.equal(manager.isRoomFocusBoundaryLocked(), true);
+  assert.equal(manager.setRoomOrbitLock(false, room), true);
+  assert.equal(manager.isRoomFocusBoundaryLocked(), false);
+  assert.equal(manager.isRoomFocusEditing(), true);
+});
+
+
+test('3D room navigator drag orbits the main camera around the focused room target', () => {
+  const { viewer, camera } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room);
+  const originalLook = [...camera.look];
+  const originalEye = [...camera.eye];
+
+  const result = manager.orbitRoomCameraFromNavigator({ deltaX: 22, deltaY: -8 });
+
+  assert.ok(result);
+  assert.notDeepEqual(camera.eye, originalEye);
+  assert.deepEqual(camera.look, originalLook);
+  assert.ok(camera.eye[1] > camera.look[1]);
+});
+
+test('3D room navigator clamps its orbit elevation to a usable interior-editing range', () => {
+  const { viewer, camera } = makeViewer();
+  const manager = new CameraManager(viewer);
+  manager.focusRoomForEditing(room);
+
+  assert.ok(manager.orbitRoomCameraFromNavigator({ deltaX: 0, deltaY: 100000 }));
+  assert.ok(camera.eye[1] > camera.look[1]);
+  assert.ok(Math.hypot(camera.eye[0] - camera.look[0], camera.eye[2] - camera.look[2]) > 0.1);
+});

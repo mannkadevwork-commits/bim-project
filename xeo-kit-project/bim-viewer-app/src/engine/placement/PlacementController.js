@@ -1,5 +1,5 @@
 import { WALL_IFC_CLASSES } from '../utils/constants';
-import { classifyWallHost, createWallHostPlacement, isVerticalWallNormal } from './wallHostPlacement.mjs';
+import { classifyWallHost, createWallHostPlacement, isVerticalWallNormal, resolveWallPlacementIntent, validateWallMountedFootprint } from './wallHostPlacement.mjs';
 
 export const resolveCollisionFreePosition = (pos, projectStateRef, minDistance = 0.9) => {
   const furniture = projectStateRef.current.furniture || [];
@@ -68,7 +68,12 @@ const resolveWallStandoff = (asset = {}) => {
     asset.depth ?? dimensions.depth ?? dimensions.z ??
     (Array.isArray(dimensions) ? dimensions[2] : NaN)
   );
-  return Number.isFinite(depth) && depth > 0 ? Math.min(0.35, Math.max(0.02, depth / 2 + 0.012)) : 0.06;
+  const isWallArt = asset.isWallArt === true || asset.assetCategory === 'wall-art' || asset.asset_category === 'wall-art';
+  // A painting should sit close to the wall. Larger wall-mounted fixtures keep
+  // the more generous legacy clearance so housings and shades cannot intersect.
+  return Number.isFinite(depth) && depth > 0
+    ? Math.min(0.35, Math.max(0.008, depth / 2 + (isWallArt ? 0.006 : 0.012)))
+    : (isWallArt ? 0.012 : 0.06);
 };
 
 /**
@@ -112,7 +117,14 @@ export const getWallHostData = (viewerRef, canvasPos, asset = {}) => {
   if (!classification.accepted) return null;
 
   const isGLBAsset = String(asset.file_type || asset.fileType || asset.url || '').toLowerCase().includes('glb');
-  const forwardAxis = asset.wallMountForwardAxis || asset.wall_mount_forward_axis || (isGLBAsset ? '-Z' : '+Z');
+  const wallIntent = resolveWallPlacementIntent(asset);
+  const isWallArt = wallIntent?.isWallArt === true || asset.isWallArt === true || asset.assetCategory === 'wall-art' || asset.asset_category === 'wall-art';
+  const attributes = asset.attributes && typeof asset.attributes === 'object' ? asset.attributes : {};
+  const axisExplicit = asset.wallMountForwardAxisExplicit === true || attributes.wallMountForwardAxisExplicit === true;
+  const configuredAxis = asset.wallMountForwardAxis || asset.wall_mount_forward_axis || attributes.wallMountForwardAxis || attributes.wall_mount_forward_axis;
+  const forwardAxis = axisExplicit
+    ? (configuredAxis || '+Z')
+    : (wallIntent?.wallMountForwardAxis || configuredAxis || (isWallArt ? '+Z' : (isGLBAsset ? '-Z' : '+Z')));
   const placement = createWallHostPlacement({
     position,
     normal,
@@ -129,6 +141,13 @@ export const getWallHostData = (viewerRef, canvasPos, asset = {}) => {
     standoff: resolveWallStandoff(asset),
   });
   if (!placement) return null;
+
+  if (isWallArt) {
+    const width = Number(asset.wallMountWidth ?? asset.wall_mount_width);
+    const height = Number(asset.wallMountHeight ?? asset.wall_mount_height);
+    const footprint = validateWallMountedFootprint({ wallHost: placement.wallHost, width, height });
+    if (!footprint.valid) return { placementError: footprint.reason, snapped: false };
+  }
 
   return {
     ...placement,

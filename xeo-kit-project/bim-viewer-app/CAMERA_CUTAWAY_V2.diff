@@ -1,0 +1,872 @@
+--- a/src/BIMViewer.jsx
++++ b/src/BIMViewer.jsx
+@@ -746,7 +746,26 @@
+     focusRoomForEditing: engineActions.camera?.focusRoomForEditing,
+     updateRoomFocusRoom: engineActions.camera?.updateRoomFocusRoom,
+     setRoomBoundaryLock: engineActions.camera?.setRoomBoundaryLock,
+-  };
++    setViewportInsets: engineActions.camera?.setViewportInsets,
++    refitActiveRoom: engineActions.camera?.refitActiveRoom,
++  };
++
++  const lastRoomViewportInsetsRef = useRef(null);
++  useEffect(() => {
++    const insets = {
++      ...editorChromeInsets,
++      top: 82,
++      bottom: 108,
++    };
++    const previous = lastRoomViewportInsetsRef.current;
++    lastRoomViewportInsetsRef.current = insets;
++    roomCameraActionsRef.current.setViewportInsets?.(insets);
++    const layoutChanged = previous && ['left', 'right', 'top', 'bottom']
++      .some((key) => Math.abs(Number(previous[key] || 0) - Number(insets[key] || 0)) > 1);
++    if (layoutChanged && isRoomFocusEditing && activeRoomContextRef.current?.id) {
++      roomCameraActionsRef.current.refitActiveRoom?.({ duration: 0.26 });
++    }
++  }, [editorChromeInsets.left, editorChromeInsets.right, isRoomFocusEditing]);
+ 
+   // Keep source IFC wall visibility and authored parametric replacements in one
+   // project-history transaction. Undo therefore restores both the native wall
+--- a/src/components/RoomPropertiesPanel.jsx
++++ b/src/components/RoomPropertiesPanel.jsx
+@@ -184,9 +184,9 @@
+             <span className={`text-[8px] ${muted}`}>Room edit view</span>
+           </div>
+           <div className="grid grid-cols-3 gap-1.5">
+-            <button type="button" onClick={() => onRoomCameraPreset?.('corner-a')} className={`flex min-h-9 items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-[9px] font-bold ${control} hover:border-[#ff914d]/60`} title="Fit the entire room from the recommended corner"><Maximize2 className="h-3 w-3 text-[#ff914d]" /> Best angle</button>
++            <button type="button" onClick={() => onRoomCameraPreset?.('corner-a')} className={`flex min-h-9 items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-[9px] font-bold ${control} hover:border-[#ff914d]/60`} title="Reframe the complete room in the usable viewport"><Maximize2 className="h-3 w-3 text-[#ff914d]" /> Fit room</button>
+             <button type="button" onClick={() => onRoomCameraPreset?.('corner-c')} className={`flex min-h-9 items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-[9px] font-bold ${control} hover:border-[#ff914d]/60`} title="View the room from the opposite corner"><RotateCcw className="h-3 w-3 text-[#ff914d]" /> Reverse</button>
+-            <button type="button" onClick={() => onRoomCameraPreset?.('top')} className={`flex min-h-9 items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-[9px] font-bold ${control} hover:border-[#ff914d]/60`} title="Switch to a top-down room editing view"><Grid3X3 className="h-3 w-3 text-[#ff914d]" /> Top</button>
++            <button type="button" onClick={() => onRoomCameraPreset?.('top')} className={`flex min-h-9 items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-[9px] font-bold ${control} hover:border-[#ff914d]/60`} title="Switch to an orthographic top plan of this room"><Grid3X3 className="h-3 w-3 text-[#ff914d]" /> Top plan</button>
+           </div>
+         </section>
+ 
+--- a/src/components/RoomVisibilityControls.jsx
++++ b/src/components/RoomVisibilityControls.jsx
+@@ -2,7 +2,7 @@
+ import { Eye, EyeOff, Layers3, Building2 } from 'lucide-react';
+ 
+ const OPTIONS = [
+-  { id: 'room-cutaway', label: 'Cutaway', Icon: EyeOff, title: 'Show the selected room and softly fade the wall sides facing the camera for a clear interior view.' },
++  { id: 'room-cutaway', label: 'Cutaway', Icon: EyeOff, title: 'Show the selected room and hide the nearest wall side panels for a clean, solid interior view.' },
+   { id: 'room-only', label: 'Room', Icon: Eye, title: 'Show this room with all of its walls, floor, doors, windows and furniture.' },
+   { id: 'ghost-surroundings', label: 'Ghost', Icon: Layers3, title: 'Keep neighbouring rooms visible as faint, non-selectable context.' },
+   { id: 'full-building', label: 'Building', Icon: Building2, title: 'Show the entire building normally.' },
+--- a/src/engine/CameraManager.js
++++ b/src/engine/CameraManager.js
+@@ -31,6 +31,28 @@
+ const getTarget = (viewer, targetId, isAsset = false) => {
+   if (!viewer || !targetId) return null;
+   return isAsset ? viewer.scene.models?.[targetId] : viewer.scene.objects?.[targetId];
++};
++
++const normalizeId = (value) => (value == null ? '' : String(value).trim());
++
++const getMetaGlobalId = (meta) => {
++  if (!meta) return '';
++  const direct = meta.globalId || meta.GlobalId || meta.externalId || meta.attributes?.GlobalId;
++  if (direct) return normalizeId(direct?.value ?? direct);
++  const properties = meta.properties;
++  if (properties && !Array.isArray(properties)) {
++    const value = properties.GlobalId || properties.globalId || properties.GLOBALID;
++    if (value) return normalizeId(value?.value ?? value);
++  }
++  const propertySets = meta.propertySets || meta.propertySetIds || [];
++  if (Array.isArray(propertySets)) {
++    for (const set of propertySets) {
++      const entries = Array.isArray(set?.properties) ? set.properties : Object.values(set?.properties || {});
++      const found = entries.find((property) => /^(globalid|global_id)$/i.test(String(property?.name || property?.key || '')));
++      if (found?.value) return normalizeId(found.value?.value ?? found.value);
++    }
++  }
++  return '';
+ };
+ 
+ const getSceneAABB = (viewer) => {
+@@ -66,11 +88,83 @@
+     this.lastSafeRoomFocusLook = null;
+     this.roomFocusRadius = 0;
+     this.savedRoomFocusControlSettings = null;
++    this.viewportInsets = { left: 0, right: 0, top: 0, bottom: 0 };
++    this.activeRoomPreset = 'corner-a';
+ 
+     if (this.flight) {
+       this.flight.duration = this.defaultDuration;
+       this.flight.fit = true;
+     }
++  }
++
++  setViewportInsets(insets = {}) {
++    const keys = ['left', 'right', 'top', 'bottom'];
++    for (const key of keys) {
++      const value = Number(insets?.[key]);
++      this.viewportInsets[key] = Number.isFinite(value) ? Math.max(0, Math.min(value, 1200)) : 0;
++    }
++    return { ...this.viewportInsets };
++  }
++
++  refitActiveRoom({ duration = 0.28, preset = this.activeRoomPreset } = {}) {
++    if (!this.roomFocusEditing || !this.activeRoom?.id) return false;
++    return this.focusRoomForEditing(this.activeRoom, { duration, preset });
++  }
++
++  getRoomRenderBounds(room) {
++    const outer = room?.boundary?.outer;
++    if (!Array.isArray(outer) || outer.length < 3) return null;
++    const points = outer.map((point) => [Number(point?.x), Number(point?.z)])
++      .filter(([x, z]) => Number.isFinite(x) && Number.isFinite(z));
++    if (points.length < 3) return null;
++
++    const minX = Math.min(...points.map(([x]) => x));
++    const maxX = Math.max(...points.map(([x]) => x));
++    const minZ = Math.min(...points.map(([, z]) => z));
++    const maxZ = Math.max(...points.map(([, z]) => z));
++    let minY = Number.isFinite(Number(room?.floorY)) ? Number(room.floorY) : 0;
++    let maxY = Number.isFinite(Number(room?.recommendedCeilingY)) ? Number(room.recommendedCeilingY) : minY + 2.8;
++
++    const identity = new Set([
++      room?.id,
++      room?.navigationRoomId,
++      ...(Array.isArray(room?.boundaryWallIds) ? room.boundaryWallIds : []),
++      ...(Array.isArray(room?.boundaryWallGlobalIds) ? room.boundaryWallGlobalIds : []),
++      ...(Array.isArray(room?.elements) ? room.elements.flatMap((element) => [element?.id, element?.globalId, element?.expressID]) : []),
++      ...(Array.isArray(room?.semanticSpaces) ? room.semanticSpaces.flatMap((space) => [space?.id, space?.globalId]) : []),
++    ].map(normalizeId).filter(Boolean));
++
++    // Prefer actual IFC product bounds when the room has stable element IDs.
++    // The 2D footprint remains authoritative for X/Z; linked products refine
++    // the floor and ceiling height without pulling in neighbouring storeys.
++    const objects = Object.values(this.viewer?.scene?.objects || {});
++    for (const entity of objects) {
++      const meta = this.viewer?.metaScene?.metaObjects?.[entity?.id] || null;
++      const entityIds = [
++        entity?.id, entity?.globalId, entity?._hciParametricWall?.wallId,
++        meta?.id, meta?.globalId, meta?.GlobalId, getMetaGlobalId(meta),
++      ].map(normalizeId).filter(Boolean);
++      if (!entityIds.some((id) => identity.has(id))) continue;
++      const aabb = entity?.aabb;
++      if (!aabb || aabb.length < 6) continue;
++      const values = Array.from(aabb).slice(0, 6).map(Number);
++      if (!values.every(Number.isFinite)) continue;
++      const height = values[4] - values[1];
++      if (height > 0.25 && height < 7.5) {
++        minY = Math.min(minY, values[1]);
++        maxY = Math.max(maxY, values[4]);
++      }
++    }
++
++    const explicit = Array.isArray(room?.cameraBounds) && room.cameraBounds.length >= 6
++      ? room.cameraBounds.map(Number)
++      : null;
++    if (explicit?.every(Number.isFinite)) {
++      minY = Math.min(minY, explicit[1]);
++      maxY = Math.max(maxY, explicit[4]);
++    }
++    maxY = Math.max(maxY, minY + 2.2);
++    return [minX - 0.05, minY, minZ - 0.05, maxX + 0.05, maxY, maxZ + 0.05];
+   }
+ 
+   setOrbit() {
+@@ -456,11 +550,10 @@
+       || null;
+     const width = Number(canvas?.clientWidth || canvas?.width);
+     const height = Number(canvas?.clientHeight || canvas?.height);
+-    // The room workspace keeps the library/inspector visible on either side
+-    // of the WebGL canvas. Fit against a conservative content ratio instead
+-    // of the full canvas ratio, otherwise a wide monitor can crop the room
+-    // behind the side panels even though it technically fits the canvas.
+-    return width > 0 && height > 0 ? Math.min(width / height, 1.12) : 1.12;
++    if (!(width > 0 && height > 0)) return 1;
++    const usableWidth = Math.max(240, width - this.viewportInsets.left - this.viewportInsets.right);
++    const usableHeight = Math.max(240, height - this.viewportInsets.top - this.viewportInsets.bottom);
++    return Math.max(0.32, Math.min(3.5, usableWidth / usableHeight));
+   }
+ 
+   /**
+@@ -471,33 +564,36 @@
+   focusRoomForEditing(room, {
+     duration = 0.72,
+     fov = 52,
+-    padding = 1.14,
++    padding = 1.22,
+     preset = 'corner-a',
+-    direction = [1, 1.48, 1],
++    direction = [1, 1.12, 1],
+     aspectRatio = this.getRoomViewportAspectRatio(),
+   } = {}) {
+     if (!this.viewer?.scene || !this.flight || !this.camera) return false;
+ 
+     const presetDirections = {
+-      'corner-a': [1, 1.48, 1],
+-      'corner-b': [-1, 1.48, 1],
+-      'corner-c': [-1, 1.48, -1],
+-      'corner-d': [1, 1.48, -1],
+-      opposite: [-1, 1.48, -1],
+-      side: [1, 1.48, -1],
++      'corner-a': [1, 1.12, 1],
++      'corner-b': [-1, 1.12, 1],
++      'corner-c': [-1, 1.12, -1],
++      'corner-d': [1, 1.12, -1],
++      opposite: [-1, 1.12, -1],
++      side: [1, 1.12, -1],
+     };
++    const bounds = this.getRoomRenderBounds(room);
+     const pose = preset === 'top'
+-      ? getRoomTopCameraPose(room, { padding: 1.18, aspectRatio })
++      ? getRoomTopCameraPose(room, { padding: 1.24, aspectRatio, bounds })
+       : getRoomOverviewCameraPose(room, {
+         fov,
+         padding,
+         direction: presetDirections[preset] || direction,
+         aspectRatio,
++        bounds,
+       });
+     if (!pose) return false;
+ 
+     this.setRoomFocusEditing(true, room);
+     this.activeRoom = room;
++    this.activeRoomPreset = preset;
+     this.roomFocusRadius = pose.radius;
+     this.camera.projection = pose.projection || 'perspective';
+     if (pose.projection === 'ortho' && this.camera.ortho) {
+--- a/src/engine/CameraManager.roomFocus.test.mjs
++++ b/src/engine/CameraManager.roomFocus.test.mjs
+@@ -469,3 +469,54 @@
+   assert.equal(manager.isRoomBoundaryLocked(), true);
+   assert.equal(camera.listenerCount, 1, 'only the first-person wall clamp should remain');
+ });
++
++
++test('room camera fit uses the visible editor viewport after side-panel insets', () => {
++  const { viewer } = makeViewer();
++  viewer.scene.canvas = { canvas: { clientWidth: 1600, clientHeight: 900 } };
++  const manager = new CameraManager(viewer);
++  manager.setViewportInsets({ left: 300, right: 340, top: 82, bottom: 108 });
++  assert.ok(Math.abs(manager.getRoomViewportAspectRatio() - (960 / 710)) < 1e-6);
++});
++
++test('room render bounds refine floor and ceiling from linked IFC products', () => {
++  const { viewer } = makeViewer();
++  const linkedWall = { id: 'express-wall-1', aabb: [-0.12, -0.1, -0.08, 6.12, 3.18, 4.08] };
++  viewer.scene.objects[linkedWall.id] = linkedWall;
++  viewer.metaScene = { metaObjects: { [linkedWall.id]: { id: linkedWall.id, globalId: 'wall-gid-1', type: 'IfcWall' } } };
++  const roomWithWall = { ...room, elements: [{ globalId: 'wall-gid-1' }] };
++  const manager = new CameraManager(viewer);
++  const bounds = manager.getRoomRenderBounds(roomWithWall);
++  assert.ok(bounds[1] <= -0.1, 'actual wall lower bound refines the floor datum');
++  assert.ok(bounds[4] >= 3.18, 'actual wall top refines the estimated ceiling height');
++  assert.ok(bounds[0] < 0 && bounds[3] > 6, 'the camera fit includes a small perimeter margin');
++});
++
++test('room render bounds resolve GlobalId values stored inside IFC property sets', () => {
++  const { viewer } = makeViewer();
++  const linkedWall = { id: 'express-wall-property-set', aabb: [-0.1, -0.15, -0.1, 6.1, 3.24, 4.1] };
++  viewer.scene.objects[linkedWall.id] = linkedWall;
++  viewer.metaScene = {
++    metaObjects: {
++      [linkedWall.id]: {
++        id: linkedWall.id,
++        type: 'IfcWall',
++        propertySets: [{ properties: [{ name: 'GlobalId', value: { value: 'wall-gid-property-set' } }] }],
++      },
++    },
++  };
++  const roomWithWall = { ...room, elements: [{ globalId: 'wall-gid-property-set' }] };
++  const bounds = new CameraManager(viewer).getRoomRenderBounds(roomWithWall);
++  assert.ok(bounds[1] <= -0.15);
++  assert.ok(bounds[4] >= 3.24);
++});
++
++test('active room can be refitted after an editor layout change while retaining its preset', () => {
++  const { viewer, flights } = makeViewer();
++  const manager = new CameraManager(viewer);
++  manager.focusRoomForEditing(room, { preset: 'top', duration: 0.1 });
++  assert.equal(flights.at(-1).projection, 'ortho');
++  assert.ok(manager.refitActiveRoom({ duration: 0.2 }));
++  assert.equal(flights.at(-1).projection, 'ortho');
++  assert.equal(flights.at(-1).duration, 0.2);
++});
+--- a/src/engine/RoomVisibilityController.js
++++ b/src/engine/RoomVisibilityController.js
+@@ -126,6 +126,42 @@
+     const x = finite(point?.x), z = finite(point?.z);
+     return x != null && z != null && x >= minX && x <= maxX && z >= minZ && z <= maxZ;
+   });
++};
++
++const getRoomBoundsArea = (room) => {
++  const points = (Array.isArray(room?.boundary?.outer) ? room.boundary.outer : [])
++    .map((point) => ({ x: finite(point?.x), z: finite(point?.z) }))
++    .filter((point) => point.x != null && point.z != null);
++  if (points.length < 3) return 0;
++  return (Math.max(...points.map((point) => point.x)) - Math.min(...points.map((point) => point.x)))
++    * (Math.max(...points.map((point) => point.z)) - Math.min(...points.map((point) => point.z)));
++};
++
++/**
++ * Samples a candidate slab footprint against the room polygon. AABB-touching
++ * alone is not enough: a whole-storey slab can touch every room and flood the
++ * room-only/top-plan view with a huge grey plane.
++ */
++const estimateAABBRoomCoverage = (aabb, room, divisions = 7) => {
++  if (!aabb || aabb.length < 6) return 0;
++  const values = Array.from(aabb).slice(0, 6).map(Number);
++  if (!values.every(Number.isFinite)) return 0;
++  const [minX, , minZ, maxX, , maxZ] = values;
++  if (maxX - minX <= 1e-6 || maxZ - minZ <= 1e-6) return 0;
++  let inside = 0;
++  let total = 0;
++  const count = Math.max(3, Math.min(11, Math.round(divisions)));
++  for (let xIndex = 0; xIndex < count; xIndex += 1) {
++    for (let zIndex = 0; zIndex < count; zIndex += 1) {
++      const point = {
++        x: minX + ((xIndex + 0.5) / count) * (maxX - minX),
++        z: minZ + ((zIndex + 0.5) / count) * (maxZ - minZ),
++      };
++      total += 1;
++      if (isPointInRoomFootprint(point, room)) inside += 1;
++    }
++  }
++  return total ? inside / total : 0;
+ };
+ 
+ const helperPattern = /(?:invisible\s+)?room[-_\s]*boundary\s*guide|room[-_\s]*analysis[-_\s]*(?:guide|marker)|hci[-_\s]*room[-_\s]*(?:guide|diagnostic)/i;
+@@ -172,7 +208,7 @@
+     this.nativeIds = new Set();
+     this.cutawayRoom = null;
+     this.cutawayWallCandidates = [];
+-    this.cutawayFadedWalls = new Map();
++    this.cutawayHiddenWalls = new Map();
+     this.cutawaySubscription = null;
+   }
+ 
+@@ -235,8 +271,16 @@
+     }
+ 
+     if (/ifcslab|ifcfloor|ifccovering/.test(type)) {
+-      // Keep the room's floor slab/finish; omit ceiling and upper slabs by default.
+-      return Boolean(center && Math.abs(center.y - floorY) <= 0.55 && aabbTouchesRoom(entity?.aabb, room, 0.08));
++      // Keep the room floor, but reject a building-wide or whole-storey slab
++      // whose broad AABB happens to overlap the selected room. Explicit IFC
++      // identity matches were handled above and remain authoritative.
++      if (!center || Math.abs(center.y - floorY) > 0.55 || !aabbTouchesRoom(entity?.aabb, room, 0.08)) return false;
++      const aabb = Array.from(entity?.aabb || []).slice(0, 6).map(Number);
++      if (aabb.length < 6 || !aabb.every(Number.isFinite)) return false;
++      const objectArea = Math.max(0, aabb[3] - aabb[0]) * Math.max(0, aabb[5] - aabb[2]);
++      const roomArea = Math.max(getRoomBoundsArea(room), 0.25);
++      if (objectArea > roomArea * 2.25) return false;
++      return estimateAABBRoomCoverage(entity.aabb, room, 7) >= 0.24;
+     }
+ 
+     if (/ifcdoor|ifcwindow|ifcopeningelement|ifccolumn|ifcbeam|ifcfurnishingelement|ifcbuildingelementproxy|ifcplate|ifcmember|ifcrailing/.test(type)) {
+@@ -265,13 +309,14 @@
+     this.cutawaySubscription = null;
+   }
+ 
+-  _restoreCutawayWallOpacity() {
+-    for (const [target, base] of this.cutawayFadedWalls.entries()) {
++  _restoreCutawayWallVisibility() {
++    for (const [target, base] of this.cutawayHiddenWalls.entries()) {
+       if (!target || target.destroyed === true) continue;
+-      writeIfSupported(target, 'opacity', base.opacity == null ? 1 : base.opacity);
++      writeIfSupported(target, 'visible', base.visible);
+       writeIfSupported(target, 'pickable', base.pickable);
+-    }
+-    this.cutawayFadedWalls.clear();
++      writeIfSupported(target, 'collidable', base.collidable);
++    }
++    this.cutawayHiddenWalls.clear();
+   }
+ 
+   _getCameraFacingWallCandidates() {
+@@ -281,12 +326,29 @@
+     const xs = outer.map((point) => finite(point?.x)).filter((value) => value != null);
+     const zs = outer.map((point) => finite(point?.z)).filter((value) => value != null);
+     if (!xs.length || !zs.length) return [];
+-    const roomCenter = { x: (Math.min(...xs) + Math.max(...xs)) / 2, z: (Math.min(...zs) + Math.max(...zs)) / 2 };
++    // Use the footprint's geometric centre for side classification. An
++    // interior-point algorithm may intentionally move away from holes or
++    // furniture, but that offset must not change which physical wall side is
++    // considered camera-facing.
++    const roomCenter = {
++      x: (Math.min(...xs) + Math.max(...xs)) / 2,
++      z: (Math.min(...zs) + Math.max(...zs)) / 2,
++    };
+     const eye = this.viewer?.camera?.eye || [];
+-    let dx = finite(eye[0]) == null ? 1 : Number(eye[0]) - roomCenter.x;
+-    let dz = finite(eye[2]) == null ? 1 : Number(eye[2]) - roomCenter.z;
++    const eyeX = finite(eye[0]);
++    const eyeY = finite(eye[1]);
++    const eyeZ = finite(eye[2]);
++    let dx = eyeX == null ? 1 : eyeX - roomCenter.x;
++    let dz = eyeZ == null ? 1 : eyeZ - roomCenter.z;
+     let length = Math.hypot(dx, dz);
+-    if (length < 1e-5) { dx = 1; dz = 1; length = Math.SQRT2; }
++    const floorY = finite(room?.floorY) ?? 0;
++    const ceilingY = finite(room?.recommendedCeilingY) ?? (floorY + 2.8);
++    const roomHeight = Math.max(2.2, ceilingY - floorY);
++    const verticalOffset = eyeY == null ? 0 : Math.abs(eyeY - (floorY + roomHeight / 2));
++    // An overhead/plan camera can have a tiny XY offset due to the orbit
++    // controller's final pose. Compare horizontal distance with camera height
++    // instead of a fixed epsilon so small numerical drift never hides walls.
++    if (length < Math.max(0.22, verticalOffset * 0.075)) return [];
+     dx /= length;
+     dz /= length;
+ 
+@@ -297,31 +359,56 @@
+       const wz = center.z - roomCenter.z;
+       const wallLength = Math.hypot(wx, wz);
+       if (wallLength < 1e-5) return null;
+-      return { target, base, score: (wx * dx + wz * dz) / wallLength };
+-    }).filter(Boolean).sort((a, b) => b.score - a.score);
++      const nx = wx / wallLength;
++      const nz = wz / wallLength;
++      return {
++        target,
++        base,
++        score: nx * dx + nz * dz,
++        angle: Math.atan2(nz, nx),
++      };
++    }).filter((entry) => entry && entry.base?.visible !== false).sort((a, b) => b.score - a.score);
+     if (!scored.length) return [];
+     const bestScore = scored[0].score;
+-    if (bestScore < 0.2) return [];
+-    // Fade one or two camera-facing sides. Split IFC wall segments on the same
+-    // side share a direction score and are treated as one continuous side.
+-    return scored.filter((entry) => entry.score >= Math.max(0.38, bestScore - 0.30));
+-  }
+-
+-  _refreshCutawayWallOpacity() {
++    if (bestScore < 0.28) return [];
++
++    // Keep at most the two adjacent sides that face the camera. Multiple IFC
++    // wall segments along one side form a single cluster; the opposite walls
++    // remain fully opaque. This avoids the overlapping translucent triangles
++    // produced by fading several entire IFC meshes.
++    const sideClusters = [];
++    const angularDistance = (a, b) => {
++      const delta = Math.abs(a - b) % (Math.PI * 2);
++      return Math.min(delta, Math.PI * 2 - delta);
++    };
++    for (const entry of scored) {
++      if (entry.score < Math.max(0.34, bestScore - 0.34)) continue;
++      let cluster = sideClusters.find((candidate) => angularDistance(candidate.angle, entry.angle) <= Math.PI / 7);
++      if (!cluster && sideClusters.length < 2) {
++        cluster = { angle: entry.angle, entries: [] };
++        sideClusters.push(cluster);
++      }
++      if (cluster) cluster.entries.push(entry);
++    }
++    return sideClusters.flatMap((cluster) => cluster.entries);
++  }
++
++  _refreshCutawayWallVisibility() {
+     if (this.mode !== 'room-cutaway') return false;
+     const next = this._getCameraFacingWallCandidates();
+     const nextTargets = new Set(next.map((entry) => entry.target));
+-    const unchanged = nextTargets.size === this.cutawayFadedWalls.size
+-      && [...nextTargets].every((target) => this.cutawayFadedWalls.has(target));
++    const unchanged = nextTargets.size === this.cutawayHiddenWalls.size
++      && [...nextTargets].every((target) => this.cutawayHiddenWalls.has(target));
+     if (unchanged) return true;
+ 
+-    this._restoreCutawayWallOpacity();
++    this._restoreCutawayWallVisibility();
+     for (const { target, base } of next) {
+-      if (!target || target.destroyed === true) continue;
+-      this.cutawayFadedWalls.set(target, base);
+-      writeIfSupported(target, 'opacity', Math.min(base.opacity == null ? 1 : base.opacity, 0.18));
+-      // Keep the wall pickable: users can still select/repaint a ghosted wall.
+-      writeIfSupported(target, 'pickable', base.pickable);
++      if (!target || target.destroyed === true || base?.visible === false) continue;
++      this.cutawayHiddenWalls.set(target, base);
++      // True visibility removal avoids alpha sorting/depth artifacts in IFC
++      // meshes. The wall remains in the room structure tree for intentional
++      // selection and can be restored instantly by changing the view mode.
++      writeIfSupported(target, 'visible', false);
+     }
+     return true;
+   }
+@@ -331,7 +418,7 @@
+     if (this.mode !== 'room-cutaway') return;
+     const camera = this.viewer?.camera;
+     if (camera?.on) {
+-      this.cutawaySubscription = camera.on('viewMatrix', () => this._refreshCutawayWallOpacity());
++      this.cutawaySubscription = camera.on('viewMatrix', () => this._refreshCutawayWallVisibility());
+     }
+   }
+ 
+@@ -367,7 +454,7 @@
+     this.cutawayRoom = mode === 'room-cutaway' ? room : null;
+     this.cutawayWallCandidates = [];
+     this._detachCutawayListener();
+-    this._restoreCutawayWallOpacity();
++    this._restoreCutawayWallVisibility();
+ 
+     Object.values(scene?.objects || {}).forEach((entity) => {
+       const base = this.snapshots.get(entity) || snapshotTarget(entity);
+@@ -420,7 +507,7 @@
+     });
+ 
+     if (mode === 'room-cutaway') {
+-      this._refreshCutawayWallOpacity();
++      this._refreshCutawayWallVisibility();
+       this._attachCutawayListener();
+     }
+     return true;
+@@ -436,7 +523,7 @@
+ 
+   restore() {
+     this._detachCutawayListener();
+-    this._restoreCutawayWallOpacity();
++    this._restoreCutawayWallVisibility();
+     this.cutawayRoom = null;
+     this.cutawayWallCandidates = [];
+     const mainModelId = normalizeId(this.getMainModelId());
+--- a/src/engine/RoomVisibilityController.test.mjs
++++ b/src/engine/RoomVisibilityController.test.mjs
+@@ -238,36 +238,63 @@
+ });
+ 
+ 
+-test('room cutaway softly fades camera-facing walls while retaining room contents and wall picking', () => {
++test('room cutaway hides only the nearest wall sides without alpha transparency artifacts', () => {
+   const state = makeViewer();
+   const controller = new RoomVisibilityController(state.viewer);
+   controller.apply(room, 'room-cutaway', { assetIds: ['asset-bed'] });
+ 
+-  assert.equal(state.wall.visible, true);
+-  assert.equal(state.wall.opacity, 0.18, 'camera-facing east wall is softened');
+-  assert.equal(state.wall.pickable, true, 'faded walls remain selectable for material editing');
+-  assert.equal(state.wallSouth.opacity, 0.18, 'second camera-facing side is softened for a corner view');
+-  assert.equal(state.wallWest.opacity, 1, 'far-side wall remains opaque');
+-  assert.equal(state.wallNorth.opacity, 1, 'far-side wall remains opaque');
++  assert.equal(state.wall.visible, false, 'camera-facing east wall is removed from the live view');
++  assert.equal(state.wallSouth.visible, false, 'adjacent south wall is removed for a corner view');
++  assert.equal(state.wallWest.visible, true, 'far-side wall remains fully visible');
++  assert.equal(state.wallNorth.visible, true, 'far-side wall remains fully visible');
++  assert.equal(state.wall.opacity, 1, 'cutaway no longer relies on translucent IFC surfaces');
++  assert.equal(state.wall.pickable, true, 'the source wall interaction flag is preserved for restoration');
+   assert.equal(state.floor.visible, true);
+   assert.equal(state.bedAsset.visible, true);
+   assert.equal(state.outsideWall.visible, false);
+ });
+ 
+-test('room cutaway follows the active camera side and restores opacity on exit', () => {
++test('room cutaway follows the active camera side and restores hidden walls on exit', () => {
+   const state = makeViewer();
+   const controller = new RoomVisibilityController(state.viewer);
+   controller.apply(room, 'room-cutaway', { assetIds: ['asset-bed'] });
+-  assert.equal(state.wall.opacity, 0.18);
++  assert.equal(state.wall.visible, false);
++  assert.equal(state.wallSouth.visible, false);
+ 
+   state.camera.eye = [-5, 4, -5];
+   state.camera.emit('viewMatrix');
+-  assert.equal(state.wall.opacity, 1, 'east wall is restored after orbiting to the opposite side');
+-  assert.equal(state.wallWest.opacity, 0.18, 'west wall becomes the cutaway side');
+-  assert.equal(state.wallNorth.opacity, 0.18, 'north wall becomes the second cutaway side');
+-
+-  controller.apply(room, 'room-only', { assetIds: ['asset-bed'] });
+-  assert.equal(state.wallWest.opacity, 1, 'switching to full wall view restores cutaway opacity');
+-  controller.apply(room, 'full-building');
+-  assert.equal(state.wallNorth.opacity, 1);
+-});
++  assert.equal(state.wall.visible, true, 'east wall is restored after orbiting to the opposite side');
++  assert.equal(state.wallSouth.visible, true, 'south wall is restored after orbiting away');
++  assert.equal(state.wallWest.visible, false, 'west wall becomes a cutaway side');
++  assert.equal(state.wallNorth.visible, false, 'north wall becomes the second cutaway side');
++
++  controller.apply(room, 'room-only', { assetIds: ['asset-bed'] });
++  assert.equal(state.wallWest.visible, true, 'switching to Room view restores hidden wall panels');
++  assert.equal(state.wallNorth.visible, true);
++  controller.apply(room, 'full-building');
++  assert.equal(state.wallSouth.visible, true);
++});
++
++test('top-plan camera direction does not arbitrarily remove room boundary walls', () => {
++  const state = makeViewer();
++  const controller = new RoomVisibilityController(state.viewer);
++  state.camera.eye = [2.5, 12, 2];
++  controller.apply(room, 'room-cutaway');
++  assert.equal(state.wall.visible, true);
++  assert.equal(state.wallWest.visible, true);
++  assert.equal(state.wallNorth.visible, true);
++  assert.equal(state.wallSouth.visible, true);
++});
++
++test('room-only rejects a whole-storey floor slab whose AABB merely overlaps the selected room', () => {
++  const state = makeViewer();
++  const wholeStoreySlab = {
++    id: 'whole-storey-slab', type: 'IfcSlab', aabb: [-10, -0.15, -10, 10, 0.05, 10],
++    visible: true, opacity: 1, pickable: true, collidable: true, model: state.wall.model,
++  };
++  state.viewer.scene.objects[wholeStoreySlab.id] = wholeStoreySlab;
++  const controller = new RoomVisibilityController(state.viewer);
++  controller.apply(room, 'room-only', { assetIds: ['asset-bed'] });
++  assert.equal(state.floor.visible, true, 'the room-sized floor slab remains visible');
++  assert.equal(wholeStoreySlab.visible, false, 'a whole-level slab cannot flood the room workspace');
++});
+--- a/src/engine/roomCameraGeometry.editing.test.mjs
++++ b/src/engine/roomCameraGeometry.editing.test.mjs
+@@ -51,3 +51,21 @@
+   assert.ok(pose.orthoScale >= 6);
+   assert.ok(isPointInsideRoomFootprint(room, { x: pose.look[0], z: pose.look[2] }));
+ });
++
++
++test('camera-space framing honours actual IFC bounds beyond the detected footprint and estimated height', () => {
++  const base = getRoomOverviewCameraPose(room, { aspectRatio: 1.0 });
++  const geometryAware = getRoomOverviewCameraPose(room, {
++    aspectRatio: 1.0,
++    bounds: [-0.2, -0.1, -0.2, 6.2, 3.4, 4.2],
++  });
++  assert.ok(geometryAware.distance > base.distance);
++  assert.deepEqual(geometryAware.aabb, [-0.2, -0.1, -0.2, 6.2, 3.4, 4.2]);
++  assert.ok(geometryAware.eye[1] > 3.4, 'camera clears the actual wall top');
++});
++
++test('orthographic plan scales against the real usable viewport width', () => {
++  const wide = getRoomTopCameraPose(room, { aspectRatio: 1.6 });
++  const narrow = getRoomTopCameraPose(room, { aspectRatio: 0.7 });
++  assert.ok(narrow.orthoScale > wide.orthoScale);
++});
+--- a/src/engine/roomCameraGeometry.js
++++ b/src/engine/roomCameraGeometry.js
+@@ -120,28 +120,61 @@
+   return [best.x, Math.max(minY, Math.min(requestedY, maxY)), best.z];
+ };
+ 
+-/**
+- * Computes a high three-quarter overview pose that frames the complete room.
+- * The elevated eye clears the estimated wall top so near walls are less likely
+- * to obscure the furniture layout. The camera remains in orbit mode.
+- */
+-export const getRoomOverviewCameraPose = (room, { fov = 52, padding = 1.14, direction = [1, 1.48, 1], aspectRatio = 1.35 } = {}) => {
++const normalize3 = (vector) => {
++  const length = Math.hypot(...vector) || 1;
++  return vector.map((value) => value / length);
++};
++
++const dot3 = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
++
++const getRoomCameraBounds = (room, explicitBounds = null) => {
+   const outer = normalizeRing(room?.boundary?.outer);
+   if (outer.length < 3) return null;
+   const xs = outer.map((point) => point.x);
+   const zs = outer.map((point) => point.z);
+-  const minX = Math.min(...xs), maxX = Math.max(...xs);
+-  const minZ = Math.min(...zs), maxZ = Math.max(...zs);
+-  const floorY = finite(room?.floorY, 0);
+-  const ceilingY = finite(room?.recommendedCeilingY, floorY + 2.8);
+-  const height = Math.max(ceilingY - floorY, 2.0);
++  const supplied = Array.isArray(explicitBounds) && explicitBounds.length >= 6
++    ? explicitBounds.map(Number)
++    : null;
++  const roomBounds = Array.isArray(room?.cameraBounds) && room.cameraBounds.length >= 6
++    ? room.cameraBounds.map(Number)
++    : (Array.isArray(room?.renderBounds) && room.renderBounds.length >= 6 ? room.renderBounds.map(Number) : null);
++  const source = supplied?.every(Number.isFinite) ? supplied : (roomBounds?.every(Number.isFinite) ? roomBounds : null);
++  const minX = Math.min(Math.min(...xs), source?.[0] ?? Infinity);
++  const maxX = Math.max(Math.max(...xs), source?.[3] ?? -Infinity);
++  const minZ = Math.min(Math.min(...zs), source?.[2] ?? Infinity);
++  const maxZ = Math.max(Math.max(...zs), source?.[5] ?? -Infinity);
++  const requestedFloor = finite(room?.floorY, source?.[1] ?? 0);
++  const requestedCeiling = finite(room?.recommendedCeilingY, requestedFloor + 2.8);
++  const minY = Math.min(requestedFloor, source?.[1] ?? requestedFloor);
++  const maxY = Math.max(requestedCeiling, source?.[4] ?? requestedCeiling);
++  return [minX, minY, minZ, maxX, Math.max(minY + 2, maxY), maxZ];
++};
++
++/**
++ * Fits the complete room volume into the usable editor viewport. The fit is
++ * calculated against all eight bounds corners in camera space instead of a
++ * bounding sphere, so narrow rooms and tall walls do not waste the viewport.
++ */
++export const getRoomOverviewCameraPose = (room, {
++  fov = 52,
++  padding = 1.22,
++  direction = [1, 1.12, 1],
++  aspectRatio = 1.1,
++  bounds = null,
++} = {}) => {
++  const outer = normalizeRing(room?.boundary?.outer);
++  if (outer.length < 3) return null;
++  const aabb = getRoomCameraBounds(room, bounds);
++  if (!aabb) return null;
++  const [minX, minY, minZ, maxX, maxY, maxZ] = aabb;
++  const floorY = minY;
++  const ceilingY = maxY;
++  const height = Math.max(ceilingY - floorY, 2);
+   const spanX = Math.max(maxX - minX, 0.5);
+   const spanZ = Math.max(maxZ - minZ, 0.5);
+ 
+-  // Prefer the polygon area centroid so concave/L-shaped rooms don't focus the
+-  // camera into an unrelated corner of their bounding rectangle. If the
+-  // centroid falls outside a concave footprint or inside a hole, use the pole
+-  // of inaccessibility as a guaranteed interior target.
++  // Polygon centroid is best for convex rooms; the pole-of-inaccessibility is
++  // used whenever a concave room or hole would put the centroid outside.
+   let twiceArea = 0;
+   let centroidX = 0;
+   let centroidZ = 0;
+@@ -156,61 +189,95 @@
+   const polygonCentroid = Math.abs(twiceArea) > 1e-8
+     ? { x: centroidX / (3 * twiceArea), z: centroidZ / (3 * twiceArea) }
+     : null;
+-  const centroidValid = polygonCentroid && pointInRoom(
+-    polygonCentroid,
+-    outer,
+-    (Array.isArray(room?.boundary?.holes) ? room.boundary.holes : []).map(normalizeRing).filter((ring) => ring.length >= 3),
+-  );
+-  const interior = centroidValid
+-    ? polygonCentroid
+-    : findRoomInteriorPoint(room, 48, { avoidFurniture: false });
++  const holes = (Array.isArray(room?.boundary?.holes) ? room.boundary.holes : [])
++    .map(normalizeRing).filter((ring) => ring.length >= 3);
++  const centroidValid = polygonCentroid && pointInRoom(polygonCentroid, outer, holes);
++  const interior = centroidValid ? polygonCentroid : findRoomInteriorPoint(room, 56, { avoidFurniture: false });
+   const centerX = interior?.x ?? ((minX + maxX) / 2);
+   const centerZ = interior?.z ?? ((minZ + maxZ) / 2);
+-  const center = [centerX, floorY + height * 0.30, centerZ];
+-  const horizontalRadius = Math.max(...outer.map((point) => Math.hypot(point.x - centerX, point.z - centerZ)));
+-  const radius = Math.hypot(horizontalRadius, height / 2);
+-  const dirLength = Math.hypot(...direction.map((value) => finite(value, 0))) || 1;
+-  const unit = direction.map((value) => finite(value, 0) / dirLength);
+-  const safeFov = Math.max(35, Math.min(75, finite(fov, 54)));
+-  const halfVerticalFov = (safeFov * Math.PI / 180) / 2;
+-  const safeAspect = Math.max(0.35, Math.min(3.5, finite(aspectRatio, 1.35)));
+-  // The viewport can become narrow when the library and inspector are open.
+-  // Fit the tighter horizontal/vertical field of view so the room never clips.
+-  const halfHorizontalFov = Math.atan(Math.tan(halfVerticalFov) * safeAspect);
+-  const limitingHalfFov = Math.max(0.08, Math.min(halfVerticalFov, halfHorizontalFov));
+-  const distanceForBounds = (radius / Math.sin(limitingHalfFov)) * padding;
+-  const minEyeY = ceilingY + Math.max(0.9, Math.max(spanX, spanZ) * 0.28);
+-  const distanceForWallClearance = Math.max(0, minEyeY - center[1]) / Math.max(unit[1], 0.1);
+-  const distance = Math.max(distanceForBounds, distanceForWallClearance, 2.2);
+-  const eye = [
+-    center[0] + unit[0] * distance,
+-    center[1] + unit[1] * distance,
+-    center[2] + unit[2] * distance,
+-  ];
+-  const aabb = [minX, floorY, minZ, maxX, ceilingY, maxZ];
+-  return { roomId: room?.id ? String(room.id) : null, center, eye, look: center, up: [0, 1, 0], aabb, radius, distance, fov: safeFov, projection: 'perspective' };
++  const look = [centerX, floorY + height * 0.38, centerZ];
++
++  const viewDirection = normalize3(direction.map((value) => finite(value, 0)));
++  const forward = viewDirection.map((value) => -value);
++  const worldUp = [0, 1, 0];
++  const right = normalize3([
++    forward[1] * worldUp[2] - forward[2] * worldUp[1],
++    forward[2] * worldUp[0] - forward[0] * worldUp[2],
++    forward[0] * worldUp[1] - forward[1] * worldUp[0],
++  ]);
++  const cameraUp = normalize3([
++    right[1] * forward[2] - right[2] * forward[1],
++    right[2] * forward[0] - right[0] * forward[2],
++    right[0] * forward[1] - right[1] * forward[0],
++  ]);
++
++  const safeFov = Math.max(35, Math.min(75, finite(fov, 52)));
++  const halfVerticalFov = safeFov * Math.PI / 360;
++  const safeAspect = Math.max(0.32, Math.min(3.5, finite(aspectRatio, 1.1)));
++  const tanHalfVertical = Math.tan(halfVerticalFov);
++  const tanHalfHorizontal = Math.max(0.04, tanHalfVertical * safeAspect);
++  const corners = [];
++  for (const x of [minX, maxX]) {
++    for (const y of [minY, maxY]) {
++      for (const z of [minZ, maxZ]) corners.push([x, y, z]);
++    }
++  }
++
++  let distance = 0;
++  const safePadding = Math.max(1.08, Math.min(1.65, finite(padding, 1.22)));
++  for (const corner of corners) {
++    const relative = corner.map((value, index) => value - look[index]);
++    const towardCamera = dot3(relative, viewDirection);
++    const horizontal = Math.abs(dot3(relative, right));
++    const vertical = Math.abs(dot3(relative, cameraUp));
++    distance = Math.max(
++      distance,
++      towardCamera + (horizontal / tanHalfHorizontal) * safePadding,
++      towardCamera + (vertical / tanHalfVertical) * safePadding,
++    );
++  }
++
++  // Keep enough elevation to see over the perimeter wall tops without turning
++  // the room view into a near-vertical plan. Cutaway removes the nearest wall.
++  const minEyeY = ceilingY + Math.max(0.35, Math.min(0.85, height * 0.18));
++  distance = Math.max(distance + 0.18, (minEyeY - look[1]) / Math.max(viewDirection[1], 0.18), 1.8);
++  const eye = look.map((value, index) => value + viewDirection[index] * distance);
++  const radius = Math.max(Math.hypot(spanX, height, spanZ) / 2, 0.5);
++  return {
++    roomId: room?.id ? String(room.id) : null,
++    center: look,
++    eye,
++    look,
++    up: [0, 1, 0],
++    aabb,
++    radius,
++    distance,
++    fov: safeFov,
++    aspectRatio: safeAspect,
++    projection: 'perspective',
++  };
+ };
+ 
+ /**
+- * Produces a true orthographic top-down room-editing pose. Unlike the general
+- * floor-plan view, this keeps the room selected and retains the room workspace.
++ * A top-plan camera fitted to the room footprint. It deliberately ignores wall
++ * height when calculating orthographic scale; the slab ownership filter keeps
++ * whole-floor plates from being mistaken for this room's floor surface.
+  */
+-export const getRoomTopCameraPose = (room, { padding = 1.18, aspectRatio = 1.35 } = {}) => {
++export const getRoomTopCameraPose = (room, { padding = 1.24, aspectRatio = 1.1, bounds = null } = {}) => {
+   const outer = normalizeRing(room?.boundary?.outer);
+   if (outer.length < 3) return null;
+-  const xs = outer.map((point) => point.x);
+-  const zs = outer.map((point) => point.z);
+-  const minX = Math.min(...xs), maxX = Math.max(...xs);
+-  const minZ = Math.min(...zs), maxZ = Math.max(...zs);
++  const aabb = getRoomCameraBounds(room, bounds);
++  if (!aabb) return null;
++  const [minX, minY, minZ, maxX, , maxZ] = aabb;
+   const spanX = Math.max(maxX - minX, 0.5);
+   const spanZ = Math.max(maxZ - minZ, 0.5);
+-  const floorY = finite(room?.floorY, 0);
+-  const ceilingY = finite(room?.recommendedCeilingY, floorY + 2.8);
+-  const interior = findRoomInteriorPoint(room, 48, { avoidFurniture: false });
++  const interior = findRoomInteriorPoint(room, 56, { avoidFurniture: false });
+   const centerX = interior?.x ?? (minX + maxX) / 2;
+   const centerZ = interior?.z ?? (minZ + maxZ) / 2;
+-  const safeAspect = Math.max(0.35, Math.min(3.5, finite(aspectRatio, 1.35)));
+-  const orthoScale = Math.max(spanZ, spanX / safeAspect, 1) * Math.max(1.02, finite(padding, 1.18));
++  const safeAspect = Math.max(0.32, Math.min(3.5, finite(aspectRatio, 1.1)));
++  const orthoScale = Math.max(spanZ, spanX / safeAspect, 1) * Math.max(1.12, finite(padding, 1.24));
++  const floorY = minY;
++  const ceilingY = aabb[4];
+   const lift = Math.max(ceilingY - floorY, 2.4) + Math.max(spanX, spanZ) * 0.85 + 2;
+   const look = [centerX, floorY + 0.025, centerZ];
+   return {
+@@ -222,7 +289,7 @@
+     projection: 'ortho',
+     orthoScale,
+     radius: Math.max(spanX, spanZ, ceilingY - floorY) / 2,
+-    aabb: [minX, floorY, minZ, maxX, ceilingY, maxZ],
++    aabb,
+   };
+ };
+ 
+--- a/src/engine/useBIMEngine.js
++++ b/src/engine/useBIMEngine.js
+@@ -3187,6 +3187,8 @@
+       clearSelection,
+       setPlacementMode,
+       camera: {
++        setViewportInsets: (insets) => cameraManagerRef.current?.setViewportInsets(insets) || false,
++        refitActiveRoom: (options = {}) => cameraManagerRef.current?.refitActiveRoom(options) || false,
+         fitScene: () => cameraManagerRef.current?.fitScene(),
+         overview: (duration) => { setNavMode('orbit'); return cameraManagerRef.current?.overview(duration); },
+         focusSelected: () => {

@@ -1,0 +1,431 @@
+--- a/src/BIMViewer.jsx
++++ b/src/BIMViewer.jsx
+@@ -15,7 +15,7 @@
+ import { MeasurementPanel } from './components/MeasurementPanel';
+ import { StretchTooltipOverlay } from './components/StretchTooltipOverlay';
+ import { TransformModeTooltip } from './components/TransformModeTooltip';
+-import { MousePointerClick, X, Ruler, Hexagon, Loader2, RotateCcw, PanelLeftOpen, PanelRightOpen, Lightbulb } from 'lucide-react';
++import { MousePointerClick, X, Ruler, Hexagon, Loader2, RotateCcw, PanelLeftOpen, PanelRightOpen, Lightbulb, Unlock, Orbit } from 'lucide-react';
+ import { ViewportToolbar } from './components/ViewportToolbar';
+ import { TransformModesHelp } from './components/TransformModesHelp';
+ import { useMaterialLibrary } from './hooks/useMaterialLibrary';
+@@ -890,19 +890,20 @@
+         lockBoundary: true,
+       });
+       setIsRoomFocusEditing(false);
+-      setRoomCameraMode(entered ? 'locked' : 'free');
++      setRoomCameraMode(entered ? 'locked' : 'focus');
+       if (!entered) {
+         const focused = engineActions.camera.focusRoomForEditing?.(room, { duration: 0.75 });
+         setIsRoomFocusEditing(Boolean(focused));
++        setRoomCameraMode(focused ? 'focus' : 'free');
+       }
+       setCameraProjection('perspective');
+       return;
+     }
+ 
+-    // Non-map room selection keeps the stable room-orbit editing mode.
++    // Room Focus is intentionally constrained; Free Camera is a separate mode.
+     const focused = engineActions.camera.focusRoomForEditing?.(room, { duration: 0.95 });
+     setIsRoomFocusEditing(Boolean(focused));
+-    setRoomCameraMode('free');
++    setRoomCameraMode(focused ? 'focus' : 'free');
+     if (!focused) engineActions.camera.focusRoom?.(room, 'perspective', 0.65);
+     setCameraProjection('perspective');
+   }, [engineActions]);
+@@ -911,14 +912,14 @@
+     const room = activeRoomContext || engineState.selectedRoom;
+     if (mode === 'locked') {
+       if (!room) return false;
+-      // Re-lock in place when the user is already in first-person mode. When
+-      // coming from orbit/overview, fly into the room first and install the
+-      // clamp after the camera flight completes.
++      // Re-lock in place when already walking. Otherwise enter the room and
++      // install the boundary only after the camera flight has completed.
+       if (engineState.navMode === 'firstPerson') {
+-        setRoomVisibilityMode('room-only');
+         const lockedInPlace = engineActions.camera.setRoomBoundaryLock?.(true, room) === true;
+         if (lockedInPlace) {
++          setRoomVisibilityMode('room-only');
+           setRoomCameraMode('locked');
++          setIsRoomFocusEditing(false);
+           return true;
+         }
+       }
+@@ -926,21 +927,31 @@
+       return true;
+     }
+ 
+-    // Focus view is the room-editing orbit: the look target remains inside the
+-    // selected polygon and camera distance stays at a room-sized scale. Context
+-    // visibility is controlled separately by Room / Ghost / Building buttons.
+     if (!room) return false;
+-    engineActions.camera.setRoomBoundaryLock?.(false);
+     engineActions.selectRoom?.(room);
+     activeRoomContextRef.current = room;
+     setActiveRoomContext(room);
+-    setRoomCameraMode('free');
+-    setRoomVisibilityMode('room-only');
+-    const focused = engineActions.camera.focusRoomForEditing?.(room, { duration: 0.75 });
+-    setIsRoomFocusEditing(Boolean(focused));
+     setCameraProjection('perspective');
+-    return Boolean(focused);
+-  }, [activeRoomContext, engineState.selectedRoom, engineActions, selectRoomInEditor]);
++
++    if (mode === 'free') {
++      // Preserve the current camera pose and room workspace; only remove the
++      // two camera clamps and restore normal xeokit orbit controls.
++      const released = engineActions.camera.setFreeOrbit?.() === true;
++      setIsRoomFocusEditing(false);
++      setRoomCameraMode('free');
++      return released;
++    }
++
++    if (mode === 'focus') {
++      const focused = engineActions.camera.focusRoomForEditing?.(room, { duration: 0.75 });
++      setIsRoomFocusEditing(Boolean(focused));
++      setRoomCameraMode(focused ? 'focus' : 'free');
++      if (!focused) engineActions.camera.focusRoom?.(room, 'perspective', 0.6);
++      return Boolean(focused);
++    }
++
++    return false;
++  }, [activeRoomContext, engineState.selectedRoom, engineState.navMode, engineActions, selectRoomInEditor]);
+ 
+   useEffect(() => {
+     // Room selection from the viewport is handled inside useBIMEngine. Keep a
+@@ -954,13 +965,14 @@
+       // The room navigator owns the requested mode. In particular, selecting
+       // a room for Walk must not be re-labelled as orbit editing by this effect.
+       if (!wasSelectedFromRoomNavigator) {
+-        setRoomCameraMode('free');
+         setRoomVisibilityMode('room-only');
+         if (engineState.navMode === 'firstPerson') {
+           setIsRoomFocusEditing(false);
++          setRoomCameraMode('locked');
+         } else {
+           const focused = roomCameraActionsRef.current.focusRoomForEditing?.(engineState.selectedRoom, { duration: 0.85 });
+           setIsRoomFocusEditing(Boolean(focused));
++          setRoomCameraMode(focused ? 'focus' : 'free');
+         }
+       }
+     }
+@@ -1035,7 +1047,7 @@
+     engineActions.selectRoom?.(activeRoomContext);
+     const focused = engineActions.camera.focusRoomForEditing?.(activeRoomContext, { duration: 0.75, eyeHeight: 1.55 });
+     setIsRoomFocusEditing(Boolean(focused));
+-    setRoomCameraMode('free');
++    setRoomCameraMode(focused ? 'focus' : 'free');
+     if (!focused) engineActions.camera.focusRoom?.(activeRoomContext, 'perspective', 0.6);
+     setCameraProjection('perspective');
+     setIsRightPanelOpen(true);
+@@ -2265,7 +2277,7 @@
+               }
+             } else if (next === 'orbit') {
+               if (engineState.navMode === 'firstPerson') {
+-                if (activeRoomContext) returnToRoomOverview();
++                if (activeRoomContext || engineState.selectedRoom) changeRoomCameraMode('free');
+                 else exitRoomCamera();
+               } else if (engineState.navMode === 'planView') {
+                 engineActions.camera.overview(0.65);
+@@ -2475,31 +2487,60 @@
+         )}
+         {activeRoomContext && isRoomFocusEditing && engineState.navMode !== 'firstPerson' && !showSketchEditor && (
+           <div className="absolute top-[76px] left-1/2 z-30 -translate-x-1/2 pointer-events-none">
+-            <div className={`rounded-xl border px-3 py-2 shadow-xl backdrop-blur-xl ${isDarkMode ? 'border-orange-400/25 bg-slate-950/88 text-slate-100' : 'border-orange-200 bg-white/95 text-slate-800'}`}>
++            <div className={`pointer-events-auto rounded-xl border px-3 py-2 shadow-xl backdrop-blur-xl ${isDarkMode ? 'border-orange-400/25 bg-slate-950/92 text-slate-100' : 'border-orange-200 bg-white/96 text-slate-800'}`}>
+               <div className="flex items-center justify-center gap-2 text-[10px] font-extrabold tracking-wide">
+                 <span className="h-1.5 w-1.5 rounded-full bg-orange-400" />
+                 ROOM FOCUS · {activeRoomLabel || 'SELECTED ROOM'}
+-                <span className="rounded px-1.5 py-0.5 text-[8px] font-bold bg-orange-500/15 text-orange-500">ORBIT EDIT</span>
++                <span className="rounded px-1.5 py-0.5 text-[8px] font-bold bg-orange-500/15 text-orange-500">ROOM-SCOPED ORBIT</span>
+               </div>
+               <p className={`mt-1 text-center text-[9px] ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+-                Orbit to inspect · Pan stays within the room · Scroll to zoom · Walk to enter at eye level
++                Orbit to inspect · Pan and zoom stay room-scoped · Walk to enter at eye level
+               </p>
++              <div className="mt-2 flex justify-center">
++                <button type="button" onClick={() => changeRoomCameraMode('free')} className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/10 px-3 py-1.5 text-[9px] font-bold text-emerald-500 transition hover:bg-emerald-500/20" title="Remove room camera limits without closing this room workspace">
++                  <Unlock className="h-3 w-3" /> Free camera
++                </button>
++              </div>
+             </div>
+           </div>
+         )}
+-        {activeRoomContext && engineState.navMode === 'firstPerson' && (
++        {activeRoomContext && engineState.navMode === 'firstPerson' && !showSketchEditor && (
+           <div className="absolute top-[76px] left-1/2 z-30 -translate-x-1/2 pointer-events-none">
+-            <div className={`rounded-xl border px-3 py-2 shadow-xl backdrop-blur-xl ${isDarkMode ? 'border-cyan-500/25 bg-slate-950/85 text-slate-100' : 'border-sky-200 bg-white/95 text-slate-800'}`}>
++            <div className={`pointer-events-auto rounded-xl border px-3 py-2 shadow-xl backdrop-blur-xl ${isDarkMode ? 'border-cyan-500/25 bg-slate-950/92 text-slate-100' : 'border-sky-200 bg-white/96 text-slate-800'}`}>
+               <div className="flex items-center justify-center gap-2 text-[10px] font-extrabold tracking-wide">
+                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+-                ROOM EDIT MODE · {activeRoomLabel || 'SELECTED ROOM'}
++                ROOM WALK · {activeRoomLabel || 'SELECTED ROOM'}
+                 <span className={`rounded px-1.5 py-0.5 text-[8px] ${roomCameraMode === 'locked' ? 'bg-emerald-500/15 text-emerald-500' : 'bg-slate-500/15 text-slate-500'}`}>
+-                  {roomCameraMode === 'locked' ? 'ROOM LOCK' : 'FREE VIEW'}
++                  {roomCameraMode === 'locked' ? 'BOUNDARY LOCKED' : 'UNRESTRICTED WALK'}
+                 </span>
+               </div>
+               <p className={`mt-1 text-center text-[9px] ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
+-                Drag to look · W A S D to move · Scroll to walk · Select objects to edit
++                Drag to look · W A S D to move · Select objects to edit
+               </p>
++              <div className="mt-2 flex justify-center">
++                <button type="button" onClick={() => changeRoomCameraMode('free')} className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-400/35 bg-emerald-500/10 px-3 py-1.5 text-[9px] font-bold text-emerald-500 transition hover:bg-emerald-500/20" title="Unlock the room boundary and return to unrestricted orbit camera">
++                  <Unlock className="h-3 w-3" /> Unlock camera · Free orbit
++                </button>
++              </div>
++            </div>
++          </div>
++        )}
++        {activeRoomContext && engineState.navMode === 'orbit' && !isRoomFocusEditing && !showSketchEditor && (
++          <div className="absolute top-[76px] left-1/2 z-30 -translate-x-1/2 pointer-events-none">
++            <div className={`pointer-events-auto rounded-xl border px-3 py-2 shadow-xl backdrop-blur-xl ${isDarkMode ? 'border-emerald-500/25 bg-slate-950/92 text-slate-100' : 'border-emerald-200 bg-white/96 text-slate-800'}`}>
++              <div className="flex items-center justify-center gap-2 text-[10px] font-extrabold tracking-wide">
++                <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
++                FREE CAMERA · {activeRoomLabel || 'SELECTED ROOM'}
++                <span className="rounded px-1.5 py-0.5 text-[8px] font-bold bg-emerald-500/15 text-emerald-500">UNRESTRICTED ORBIT</span>
++              </div>
++              <p className={`mt-1 text-center text-[9px] ${isDarkMode ? 'text-slate-400' : 'text-slate-500'}`}>
++                Orbit, pan and zoom freely · Room workspace and selection stay active
++              </p>
++              <div className="mt-2 flex justify-center">
++                <button type="button" onClick={() => changeRoomCameraMode('focus')} className="inline-flex items-center gap-1.5 rounded-lg border border-orange-400/35 bg-orange-500/10 px-3 py-1.5 text-[9px] font-bold text-orange-500 transition hover:bg-orange-500/20" title="Return to room-scoped editing camera">
++                  <Orbit className="h-3 w-3" /> Room focus
++                </button>
++              </div>
+             </div>
+           </div>
+         )}
+
+--- a/src/components/RoomMapNavigator.jsx
++++ b/src/components/RoomMapNavigator.jsx
+@@ -1,5 +1,5 @@
+ import { useEffect, useMemo, useState } from 'react';
+-import { AlertTriangle, Loader2, LockKeyhole, MapPinned, MousePointerClick, Orbit, RefreshCw, Scan, Search } from 'lucide-react';
++import { AlertTriangle, Footprints, Loader2, MapPinned, MousePointerClick, Orbit, RefreshCw, Scan, Search, Unlock } from 'lucide-react';
+ import { API_BASE_URL } from '../engine/utils/constants';
+ import { loadCanonicalIfcFloorPlanPreview } from '../utils/ifcFloorPlanPreview';
+ import { buildIfcFloorMapModel, getIfcPlanForLevel, projectIfcFloorMapPoint } from '../utils/ifcSketchPlan.mjs';
+@@ -349,8 +349,10 @@
+             <p className={`text-[8px] ${muted}`}>
+               {activeRoom
+                 ? (roomCameraMode === 'locked'
+-                  ? `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Walk mode · drag to look · WASD to move · scroll to walk`
+-                  : `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Room focus · orbit and pan stay room-scoped`)
++                  ? `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Walk · camera stays inside the room boundary`
++                  : roomCameraMode === 'focus'
++                    ? `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Room focus · orbit target and zoom stay room-scoped`
++                    : `${Number(activeRoom.areaM2 || 0).toFixed(2)} m² · Free camera · orbit, pan and zoom are unrestricted`)
+                 : (visibleRooms.length ? 'Choose any imported IFC room or 2D region to edit it' : 'No rooms detected on this floor')}
+             </p>
+           </div>
+@@ -358,9 +360,10 @@
+             <button type="button" onClick={() => activeRoom && onPlanRoom(activeRoom)} disabled={!activeRoom} className={`inline-flex shrink-0 items-center gap-1 rounded-md border px-2 py-1.5 text-[9px] font-semibold disabled:opacity-40 ${isDarkMode ? 'border-slate-700 text-slate-300 hover:border-[#ff914d]' : 'border-slate-200 text-slate-600 hover:border-orange-300'}`} title="Switch to 2D plan view"><Scan className="h-3.5 w-3.5" /><span>2D</span></button>
+           )}
+         </div>
+-        <div className={`grid grid-cols-2 gap-1 rounded-lg p-1 ${isDarkMode ? 'bg-slate-950/70' : 'bg-slate-100'}`}>
+-          <button type="button" onClick={() => onRoomCameraModeChange?.('locked')} disabled={!activeRoom} className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[9px] font-bold disabled:opacity-40 ${roomCameraMode === 'locked' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Enter first-person Walk mode and keep camera movement inside the selected room"><LockKeyhole className="h-3.5 w-3.5" /> Walk · locked</button>
+-          <button type="button" onClick={() => onRoomCameraModeChange?.('free')} className={`inline-flex items-center justify-center gap-1 rounded-md px-2 py-1.5 text-[9px] font-bold ${roomCameraMode === 'free' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Orbit around the selected room. The focus point stays within its boundary; choose Ghost or Building for more context"><Orbit className="h-3.5 w-3.5" /> Focus view</button>
++        <div className={`grid grid-cols-3 gap-1 rounded-lg p-1 ${isDarkMode ? 'bg-slate-950/70' : 'bg-slate-100'}`}>
++          <button type="button" onClick={() => onRoomCameraModeChange?.('focus')} disabled={!activeRoom} aria-pressed={roomCameraMode === 'focus'} className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1.5 text-[9px] font-bold disabled:opacity-40 ${roomCameraMode === 'focus' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Room-scoped orbit camera. Pan target and zoom range stay within a comfortable room scale"><Orbit className="h-3.5 w-3.5" /> Focus</button>
++          <button type="button" onClick={() => onRoomCameraModeChange?.('free')} disabled={!activeRoom} aria-pressed={roomCameraMode === 'free'} className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1.5 text-[9px] font-bold disabled:opacity-40 ${roomCameraMode === 'free' ? 'bg-emerald-600 text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Unlock room camera constraints. Orbit, pan and zoom freely without leaving the room workspace"><Unlock className="h-3.5 w-3.5" /> Free</button>
++          <button type="button" onClick={() => onRoomCameraModeChange?.('locked')} disabled={!activeRoom} aria-pressed={roomCameraMode === 'locked'} className={`inline-flex items-center justify-center gap-1 rounded-md px-1.5 py-1.5 text-[9px] font-bold disabled:opacity-40 ${roomCameraMode === 'locked' ? 'bg-[#ff914d] text-white' : isDarkMode ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white'}`} title="Enter first-person Walk mode with movement constrained to the selected room"><Footprints className="h-3.5 w-3.5" /> Walk</button>
+         </div>
+       </div>
+     </section>
+
+--- a/src/components/RoomPropertiesPanel.jsx
++++ b/src/components/RoomPropertiesPanel.jsx
+@@ -4,6 +4,7 @@
+   Footprints,
+   Grid2X2,
+   Focus,
++  Unlock,
+   PencilLine,
+   Ruler,
+   Layers3,
+@@ -66,6 +67,9 @@
+   onUpdateRoom,
+   onFocusRoom,
+   onWalkRoom,
++  onFreeCamera,
++  roomCameraMode = 'focus',
++  roomNavMode = 'orbit',
+   isRoomFocusEditing = false,
+   isRoomWalking = false,
+   roomVisibilityMode = 'room-only',
+@@ -149,7 +153,7 @@
+           <div className="min-w-0 flex-1">
+             <div className="flex items-center gap-1.5">
+               <p className="text-[9px] font-bold uppercase tracking-[0.14em] text-[#e97831]">Room workspace</p>
+-              {isRoomFocusEditing && <span className="rounded-full bg-emerald-500/10 px-1.5 py-0.5 text-[8px] font-bold text-emerald-500">Editing</span>}
++              <span className={`rounded-full px-1.5 py-0.5 text-[8px] font-bold ${roomNavMode === 'planView' ? 'bg-indigo-500/10 text-indigo-500' : roomCameraMode === 'free' ? 'bg-emerald-500/10 text-emerald-500' : roomCameraMode === 'locked' ? 'bg-sky-500/10 text-sky-500' : 'bg-orange-500/10 text-orange-500'}`}>{roomNavMode === 'planView' ? 'Floor plan' : roomCameraMode === 'free' ? 'Free camera' : roomCameraMode === 'locked' ? 'Walk mode' : 'Editing'}</span>
+             </div>
+             <h3 className="mt-0.5 truncate text-[15px] font-bold text-slate-900 dark:text-white">{roomLabel}</h3>
+             <div className={`mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px] ${muted}`}>
+@@ -161,14 +165,17 @@
+           </div>
+         </div>
+ 
+-        <div className="mb-2.5 grid grid-cols-3 gap-1.5">
+-          <button type="button" onClick={onFocusRoom} aria-pressed={isRoomFocusEditing} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-[10px] font-bold transition ${isRoomFocusEditing ? 'bg-[#ff914d] text-white shadow-sm' : `border ${control} hover:border-[#ff914d]/60`}`}>
+-            <Focus className="h-3.5 w-3.5" /> Edit room
+-          </button>
+-          <button type="button" onClick={onWalkRoom} aria-pressed={isRoomWalking} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-[10px] font-bold transition ${isRoomWalking ? 'border-[#ff914d] bg-[#ff914d] text-white' : `${control} hover:border-[#ff914d]/60`}`}>
++        <div className="mb-2.5 grid grid-cols-2 gap-1.5">
++          <button type="button" onClick={onFocusRoom} aria-pressed={isRoomFocusEditing} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-[10px] font-bold transition ${isRoomFocusEditing ? 'bg-[#ff914d] text-white shadow-sm' : `border ${control} hover:border-[#ff914d]/60`}`} title="Frame the selected room and keep orbit/pan room-scoped">
++            <Focus className="h-3.5 w-3.5" /> Room focus
++          </button>
++          <button type="button" onClick={onFreeCamera} aria-pressed={roomCameraMode === 'free' && roomNavMode !== 'planView'} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-[10px] font-bold transition ${roomCameraMode === 'free' ? 'border-emerald-500 bg-emerald-600 text-white shadow-sm' : `${control} hover:border-emerald-500/60`}`} title="Unlock camera constraints and freely orbit, pan and zoom without closing this room workspace">
++            <Unlock className="h-3.5 w-3.5" /> Free camera
++          </button>
++          <button type="button" onClick={onWalkRoom} aria-pressed={isRoomWalking} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-[10px] font-bold transition ${isRoomWalking ? 'border-[#ff914d] bg-[#ff914d] text-white' : `${control} hover:border-[#ff914d]/60`}`} title="Enter the room at eye level with boundary-aware movement">
+             <Footprints className="h-3.5 w-3.5" /> Walk
+           </button>
+-          <button type="button" onClick={onPlanRoom} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-[10px] font-bold transition ${control} hover:border-[#ff914d]/60`}>
++          <button type="button" onClick={onPlanRoom} className={`flex min-h-9 items-center justify-center gap-1.5 rounded-lg border px-2 py-2 text-[10px] font-bold transition ${control} hover:border-[#ff914d]/60`} title="Open the selected room in floor plan view">
+             <Grid2X2 className="h-3.5 w-3.5" /> Floor plan
+           </button>
+         </div>
+
+--- a/src/components/RightPanel.jsx
++++ b/src/components/RightPanel.jsx
+@@ -378,6 +378,9 @@
+                   onUpdateRoom={onUpdateRoom}
+                   onFocusRoom={onFocusRoom}
+                   onWalkRoom={onWalkRoom}
++                  onFreeCamera={() => onRoomCameraModeChange?.('free')}
++                  roomCameraMode={roomCameraMode}
++                  roomNavMode={roomNavMode}
+                   isRoomFocusEditing={isRoomFocusEditing}
+                   isRoomWalking={isRoomWalking}
+                   roomVisibilityMode={roomVisibilityMode}
+@@ -907,13 +910,13 @@
+             <section>
+                 <h4 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-3 flex items-center gap-2"><Footprints className="w-3.5 h-3.5"/> Camera Navigation</h4>
+                 <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800/50">
+-                    <button onClick={() => { engineActions.setNavMode('orbit'); engineActions.camera.setProjection('perspective'); }} className={`flex items-center justify-center gap-1.5 rounded-md py-2 text-[10px] font-bold transition-all cursor-pointer ${engineState.navMode === 'orbit' ? 'bg-white text-indigo-600 shadow dark:bg-slate-700 dark:text-white' : 'text-slate-500'}`}>
+-                        <Orbit className="h-3.5 w-3.5"/> Orbit
++                    <button onClick={() => { if (roomContext) onRoomCameraModeChange?.('free'); else engineActions.camera.setFreeOrbit?.(); engineActions.camera.setProjection('perspective'); }} className={`flex items-center justify-center gap-1.5 rounded-md py-2 text-[10px] font-bold transition-all cursor-pointer ${(roomContext ? roomNavMode === 'orbit' && roomCameraMode === 'free' : engineState.navMode === 'orbit') ? 'bg-white text-indigo-600 shadow dark:bg-slate-700 dark:text-white' : 'text-slate-500'}`} title="Release room camera constraints and enable unrestricted orbit">
++                        <Orbit className="h-3.5 w-3.5"/> Free orbit
+                     </button>
+                     <button onClick={onPlanCamera} className={`flex items-center justify-center gap-1.5 rounded-md py-2 text-[10px] font-bold transition-all cursor-pointer ${engineState.navMode === 'planView' ? 'bg-white text-indigo-600 shadow dark:bg-slate-700 dark:text-white' : 'text-slate-500'}`}>
+                         <Grid2X2 className="h-3.5 w-3.5"/> Plan
+                     </button>
+-                    <button onClick={() => engineActions.setNavMode('firstPerson')} className={`flex items-center justify-center gap-1.5 rounded-md py-2 text-[10px] font-bold transition-all cursor-pointer ${engineState.navMode === 'firstPerson' ? 'bg-white text-cyan-600 shadow dark:bg-slate-700 dark:text-cyan-400' : 'text-slate-500'}`}>
++                    <button onClick={() => { if (roomContext) onWalkRoom?.(); else engineActions.setNavMode('firstPerson'); }} className={`flex items-center justify-center gap-1.5 rounded-md py-2 text-[10px] font-bold transition-all cursor-pointer ${engineState.navMode === 'firstPerson' ? 'bg-white text-cyan-600 shadow dark:bg-slate-700 dark:text-cyan-400' : 'text-slate-500'}`}>
+                         <Footprints className="h-3.5 w-3.5"/> Walk
+                     </button>
+                 </div>
+
+--- a/src/components/ViewportToolbar.jsx
++++ b/src/components/ViewportToolbar.jsx
+@@ -359,11 +359,11 @@
+           <button
+             className={item(navMode === 'firstPerson')}
+             onClick={() => onNavMode?.(navMode === 'firstPerson' ? 'orbit' : (navMode === 'planView' ? 'orbit' : 'firstPerson'))}
+-            title={navMode === 'firstPerson' ? 'Return to the room overview camera' : 'Enter the selected room at eye level and edit from inside'}
+-            aria-label={navMode === 'firstPerson' ? 'Return to room overview' : 'Enter room editing view'}
++            title={navMode === 'firstPerson' ? 'Unlock the room camera and switch to unrestricted Free Camera' : 'Enter the selected room at eye level'}
++            aria-label={navMode === 'firstPerson' ? 'Unlock camera and switch to free orbit' : 'Enter room Walk mode'}
+           >
+             {navMode === 'firstPerson' ? <Orbit className="h-4.5 w-4.5" /> : navMode === 'planView' ? <Orbit className="h-4.5 w-4.5" /> : <Footprints className="h-4.5 w-4.5" />}
+-            <span className="hidden xl:inline text-[11px] font-semibold">{navMode === 'firstPerson' ? 'Room edit' : navMode === 'planView' ? '3D view' : 'Walk'}</span>
++            <span className="hidden xl:inline text-[11px] font-semibold">{navMode === 'firstPerson' ? 'Free camera' : navMode === 'planView' ? '3D view' : 'Walk'}</span>
+           </button>
+ 
+           <div ref={cameraRef} className="relative flex items-center">
+
+--- a/src/engine/CameraManager.js
++++ b/src/engine/CameraManager.js
+@@ -82,6 +82,19 @@
+     this.control.active = true;
+     this.control.followPointer = true;
+     this.control.smartPivot = true;
++  }
++
++  /**
++   * Explicitly release every room-specific camera constraint while preserving
++   * the current eye/look pose. This is different from Room Focus: the user can
++   * orbit, pan and zoom outside the room without closing its editing workspace.
++   */
++  setFreeOrbit() {
++    this.setRoomFocusEditing(false);
++    this.setRoomBoundaryLock(false);
++    this.configureRoomNavigation(false);
++    this.setOrbit();
++    return Boolean(this.control);
+   }
+ 
+   setPlanView() {
+
+--- a/src/engine/CameraManager.roomFocus.test.mjs
++++ b/src/engine/CameraManager.roomFocus.test.mjs
+@@ -139,6 +139,40 @@
+   assert.equal(cameraControl.smartPivot, true);
+ });
+ 
++test('Free Camera releases both room focus and walk boundary locks without moving the camera', () => {
++  const { viewer, flights, camera, cameraControl } = makeViewer();
++  const manager = new CameraManager(viewer);
++
++  manager.focusRoomForEditing(room);
++  flights.at(-1).onComplete();
++  assert.equal(camera.listenerCount, 1, 'Room Focus should install its orbit-pivot clamp');
++  const focusEye = [...camera.eye];
++  const focusLook = [...camera.look];
++
++  assert.equal(manager.setFreeOrbit(), true);
++  assert.equal(manager.isRoomFocusEditing(), false);
++  assert.equal(manager.isRoomBoundaryLocked(), false);
++  assert.equal(camera.listenerCount, 0);
++  assert.equal(cameraControl.navMode, 'orbit');
++  assert.equal(cameraControl.followPointer, true);
++  assert.equal(cameraControl.smartPivot, true);
++  assert.deepEqual(camera.eye, focusEye);
++  assert.deepEqual(camera.look, focusLook);
++
++  manager.enterRoom(room, { lockBoundary: true });
++  flights.at(-1).onComplete();
++  assert.equal(manager.isRoomBoundaryLocked(), true);
++  const walkEye = [...camera.eye];
++  const walkLook = [...camera.look];
++
++  assert.equal(manager.setFreeOrbit(), true);
++  assert.equal(manager.isRoomBoundaryLocked(), false);
++  assert.equal(camera.listenerCount, 0);
++  assert.equal(cameraControl.navMode, 'orbit');
++  assert.deepEqual(camera.eye, walkEye);
++  assert.deepEqual(camera.look, walkLook);
++});
++
+ test('camera presets orbit the selected object without losing the room-edit focus target', () => {
+   const { viewer, flights, cameraControl } = makeViewer();
+   const manager = new CameraManager(viewer);
+
+--- a/src/engine/useBIMEngine.js
++++ b/src/engine/useBIMEngine.js
+@@ -1882,7 +1882,7 @@
+           transformModeRef.current = 'select';
+           setTransformMode('select');
+           setNavMode('firstPerson');
+-          cameraManagerRef.current?.enterRoom(room, { duration: 1.05 });
++          cameraManagerRef.current?.enterRoom(room, { duration: 1.05, lockBoundary: true });
+         }
+         return;
+       }
+@@ -3193,6 +3193,12 @@
+           setNavMode('orbit');
+           return cameraManagerRef.current?.focusRoomForEditing(room, options) || false;
+         },
++        // Free Camera clears both the first-person room boundary and the
++        // room-focus orbit clamp without changing the current camera pose.
++        setFreeOrbit: () => {
++          setNavMode('orbit');
++          return cameraManagerRef.current?.setFreeOrbit?.() || false;
++        },
+         updateRoomFocusRoom: (room) => cameraManagerRef.current?.updateRoomFocusRoom(room) || false,
+         enterRoom: (room, options = {}) => {
+           if (!room?.id) return false;
+

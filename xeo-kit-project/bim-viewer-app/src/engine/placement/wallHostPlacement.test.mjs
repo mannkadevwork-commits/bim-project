@@ -3,10 +3,13 @@ import assert from 'node:assert/strict';
 import {
   classifyWallHost,
   createWallHostPlacement,
+  forwardYawDegrees,
+  offsetWallHostPlacement,
   isVerticalWallNormal,
   readAabb,
   resolveWallPlacementIntent,
   sanitizeWallHostRecord,
+  validateWallMountedFootprint,
 } from './wallHostPlacement.mjs';
 
 test('accepts only approximately vertical wall normals', () => {
@@ -122,4 +125,98 @@ test('does not hijack ceiling fixtures or the legacy door workflow', () => {
   assert.equal(resolveWallPlacementIntent({ name: 'Recessed Downlight', placementSurface: 'surface' }), null);
   assert.equal(resolveWallPlacementIntent({ name: 'Modern Wooden Door', type: 'door' }), null);
   assert.equal(resolveWallPlacementIntent({ name: 'Existing IFC Door', type: 'IfcDoor' }), null);
+});
+
+
+test('classifies painting and canvas assets from category path as centre-pivot wall art', () => {
+  const intent = resolveWallPlacementIntent({
+    id: 42,
+    name: 'Abstract Canvas 01',
+    file_type: 'glb',
+    categoryPath: ['Decor', 'Wall Art', 'Canvas Prints'],
+  });
+  assert.equal(intent.placementSurface, 'wall');
+  assert.equal(intent.wallPlacementKind, 'surface');
+  assert.equal(intent.isWallArt, true);
+  assert.equal(intent.assetCategory, 'wall-art');
+  assert.equal(intent.pivotMode, 'center');
+  assert.equal(intent.wallMountForwardAxis, '+Z');
+});
+
+test('legacy wall-art records with the old implicit -Z default now face +Z into the room', () => {
+  const intent = resolveWallPlacementIntent({
+    name: 'Stormy Sea Oil Painting',
+    file_type: 'glb',
+    categoryPath: ['Decor', 'Wall Art'],
+    attributes: { isWallArt: true, wallMountForwardAxis: '-Z' },
+  });
+  assert.equal(intent.isWallArt, true);
+  assert.equal(intent.wallMountForwardAxis, '+Z');
+  assert.equal(intent.wallMountForwardAxisExplicit, false);
+});
+
+test('preserves legacy non-default artwork axes that predate the explicit-axis flag', () => {
+  const intent = resolveWallPlacementIntent({
+    name: 'Gallery Print Sideways Export',
+    attributes: { isWallArt: true, wallMountForwardAxis: '+X' },
+  });
+  assert.equal(intent.wallMountForwardAxis, '+X');
+  assert.equal(intent.wallMountForwardAxisExplicit, true);
+});
+
+test('respects an explicitly selected -Z front axis for unusual painting exports', () => {
+  const intent = resolveWallPlacementIntent({
+    name: 'Custom Gallery Print',
+    attributes: {
+      isWallArt: true,
+      wallMountForwardAxis: '-Z',
+      wallMountForwardAxisExplicit: true,
+    },
+  });
+  assert.equal(intent.wallMountForwardAxis, '-Z');
+  assert.equal(intent.wallMountForwardAxisExplicit, true);
+});
+
+test('reads explicit wall-art mounting metadata from catalog attributes', () => {
+  const intent = resolveWallPlacementIntent({
+    name: 'Gallery Print 04',
+    attributes: JSON.stringify({
+      placementSurface: 'wall', isWallArt: true, wallMountForwardAxis: '+X', wallMountForwardAxisExplicit: true,
+      wallMountWidth: 0.8, wallMountHeight: 0.6, wallMountDepth: 0.04,
+    }),
+  });
+  assert.equal(intent.isWallArt, true);
+  assert.equal(intent.wallMountForwardAxis, '+X');
+  assert.equal(intent.wallMountWidth, 0.8);
+  assert.equal(intent.wallMountHeight, 0.6);
+  assert.equal(intent.wallMountDepth, 0.04);
+});
+
+test('maps all four GLB local forward axes to the picked wall normal', () => {
+  assert.equal(forwardYawDegrees([1, 0, 0], '-Z'), -90);
+  assert.equal(forwardYawDegrees([1, 0, 0], '+Z'), 90);
+  assert.ok(Math.abs(forwardYawDegrees([1, 0, 0], '+X')) < 1e-8);
+  assert.equal(forwardYawDegrees([1, 0, 0], '-X'), 180);
+});
+
+test('wall art can be nudged along wall tangent and vertical axis without changing its normal', () => {
+  const placement = createWallHostPlacement({
+    position: [0, 1.4, 0], normal: [0, 0, 1], entityId: 'wall-01',
+    bounds: readAabb([-2, 0, -0.1, 2, 2.8, 0.1]), standoff: 0.02,
+  });
+  const adjusted = offsetWallHostPlacement(placement.wallHost, { offsetU: 0.2, offsetV: 0.15 });
+  assert.ok(Math.abs(adjusted.wallHost.hitPoint[0] - 0.2) < 1e-8);
+  assert.ok(Math.abs(adjusted.wallHost.hitPoint[1] - 1.55) < 1e-8);
+  assert.ok(Math.abs(adjusted.position[2] - 0.02) < 1e-8);
+  assert.deepEqual(adjusted.wallHost.normal, placement.wallHost.normal);
+});
+
+test('validates painting width and height against its host wall bounds', () => {
+  const placement = createWallHostPlacement({
+    position: [0, 1.4, 0], normal: [0, 0, 1], entityId: 'wall-01',
+    bounds: readAabb([-2, 0, -0.1, 2, 2.8, 0.1]),
+  });
+  assert.equal(validateWallMountedFootprint({ wallHost: placement.wallHost, width: 1.2, height: 0.8 }).valid, true);
+  assert.equal(validateWallMountedFootprint({ wallHost: placement.wallHost, width: 4.2, height: 0.8 }).valid, false);
+  assert.equal(validateWallMountedFootprint({ wallHost: placement.wallHost, width: 1.2, height: 3 }).valid, false);
 });

@@ -25,6 +25,9 @@ const room = {
 
 const makeViewer = () => {
   const wall = { id: 'wall-east', type: 'IfcWall', aabb: [4.8, 0, 0, 5.1, 2.8, 4], visible: true, opacity: 1, pickable: true, collidable: true };
+  const wallWest = { id: 'wall-west', type: 'IfcWall', aabb: [-0.1, 0, 0, 0.1, 2.8, 4], visible: true, opacity: 1, pickable: true, collidable: true };
+  const wallNorth = { id: 'wall-north', type: 'IfcWall', aabb: [0, 0, -0.1, 5, 2.8, 0.1], visible: true, opacity: 1, pickable: true, collidable: true };
+  const wallSouth = { id: 'wall-south', type: 'IfcWall', aabb: [0, 0, 3.9, 5, 2.8, 4.1], visible: true, opacity: 1, pickable: true, collidable: true };
   const bed = { id: 'native-bed', type: 'IfcFurnishingElement', aabb: [1.5, 0, 2, 3.5, 0.8, 3], visible: true, opacity: 1, pickable: true, collidable: true };
   const outsideWall = { id: 'wall-outside', type: 'IfcWall', aabb: [8, 0, 0, 8.2, 2.8, 4], visible: true, opacity: 1, pickable: true, collidable: true };
   // Perimeter wall is slightly outside the clear-room polygon and has no
@@ -37,9 +40,26 @@ const makeViewer = () => {
   const outsideAsset = { id: 'asset-kitchen', aabb: [8, 0, 8, 9, 1, 9], visible: true, opacity: 1, pickable: true, collidable: true, _assetMeta: { instanceId: 'asset-kitchen', assetFormat: 'glb' } };
   const bedAsset = { id: 'asset-bed', aabb: [1, 0, 1, 3, 1, 3], visible: true, opacity: 1, pickable: true, collidable: true, _assetMeta: { instanceId: 'asset-bed', assetFormat: 'glb' } };
   const mainModel = { id: 'main_structure' };
-  [wall, bed, outsideWall, perimeterWall, floor, ceiling, guide].forEach((entity) => { entity.model = mainModel; });
+  const cameraListeners = new Map();
+  const camera = {
+    eye: [7, 4, 7],
+    on(event, handler) {
+      const handlers = cameraListeners.get(event) || new Set();
+      handlers.add(handler);
+      cameraListeners.set(event, handlers);
+      return { event, handler };
+    },
+    off(subscription) {
+      if (!subscription) return;
+      cameraListeners.get(subscription.event)?.delete(subscription.handler);
+    },
+    emit(event = 'viewMatrix') {
+      cameraListeners.get(event)?.forEach((handler) => handler());
+    },
+  };
+  [wall, wallWest, wallNorth, wallSouth, bed, outsideWall, perimeterWall, floor, ceiling, guide].forEach((entity) => { entity.model = mainModel; });
   const scene = {
-    objects: Object.fromEntries([wall, bed, outsideWall, perimeterWall, floor, ceiling, guide].map((item) => [item.id, item])),
+    objects: Object.fromEntries([wall, wallWest, wallNorth, wallSouth, bed, outsideWall, perimeterWall, floor, ceiling, guide].map((item) => [item.id, item])),
     models: {
       main_structure: mainModel,
       'asset-kitchen': outsideAsset,
@@ -48,9 +68,10 @@ const makeViewer = () => {
   };
   const viewer = {
     scene,
+    camera,
     metaScene: { metaObjects: { 'guide-1': guideMeta } },
   };
-  return { viewer, wall, bed, outsideWall, perimeterWall, floor, ceiling, guide, outsideAsset, bedAsset };
+  return { viewer, camera, wall, wallWest, wallNorth, wallSouth, bed, outsideWall, perimeterWall, floor, ceiling, guide, outsideAsset, bedAsset };
 };
 
 test('room footprint excludes holes and includes its boundary', () => {
@@ -214,4 +235,66 @@ test('room-only keeps the room-selection overlay visible but only pickable in ex
   controller.apply(room, 'room-only', { assetIds: ['asset-bed'] });
   controller.apply(room, 'full-building');
   assert.equal(overlay.pickable, false, 'restoring building visibility cannot re-enable stale room picking');
+});
+
+
+test('room cutaway hides only the nearest wall sides without alpha transparency artifacts', () => {
+  const state = makeViewer();
+  const controller = new RoomVisibilityController(state.viewer);
+  controller.apply(room, 'room-cutaway', { assetIds: ['asset-bed'] });
+
+  assert.equal(state.wall.visible, false, 'camera-facing east wall is removed from the live view');
+  assert.equal(state.wallSouth.visible, false, 'adjacent south wall is removed for a corner view');
+  assert.equal(state.wallWest.visible, true, 'far-side wall remains fully visible');
+  assert.equal(state.wallNorth.visible, true, 'far-side wall remains fully visible');
+  assert.equal(state.wall.opacity, 1, 'cutaway no longer relies on translucent IFC surfaces');
+  assert.equal(state.wall.pickable, true, 'the source wall interaction flag is preserved for restoration');
+  assert.equal(state.floor.visible, true);
+  assert.equal(state.bedAsset.visible, true);
+  assert.equal(state.outsideWall.visible, false);
+});
+
+test('room cutaway follows the active camera side and restores hidden walls on exit', () => {
+  const state = makeViewer();
+  const controller = new RoomVisibilityController(state.viewer);
+  controller.apply(room, 'room-cutaway', { assetIds: ['asset-bed'] });
+  assert.equal(state.wall.visible, false);
+  assert.equal(state.wallSouth.visible, false);
+
+  state.camera.eye = [-5, 4, -5];
+  state.camera.emit('viewMatrix');
+  assert.equal(state.wall.visible, true, 'east wall is restored after orbiting to the opposite side');
+  assert.equal(state.wallSouth.visible, true, 'south wall is restored after orbiting away');
+  assert.equal(state.wallWest.visible, false, 'west wall becomes a cutaway side');
+  assert.equal(state.wallNorth.visible, false, 'north wall becomes the second cutaway side');
+
+  controller.apply(room, 'room-only', { assetIds: ['asset-bed'] });
+  assert.equal(state.wallWest.visible, true, 'switching to Room view restores hidden wall panels');
+  assert.equal(state.wallNorth.visible, true);
+  controller.apply(room, 'full-building');
+  assert.equal(state.wallSouth.visible, true);
+});
+
+test('top-plan camera direction does not arbitrarily remove room boundary walls', () => {
+  const state = makeViewer();
+  const controller = new RoomVisibilityController(state.viewer);
+  state.camera.eye = [2.5, 12, 2];
+  controller.apply(room, 'room-cutaway');
+  assert.equal(state.wall.visible, true);
+  assert.equal(state.wallWest.visible, true);
+  assert.equal(state.wallNorth.visible, true);
+  assert.equal(state.wallSouth.visible, true);
+});
+
+test('room-only rejects a whole-storey floor slab whose AABB merely overlaps the selected room', () => {
+  const state = makeViewer();
+  const wholeStoreySlab = {
+    id: 'whole-storey-slab', type: 'IfcSlab', aabb: [-10, -0.15, -10, 10, 0.05, 10],
+    visible: true, opacity: 1, pickable: true, collidable: true, model: state.wall.model,
+  };
+  state.viewer.scene.objects[wholeStoreySlab.id] = wholeStoreySlab;
+  const controller = new RoomVisibilityController(state.viewer);
+  controller.apply(room, 'room-only', { assetIds: ['asset-bed'] });
+  assert.equal(state.floor.visible, true, 'the room-sized floor slab remains visible');
+  assert.equal(wholeStoreySlab.visible, false, 'a whole-level slab cannot flood the room workspace');
 });

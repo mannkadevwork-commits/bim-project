@@ -128,6 +128,42 @@ const aabbTouchesRoom = (aabb, room, horizontalPadding = 0) => {
   });
 };
 
+const getRoomBoundsArea = (room) => {
+  const points = (Array.isArray(room?.boundary?.outer) ? room.boundary.outer : [])
+    .map((point) => ({ x: finite(point?.x), z: finite(point?.z) }))
+    .filter((point) => point.x != null && point.z != null);
+  if (points.length < 3) return 0;
+  return (Math.max(...points.map((point) => point.x)) - Math.min(...points.map((point) => point.x)))
+    * (Math.max(...points.map((point) => point.z)) - Math.min(...points.map((point) => point.z)));
+};
+
+/**
+ * Samples a candidate slab footprint against the room polygon. AABB-touching
+ * alone is not enough: a whole-storey slab can touch every room and flood the
+ * room-only/top-plan view with a huge grey plane.
+ */
+const estimateAABBRoomCoverage = (aabb, room, divisions = 7) => {
+  if (!aabb || aabb.length < 6) return 0;
+  const values = Array.from(aabb).slice(0, 6).map(Number);
+  if (!values.every(Number.isFinite)) return 0;
+  const [minX, , minZ, maxX, , maxZ] = values;
+  if (maxX - minX <= 1e-6 || maxZ - minZ <= 1e-6) return 0;
+  let inside = 0;
+  let total = 0;
+  const count = Math.max(3, Math.min(11, Math.round(divisions)));
+  for (let xIndex = 0; xIndex < count; xIndex += 1) {
+    for (let zIndex = 0; zIndex < count; zIndex += 1) {
+      const point = {
+        x: minX + ((xIndex + 0.5) / count) * (maxX - minX),
+        z: minZ + ((zIndex + 0.5) / count) * (maxZ - minZ),
+      };
+      total += 1;
+      if (isPointInRoomFootprint(point, room)) inside += 1;
+    }
+  }
+  return total ? inside / total : 0;
+};
+
 const helperPattern = /(?:invisible\s+)?room[-_\s]*boundary\s*guide|room[-_\s]*analysis[-_\s]*(?:guide|marker)|hci[-_\s]*room[-_\s]*(?:guide|diagnostic)/i;
 
 export const isRoomDiagnosticHelper = (entity, metaObject = null) => {
@@ -170,6 +206,10 @@ export class RoomVisibilityController {
     this.mode = 'full-building';
     this.assetIds = new Set();
     this.nativeIds = new Set();
+    this.cutawayRoom = null;
+    this.cutawayWallCandidates = [];
+    this.cutawayHiddenWalls = new Map();
+    this.cutawaySubscription = null;
   }
 
   _meta(entity) {
@@ -231,8 +271,16 @@ export class RoomVisibilityController {
     }
 
     if (/ifcslab|ifcfloor|ifccovering/.test(type)) {
-      // Keep the room's floor slab/finish; omit ceiling and upper slabs by default.
-      return Boolean(center && Math.abs(center.y - floorY) <= 0.55 && aabbTouchesRoom(entity?.aabb, room, 0.08));
+      // Keep the room floor, but reject a building-wide or whole-storey slab
+      // whose broad AABB happens to overlap the selected room. Explicit IFC
+      // identity matches were handled above and remain authoritative.
+      if (!center || Math.abs(center.y - floorY) > 0.55 || !aabbTouchesRoom(entity?.aabb, room, 0.08)) return false;
+      const aabb = Array.from(entity?.aabb || []).slice(0, 6).map(Number);
+      if (aabb.length < 6 || !aabb.every(Number.isFinite)) return false;
+      const objectArea = Math.max(0, aabb[3] - aabb[0]) * Math.max(0, aabb[5] - aabb[2]);
+      const roomArea = Math.max(getRoomBoundsArea(room), 0.25);
+      if (objectArea > roomArea * 2.25) return false;
+      return estimateAABBRoomCoverage(entity.aabb, room, 7) >= 0.24;
     }
 
     if (/ifcdoor|ifcwindow|ifcopeningelement|ifccolumn|ifcbeam|ifcfurnishingelement|ifcbuildingelementproxy|ifcplate|ifcmember|ifcrailing/.test(type)) {
@@ -255,8 +303,127 @@ export class RoomVisibilityController {
     }
   }
 
+  _detachCutawayListener() {
+    const camera = this.viewer?.camera;
+    if (this.cutawaySubscription && camera?.off) camera.off(this.cutawaySubscription);
+    this.cutawaySubscription = null;
+  }
+
+  _restoreCutawayWallVisibility() {
+    for (const [target, base] of this.cutawayHiddenWalls.entries()) {
+      if (!target || target.destroyed === true) continue;
+      writeIfSupported(target, 'visible', base.visible);
+      writeIfSupported(target, 'pickable', base.pickable);
+      writeIfSupported(target, 'collidable', base.collidable);
+    }
+    this.cutawayHiddenWalls.clear();
+  }
+
+  _getCameraFacingWallCandidates() {
+    const room = this.cutawayRoom;
+    if (!room || !this.cutawayWallCandidates.length) return [];
+    const outer = room?.boundary?.outer || [];
+    const xs = outer.map((point) => finite(point?.x)).filter((value) => value != null);
+    const zs = outer.map((point) => finite(point?.z)).filter((value) => value != null);
+    if (!xs.length || !zs.length) return [];
+    // Use the footprint's geometric centre for side classification. An
+    // interior-point algorithm may intentionally move away from holes or
+    // furniture, but that offset must not change which physical wall side is
+    // considered camera-facing.
+    const roomCenter = {
+      x: (Math.min(...xs) + Math.max(...xs)) / 2,
+      z: (Math.min(...zs) + Math.max(...zs)) / 2,
+    };
+    const eye = this.viewer?.camera?.eye || [];
+    const eyeX = finite(eye[0]);
+    const eyeY = finite(eye[1]);
+    const eyeZ = finite(eye[2]);
+    let dx = eyeX == null ? 1 : eyeX - roomCenter.x;
+    let dz = eyeZ == null ? 1 : eyeZ - roomCenter.z;
+    let length = Math.hypot(dx, dz);
+    const floorY = finite(room?.floorY) ?? 0;
+    const ceilingY = finite(room?.recommendedCeilingY) ?? (floorY + 2.8);
+    const roomHeight = Math.max(2.2, ceilingY - floorY);
+    const verticalOffset = eyeY == null ? 0 : Math.abs(eyeY - (floorY + roomHeight / 2));
+    // An overhead/plan camera can have a tiny XY offset due to the orbit
+    // controller's final pose. Compare horizontal distance with camera height
+    // instead of a fixed epsilon so small numerical drift never hides walls.
+    if (length < Math.max(0.22, verticalOffset * 0.075)) return [];
+    dx /= length;
+    dz /= length;
+
+    const scored = this.cutawayWallCandidates.map(({ target, base }) => {
+      const center = getAABBCenter(target?.aabb);
+      if (!center) return null;
+      const wx = center.x - roomCenter.x;
+      const wz = center.z - roomCenter.z;
+      const wallLength = Math.hypot(wx, wz);
+      if (wallLength < 1e-5) return null;
+      const nx = wx / wallLength;
+      const nz = wz / wallLength;
+      return {
+        target,
+        base,
+        score: nx * dx + nz * dz,
+        angle: Math.atan2(nz, nx),
+      };
+    }).filter((entry) => entry && entry.base?.visible !== false).sort((a, b) => b.score - a.score);
+    if (!scored.length) return [];
+    const bestScore = scored[0].score;
+    if (bestScore < 0.28) return [];
+
+    // Keep at most the two adjacent sides that face the camera. Multiple IFC
+    // wall segments along one side form a single cluster; the opposite walls
+    // remain fully opaque. This avoids the overlapping translucent triangles
+    // produced by fading several entire IFC meshes.
+    const sideClusters = [];
+    const angularDistance = (a, b) => {
+      const delta = Math.abs(a - b) % (Math.PI * 2);
+      return Math.min(delta, Math.PI * 2 - delta);
+    };
+    for (const entry of scored) {
+      if (entry.score < Math.max(0.34, bestScore - 0.34)) continue;
+      let cluster = sideClusters.find((candidate) => angularDistance(candidate.angle, entry.angle) <= Math.PI / 7);
+      if (!cluster && sideClusters.length < 2) {
+        cluster = { angle: entry.angle, entries: [] };
+        sideClusters.push(cluster);
+      }
+      if (cluster) cluster.entries.push(entry);
+    }
+    return sideClusters.flatMap((cluster) => cluster.entries);
+  }
+
+  _refreshCutawayWallVisibility() {
+    if (this.mode !== 'room-cutaway') return false;
+    const next = this._getCameraFacingWallCandidates();
+    const nextTargets = new Set(next.map((entry) => entry.target));
+    const unchanged = nextTargets.size === this.cutawayHiddenWalls.size
+      && [...nextTargets].every((target) => this.cutawayHiddenWalls.has(target));
+    if (unchanged) return true;
+
+    this._restoreCutawayWallVisibility();
+    for (const { target, base } of next) {
+      if (!target || target.destroyed === true || base?.visible === false) continue;
+      this.cutawayHiddenWalls.set(target, base);
+      // True visibility removal avoids alpha sorting/depth artifacts in IFC
+      // meshes. The wall remains in the room structure tree for intentional
+      // selection and can be restored instantly by changing the view mode.
+      writeIfSupported(target, 'visible', false);
+    }
+    return true;
+  }
+
+  _attachCutawayListener() {
+    this._detachCutawayListener();
+    if (this.mode !== 'room-cutaway') return;
+    const camera = this.viewer?.camera;
+    if (camera?.on) {
+      this.cutawaySubscription = camera.on('viewMatrix', () => this._refreshCutawayWallVisibility());
+    }
+  }
+
   apply(room, mode = 'room-only', { assetIds = [], nativeIds = [] } = {}) {
-    if (!room?.id || !['room-only', 'ghost-surroundings', 'full-building'].includes(mode)) return false;
+    if (!room?.id || !['room-only', 'room-cutaway', 'ghost-surroundings', 'full-building'].includes(mode)) return false;
     if (mode === 'full-building') {
       this.restore();
       this.room = room;
@@ -284,6 +451,10 @@ export class RoomVisibilityController {
     const ghost = mode === 'ghost-surroundings';
     const scene = this.viewer?.scene;
     const mainModelId = normalizeId(this.getMainModelId());
+    this.cutawayRoom = mode === 'room-cutaway' ? room : null;
+    this.cutawayWallCandidates = [];
+    this._detachCutawayListener();
+    this._restoreCutawayWallVisibility();
 
     Object.values(scene?.objects || {}).forEach((entity) => {
       const base = this.snapshots.get(entity) || snapshotTarget(entity);
@@ -292,6 +463,9 @@ export class RoomVisibilityController {
       const helper = isRoomDiagnosticHelper(entity, meta);
       const isRoomOverlay = entity?._hciRoomSelectionSurface || entity?._hciRoomSelection?.componentKind === 'room-selection-surface';
       const inside = !helper && !isRoomOverlay && this._isEntityInRoom(entity, room, identitySet);
+      if (mode === 'room-cutaway' && inside && isWallEntity(entity, meta)) {
+        this.cutawayWallCandidates.push({ target: entity, base });
+      }
       // Room overlays are navigation affordances, not physical building
       // objects. Keep their almost-transparent footprint alive in room-only
       // mode so explicit 3D room-pick mode can still use it. Real floor/slab
@@ -332,6 +506,10 @@ export class RoomVisibilityController {
       this._applyTarget(model, base, inside, ghost && !inside);
     });
 
+    if (mode === 'room-cutaway') {
+      this._refreshCutawayWallVisibility();
+      this._attachCutawayListener();
+    }
     return true;
   }
 
@@ -344,6 +522,10 @@ export class RoomVisibilityController {
   }
 
   restore() {
+    this._detachCutawayListener();
+    this._restoreCutawayWallVisibility();
+    this.cutawayRoom = null;
+    this.cutawayWallCandidates = [];
     const mainModelId = normalizeId(this.getMainModelId());
     let restored = 0;
     for (const [target, base] of this.snapshots.entries()) {
@@ -380,6 +562,7 @@ export class RoomVisibilityController {
 }
 
 export const ROOM_VISIBILITY_MODES = [
+  { id: 'room-cutaway', label: 'Cutaway' },
   { id: 'room-only', label: 'Room' },
   { id: 'ghost-surroundings', label: 'Ghost' },
   { id: 'full-building', label: 'Building' },
