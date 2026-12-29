@@ -17,7 +17,7 @@ import { animateHandleTo, buildStretchHandles, destroyStretchHandles, hideReveal
 import { applyScale, cursorForAxes, resetHoveredStretchHandle } from './stretch/StretchController';
 import { toggleMeasurementMode, clearMeasurements, syncMeasurementsList, deleteMeasurement, flyToMeasurement, toggleSnapping, toggleAxisBreakdown, formatLength, cancelActiveMeasurement, applyMeasurementUnitToPlugin, MEASUREMENT_MODES, ORTHOGONAL_CONSTRAINTS, pickMeasurementReference, createProgrammaticDistanceMeasurement } from './measurements/MeasurementController';
 import { scaleModelByMeasurement, calibrateWallHeight } from './calibration/CalibrationController';
-import { getDropPosition, getWallSnapData, getWallHostData, getCursorWorldPosition } from './placement/PlacementController';
+import { getDropPosition, getWallSnapData, getWallHostData, getCeilingHostData, getCursorWorldPosition } from './placement/PlacementController';
 import { loadIFCAssetIntoScene, isolateAndMakeMoveable, inspectNativeElement, updateStructuralTransform, updateNativeOffset, updateDynamicTransform } from './assets/AssetManager';
 import { rememberNativeEntityRef, setNativeEntityVisibleForEdit as setNativeEntityVisible, restoreNativeEntityVisibility as restoreNativeEntityVisible, reconcileNativeEntityVisibility } from './nativeEntityHistory';
 import { calculateGrabPoint, translateMatrixWorld } from './stretch/TranslationController';
@@ -616,6 +616,17 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       };
     }
 
+    if (item.surfaceHost) {
+      model._assetMeta = {
+        ...(model._assetMeta || {}),
+        surfaceHost: item.surfaceHost,
+        mountingSurface: item.mountingSurface || 'ceiling',
+        mountingType: item.mountingType || 'surface',
+        ceilingMountAxis: item.surfaceHost.mountingAxis || item.ceilingMountAxis || '+Y',
+        ceilingLengthAxis: item.surfaceHost.lengthAxis || item.ceilingLengthAxis || '+X',
+      };
+    }
+
     const isNativeIsolation = !!item.isNativeIsolation;
     const transformKey = assetTransformSignature(item);
 
@@ -847,7 +858,12 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
             windowDimensions: item.windowDimensions || null,
             wallPlacementKind: item.wallPlacementKind || null,
             wallHost: item.wallHost || null,
-            pivotMode: item.wallHost?.anchorMode === 'center' ? 'center' : (item.pivotMode || null),
+            surfaceHost: item.surfaceHost || null,
+            mountingSurface: item.mountingSurface || null,
+            mountingType: item.mountingType || null,
+            ceilingMountAxis: item.ceilingMountAxis || null,
+            ceilingLengthAxis: item.ceilingLengthAxis || null,
+            pivotMode: (item.wallHost?.anchorMode === 'center' || item.surfaceHost?.anchorMode === 'center') ? 'center' : (item.pivotMode || null),
             assetCategory: item.assetCategory || null,
             isWallArt: item.isWallArt === true || item.assetCategory === 'wall-art',
             wallArtDimensions: item.wallArtDimensions || null,
@@ -1851,18 +1867,24 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
         let pickedWorldPos = pickResult.worldPos && typeof pickResult.worldPos.length === 'number' && pickResult.worldPos.length >= 3
           ? Array.from(pickResult.worldPos).slice(0, 3).map(Number)
           : null;
-        if (activePlacement.placementSurface === 'surface') {
-          // Request an explicit surface pick here instead of relying on the
-          // cameraControl picked event to include a face normal in every build.
-          const surfacePick = viewer.scene.pick({ canvasPos: pickResult.canvasPos, pickSurface: true });
-          const normal = surfacePick?.worldNormal;
-          const worldPos = surfacePick?.worldPos;
-          const hasWorldPos = worldPos && typeof worldPos.length === 'number' && worldPos.length >= 3;
-          const hasNormal = normal && typeof normal.length === 'number' && normal.length >= 3;
-          // Ceiling-mounted fixtures must attach to the underside of a horizontal
-          // ceiling face. Reject floors, vertical walls and empty-space picks.
-          if (!hasWorldPos || !hasNormal || Number(normal[1]) > -0.65) return;
-          pickedWorldPos = Array.from(worldPos).slice(0, 3).map(Number);
+        if (activePlacement.placementSurface === 'surface' || activePlacement.mountingSurface === 'ceiling') {
+          const ceilingPlacement = getCeilingHostData(viewerRef, pickResult.canvasPos, activePlacement);
+          if (!ceilingPlacement?.surfaceHost) {
+            window.dispatchEvent(new CustomEvent('hci:placement-warning', {
+              detail: { message: 'Select the underside of a detected ceiling or slab to mount this fixture.' },
+            }));
+            return;
+          }
+          const ceilingMountedAsset = {
+            ...activePlacement,
+            placementSurface: 'surface',
+            mountingSurface: 'ceiling',
+            pivotMode: 'center',
+            surfaceHost: ceilingPlacement.surfaceHost,
+          };
+          onAssetPlaced(ceilingMountedAsset, ceilingPlacement);
+          setPlacementMode(null);
+          return;
         }
         onAssetPlaced(activePlacement, pickedWorldPos || [0, 0, 0]);
         setPlacementMode(null);
@@ -3242,6 +3264,7 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       getDropPosition: (c, a) => getDropPosition(viewerRef, projectStateRef, c, a),
       getWallSnapData: (c) => getWallSnapData(viewerRef, c),
       getWallHostData: (c, asset) => getWallHostData(viewerRef, c, asset || {}),
+      getCeilingHostData: (c, asset) => getCeilingHostData(viewerRef, c, asset || {}),
       setLightFixtureEnabled: (instanceId, enabled) => {
         const model = viewerRef.current?.scene?.models?.[instanceId];
         if (!model?._assetMeta?.isLightFixture) return false;

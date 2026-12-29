@@ -1,5 +1,5 @@
 import { useState, useMemo, useRef } from 'react';
-import { resolveWallPlacementIntent } from '../engine/placement/wallHostPlacement.mjs';
+import { resolveAssetMountingIntent } from '../engine/placement/wallHostPlacement.mjs';
 import { ChevronRight, ChevronDown, Search, Box, FileBox } from 'lucide-react';
 
 const API = import.meta.env.VITE_API_URL || 'http://localhost:3000';
@@ -92,9 +92,10 @@ function CatalogItemCard({ item, placementMode, setPlacementMode, resetSelection
   );
 
   const placementContextItem = { ...item, categoryPath };
-  const wallPlacementIntent = inferredDoor ? null : resolveWallPlacementIntent(placementContextItem);
-  const wallMountedLight = Boolean(wallPlacementIntent?.wallPlacementKind === 'surface' && (
-    /lighting|light|lamp|sconce/i.test(`${itemCategory} ${itemName}`)
+  const wallPlacementIntent = inferredDoor ? null : resolveAssetMountingIntent(placementContextItem);
+  const isMountedSurface = wallPlacementIntent?.wallPlacementKind === 'surface' || wallPlacementIntent?.mountingSurface === 'ceiling';
+  const wallMountedLight = Boolean(isMountedSurface && (
+    /lighting|light|lamp|sconce|tube|pendant|chandelier|downlight|luminaire|led/i.test(`${itemCategory} ${itemName}`)
   ));
 
   const buildPlacementAsset = () => ({
@@ -157,8 +158,8 @@ function CatalogItemCard({ item, placementMode, setPlacementMode, resetSelection
         <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200 truncate leading-tight">
           {item.name}
         </span>
-        {wallPlacementIntent?.wallPlacementKind === 'surface' && (
-          <span className="ml-auto text-[8px] font-bold text-emerald-600 dark:text-emerald-400 uppercase shrink-0">{wallPlacementIntent.isWallArt ? 'Wall art' : 'Wall mount'}</span>
+        {isMountedSurface && (
+          <span className="ml-auto text-[8px] font-bold text-emerald-600 dark:text-emerald-400 uppercase shrink-0">{wallPlacementIntent.mountingSurface === 'ceiling' ? 'Ceiling mount' : (wallPlacementIntent.isWallArt ? 'Wall art' : 'Wall mount')}</span>
         )}
         {wallPlacementIntent?.wallPlacementKind === 'opening' && (
           <span className="ml-auto text-[8px] font-bold text-amber-600 dark:text-amber-400 uppercase shrink-0">Wall opening</span>

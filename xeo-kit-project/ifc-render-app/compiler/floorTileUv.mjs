@@ -1,3 +1,5 @@
+import { getFloorTilePatternPeriodMm, getFloorTileSettingsKey, isFloorTilePatternCurrent, mapFloorTileWorldUv, normalizeFloorTileSettings } from '../../shared/floorTileLayout.mjs';
+
 const clamp = (value, min, max, fallback) => {
   const numeric = Number(value);
   return Number.isFinite(numeric) ? Math.min(max, Math.max(min, numeric)) : fallback;
@@ -6,19 +8,11 @@ const clamp = (value, min, max, fallback) => {
 export function normalizeFloorTileUvSettings(repeat = [2, 2], uvRotation = 0) {
   const source = Array.isArray(repeat) ? repeat : [2, 2];
   return {
-    repeat: [
-      clamp(source[0], 0.25, 64, 2),
-      clamp(source[1], 0.25, 64, 2),
-    ],
+    repeat: [clamp(source[0], 0.25, 64, 2), clamp(source[1], 0.25, 64, 2)],
     uvRotation: clamp(uvRotation, -180, 180, 0),
   };
 }
 
-/**
- * Mirrors src/engine/floorTileMaterial.mjs#mapFloorTileUv.
- * Rotation occurs around the centre of normalized surface UV space, before
- * repeat is applied. Keep this identical to the live Xeokit editor preview.
- */
 export function mapFloorTileUv(u, v, repeat = [2, 2], rotationDeg = 0) {
   const normalizedU = Number.isFinite(Number(u)) ? Number(u) : 0;
   const normalizedV = Number.isFinite(Number(v)) ? Number(v) : 0;
@@ -56,24 +50,22 @@ function chooseProjectionAxes(nx, ny, nz) {
   return [0, 1];
 }
 
-/**
- * Generates per-triangle planar UVs using the IFC product's overall bounds.
- * Passing the overall IfcProduct bounds is important: WebIFC may split one
- * slab into several placed geometries, and each piece must share one seamless
- * UV frame rather than restarting the texture repeat independently.
- */
 export function buildFaceProjectedSurfaceUVs(
   positions,
   indices,
   projectionBounds = null,
   repeat = [2, 2],
   uvRotation = 0,
+  floorTileSettings = null,
 ) {
   const bounds = projectionBounds || getBoundsFromPositions(positions);
   if (!bounds || !positions || !indices || indices.length % 3 !== 0) {
     throw new TypeError('Valid positions, triangle indices and projection bounds are required');
   }
   const settings = normalizeFloorTileUvSettings(repeat, uvRotation);
+  const tileSettings = floorTileSettings?.tileSizeMm && isFloorTilePatternCurrent(floorTileSettings, floorTileSettings.tilePatternSourceTextureSrc)
+    ? normalizeFloorTileSettings(floorTileSettings)
+    : null;
   const sizes = [0, 1, 2].map((axis) => Math.max(Number(bounds[axis + 3]) - Number(bounds[axis]), 1e-5));
   const uv = new Float32Array((positions.length / 3) * 2);
 
@@ -96,9 +88,14 @@ export function buildFaceProjectedSurfaceUVs(
     const [axisU, axisV] = length > 1e-12 ? chooseProjectionAxes(nx / length, ny / length, nz / length) : [0, 2];
 
     for (const [vertexIndex, point] of [[ia, p0], [ib, p1], [ic, p2]]) {
-      const u = (point[axisU] - Number(bounds[axisU])) / sizes[axisU];
-      const v = 1 - (point[axisV] - Number(bounds[axisV])) / sizes[axisV];
-      const mapped = mapFloorTileUv(u, v, settings.repeat, settings.uvRotation);
+      let mapped;
+      if (tileSettings && axisU === 0 && axisV === 2) {
+        mapped = mapFloorTileWorldUv(point[0], point[2], bounds, tileSettings);
+      } else {
+        const u = (point[axisU] - Number(bounds[axisU])) / sizes[axisU];
+        const v = 1 - (point[axisV] - Number(bounds[axisV])) / sizes[axisV];
+        mapped = mapFloorTileUv(u, v, settings.repeat, settings.uvRotation);
+      }
       uv[vertexIndex * 2] = mapped[0];
       uv[vertexIndex * 2 + 1] = mapped[1];
     }
@@ -106,16 +103,18 @@ export function buildFaceProjectedSurfaceUVs(
   return uv;
 }
 
-/**
- * Base-colour factor for whole-element IFC image finishes. The active IFC
- * compiler multiplies the image by the saved RGB factor; the native editor
- * overlay must use the same value. Scoped wall-side primitives are handled by
- * their separate material path and intentionally use a neutral factor.
- */
 export function getIfcTextureBaseColorFactor(rgb = [1, 1, 1]) {
   const source = Array.isArray(rgb) ? rgb : [1, 1, 1];
   return [0, 1, 2].map((axis) => {
     const value = Number(source[axis]);
     return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : 1;
   });
+}
+
+export function getFloorTileUvPatternPeriod(settings = {}) {
+  return getFloorTilePatternPeriodMm(settings);
+}
+
+export function getFloorTileUvSettingsKey(settings = {}) {
+  return getFloorTileSettingsKey(settings);
 }

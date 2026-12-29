@@ -56,7 +56,9 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
   const initialWallForwardAxis = inferredWallArt && !initialWallAxisExplicit
     ? '+Z'
     : String(initialStoredWallAxis || (inferredWallArt ? '+Z' : '-Z'));
-  const [placementSurface, setPlacementSurface] = useState(String(initialAttributes.placementSurface || initialAttributes.placement_surface || (inferredWallArt || initialAttributes.wallMounted ? 'wall' : 'floor')));
+  const storedMountingSurface = String(initialAttributes.mountingSurface || initialAttributes.mounting_surface || '').toLowerCase();
+  const initialPlacementSurface = String(initialAttributes.placementSurface || initialAttributes.placement_surface || (inferredWallArt || initialAttributes.wallMounted || storedMountingSurface === 'wall' ? 'wall' : (['ceiling', 'ceiling-surface'].includes(storedMountingSurface) || /\b(tube\s*light|tubelight|ceiling\s*light|pendant|chandelier|downlight|led\s*batten|batten\s*light|linear\s*light)\b/i.test(`${initial?.name || ''} ${initial?.category_name || ''}`) ? 'surface' : 'floor'))).toLowerCase();
+  const [placementSurface, setPlacementSurface] = useState(['ceiling', 'ceiling-surface'].includes(initialPlacementSurface) ? 'surface' : initialPlacementSurface);
   const [isWallArt, setIsWallArt] = useState(inferredWallArt);
   const [wallForwardAxis, setWallForwardAxis] = useState(initialWallForwardAxis);
   const [wallForwardAxisExplicit, setWallForwardAxisExplicit] = useState(initialWallAxisExplicit);
@@ -64,6 +66,10 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
   const [wallMountWidth, setWallMountWidth] = useState(String(initialAttributes.wallMountWidth || initialAttributes.wall_mount_width || ''));
   const [wallMountHeight, setWallMountHeight] = useState(String(initialAttributes.wallMountHeight || initialAttributes.wall_mount_height || ''));
   const [wallMountOffset, setWallMountOffset] = useState(String(initialAttributes.wallMountOffset || initialAttributes.wall_mount_offset || ''));
+  const [ceilingMountAxis, setCeilingMountAxis] = useState(String(initialAttributes.ceilingMountAxis || initialAttributes.ceiling_mount_axis || '+Y'));
+  const [ceilingLengthAxis, setCeilingLengthAxis] = useState(String(initialAttributes.ceilingLengthAxis || initialAttributes.ceiling_length_axis || '+X'));
+  const [ceilingMountDepth, setCeilingMountDepth] = useState(String(initialAttributes.ceilingMountDepth || initialAttributes.ceiling_mount_depth || ''));
+  const [ceilingMountOffset, setCeilingMountOffset] = useState(String(initialAttributes.ceilingMountOffset || initialAttributes.ceiling_mount_offset || '0.012'));
 
   const isGlbItem = modelFile
     ? /\.glb$/i.test(modelFile.name)
@@ -136,6 +142,9 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
       setPlacementSurface('wall');
       setIsWallArt(true);
       if (!wallForwardAxisExplicit) setWallForwardAxis('+Z');
+    } else if (/\b(tube light|ceiling light|ceiling lamp|pendant|chandelier|downlight|led batten|linear light|ceiling fan)\b/i.test(val)) {
+      setPlacementSurface('surface');
+      setIsWallArt(false);
     }
   };
 
@@ -146,6 +155,9 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
       setPlacementSurface('wall');
       setIsWallArt(true);
       if (!wallForwardAxisExplicit) setWallForwardAxis('+Z');
+    } else if (/\b(ceiling|lighting fixtures|tube lights|pendants|chandeliers)\b/i.test(String(selectedCategory?.name || ''))) {
+      setPlacementSurface('surface');
+      setIsWallArt(false);
     }
   };
 
@@ -157,22 +169,51 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
     try { mergedAttributes = JSON.parse(attributes); } catch { setError('Attributes must be valid JSON'); return; }
     if (!mergedAttributes || typeof mergedAttributes !== 'object' || Array.isArray(mergedAttributes)) { setError('Attributes must be a JSON object'); return; }
     const numericAttribute = (value) => { const parsed = Number(value); return Number.isFinite(parsed) && parsed > 0 ? parsed : null; };
+    const clearWallMountAttributes = () => {
+      ['wallMounted', 'wallPlacementKind', 'wallMountForwardAxis', 'wallMountForwardAxisExplicit', 'wallMountDepth', 'wallMountWidth', 'wallMountHeight', 'wallMountOffset'].forEach((key) => delete mergedAttributes[key]);
+    };
+    const clearCeilingMountAttributes = () => {
+      ['ceilingMountAxis', 'ceilingLengthAxis', 'ceilingMountDepth', 'ceilingMountOffset', 'mountingSurface', 'mountingType', 'isLightFixture'].forEach((key) => delete mergedAttributes[key]);
+    };
     if (placementSurface === 'wall') {
+      clearCeilingMountAttributes();
       mergedAttributes.placementSurface = 'wall';
+      mergedAttributes.mountingSurface = 'wall';
+      mergedAttributes.mountingType = 'surface';
       mergedAttributes.wallMounted = true;
       mergedAttributes.wallPlacementKind = 'surface';
       mergedAttributes.pivotMode = 'center';
       mergedAttributes.wallMountForwardAxis = ['-Z', '+Z', '-X', '+X'].includes(wallForwardAxis) ? wallForwardAxis : (isWallArt ? '+Z' : '-Z');
       mergedAttributes.wallMountForwardAxisExplicit = wallForwardAxisExplicit;
       if (isWallArt) { mergedAttributes.isWallArt = true; mergedAttributes.assetCategory = 'wall-art'; }
-      else { delete mergedAttributes.isWallArt; delete mergedAttributes.assetCategory; }
+      else { delete mergedAttributes.isWallArt; if (mergedAttributes.assetCategory === 'wall-art') delete mergedAttributes.assetCategory; }
       for (const [key, value] of Object.entries({ wallMountDepth, wallMountWidth, wallMountHeight, wallMountOffset })) {
         const parsed = numericAttribute(value);
-        const outputKey = key;
-        if (parsed == null) delete mergedAttributes[outputKey]; else mergedAttributes[outputKey] = parsed;
+        if (parsed == null) delete mergedAttributes[key]; else mergedAttributes[key] = parsed;
       }
+    } else if (placementSurface === 'surface') {
+      clearWallMountAttributes();
+      mergedAttributes.placementSurface = 'surface';
+      mergedAttributes.mountingSurface = 'ceiling';
+      mergedAttributes.mountingType = 'surface';
+      mergedAttributes.pivotMode = 'center';
+      mergedAttributes.ceilingMountAxis = ['+X', '-X', '+Y', '-Y', '+Z', '-Z'].includes(ceilingMountAxis) ? ceilingMountAxis : '+Y';
+      mergedAttributes.ceilingLengthAxis = ['+X', '-X', '+Y', '-Y', '+Z', '-Z'].includes(ceilingLengthAxis) ? ceilingLengthAxis : '+X';
+      for (const [key, value] of Object.entries({ ceilingMountDepth, ceilingMountOffset })) {
+        const parsed = Number(value);
+        if (Number.isFinite(parsed) && parsed >= 0) mergedAttributes[key] = parsed;
+        else delete mergedAttributes[key];
+      }
+      if (/lighting|light|lamp|tube|pendant|chandelier|downlight|luminaire|led/i.test(`${name} ${initial?.category_name || ''}`)) {
+        mergedAttributes.isLightFixture = true;
+        mergedAttributes.assetCategory = 'lighting';
+      }
+      delete mergedAttributes.isWallArt;
     } else {
-      ['placementSurface', 'wallMounted', 'wallPlacementKind', 'pivotMode', 'isWallArt', 'assetCategory', 'wallMountForwardAxis', 'wallMountForwardAxisExplicit', 'wallMountDepth', 'wallMountWidth', 'wallMountHeight', 'wallMountOffset'].forEach((key) => delete mergedAttributes[key]);
+      clearWallMountAttributes();
+      clearCeilingMountAttributes();
+      ['placementSurface', 'pivotMode', 'isWallArt'].forEach((key) => delete mergedAttributes[key]);
+      if (mergedAttributes.assetCategory === 'wall-art' || mergedAttributes.assetCategory === 'lighting') delete mergedAttributes.assetCategory;
     }
 
     setSaving(true);
@@ -265,7 +306,7 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
             <select value={placementSurface} onChange={(event) => setPlacementSurface(event.target.value)} className="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200">
               <option value="floor">Floor / furniture</option>
               <option value="wall">Wall mounted</option>
-              <option value="surface">Ceiling surface</option>
+              <option value="surface">Ceiling-mounted fixture</option>
             </select>
           </div>
           {placementSurface === 'wall' && (
@@ -275,9 +316,9 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
                 Treat as painting / wall art
               </label>
               <div>
-                <label className="text-[10px] text-slate-500 dark:text-slate-400 block mb-1">Which local axis points out of the painting face?</label>
+                <label className="text-[10px] text-slate-500 dark:text-slate-400 block mb-1">Which local axis points out of the asset's front?</label>
                 <select value={wallForwardAxis} onChange={(event) => { setWallForwardAxis(event.target.value); setWallForwardAxisExplicit(true); }} className="w-full text-xs px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200">
-                  <option value="+Z">+Z (front of supplied painting GLBs)</option><option value="-Z">-Z</option><option value="-X">-X</option><option value="+X">+X</option>
+                  <option value="+Z">+Z (local front axis)</option><option value="-Z">-Z</option><option value="-X">-X</option><option value="+X">+X</option>
                 </select>
               </div>
               <div className="grid grid-cols-2 gap-2">
@@ -289,6 +330,33 @@ function ItemForm({ initial, categories, categoryId, onSave, onCancel }) {
             </>
           )}
         </section>
+        {placementSurface === 'surface' && (
+          <section className="rounded-xl border border-sky-200 bg-sky-50/70 p-3 space-y-3 dark:border-sky-500/20 dark:bg-sky-500/5">
+            <div>
+              <p className="text-xs font-bold text-slate-800 dark:text-slate-100">Ceiling mounting setup</p>
+              <p className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">Place the fixture on the underside of a ceiling. Axis settings let the editor orient different GLB exports correctly.</p>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <label className="text-[10px] text-slate-500 dark:text-slate-400">Local mounting axis
+                <select value={ceilingMountAxis} onChange={(event) => setCeilingMountAxis(event.target.value)} className="mt-1 w-full text-xs px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                  {['+Y','-Y','+X','-X','+Z','-Z'].map((axis) => <option key={axis} value={axis}>{axis}</option>)}
+                </select>
+              </label>
+              <label className="text-[10px] text-slate-500 dark:text-slate-400">Local length axis
+                <select value={ceilingLengthAxis} onChange={(event) => setCeilingLengthAxis(event.target.value)} className="mt-1 w-full text-xs px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900">
+                  {['+X','-X','+Z','-Z'].map((axis) => <option key={axis} value={axis}>{axis}</option>)}
+                </select>
+              </label>
+              <label className="text-[10px] text-slate-500 dark:text-slate-400">Fixture depth (m)
+                <input type="number" min="0" step="0.01" value={ceilingMountDepth} onChange={(event) => setCeilingMountDepth(event.target.value)} placeholder="Auto from GLB" className="mt-1 w-full text-xs px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900" />
+              </label>
+              <label className="text-[10px] text-slate-500 dark:text-slate-400">Ceiling gap (m)
+                <input type="number" min="0" step="0.005" value={ceilingMountOffset} onChange={(event) => setCeilingMountOffset(event.target.value)} className="mt-1 w-full text-xs px-2.5 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900" />
+              </label>
+            </div>
+            <p className="text-[9px] leading-4 text-slate-500 dark:text-slate-400">The fixture is centre-pivoted. Its mounting axis is aligned toward the ceiling; its length axis is aligned along the ceiling plane.</p>
+          </section>
+        )}
         <div>
           <label className="text-[10px] text-slate-500 dark:text-slate-400 block mb-1">Attributes (JSON)</label>
           <textarea value={attributes} onChange={e => setAttributes(e.target.value)} rows={3}

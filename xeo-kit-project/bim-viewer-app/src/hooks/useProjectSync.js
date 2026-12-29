@@ -12,7 +12,7 @@ import {
 } from './projectHistory';
 import { applyGLBPlacementTransform, getGLBPlacementTarget, getGLBRotation, getGLBScale, isGLBModel } from '../engine/assets/GLBAssetTransform';
 import { markAssetTransformApplied } from '../engine/assets/assetTransformIdentity';
-import { forwardYawDegrees, offsetWallHostPlacement, sanitizeWallHostRecord, validateWallMountedFootprint } from '../engine/placement/wallHostPlacement.mjs';
+import { forwardYawDegrees, offsetWallHostPlacement, offsetSurfaceHostPlacement, resolveLoadedMountStandoff, resolveSurfaceMountRotation, rotateVectorAroundAxis, sanitizeWallHostRecord, sanitizeSurfaceHostRecord, validateWallMountedFootprint } from '../engine/placement/wallHostPlacement.mjs';
 import { resolveMaterialTargetIdentity, resolveVisibleNativeIsolationSceneTarget } from '../engine/materialTargetIdentity.mjs';
 import { normalizeSketchDocument, syncRoomPropertiesFromSketchDocument } from '../utils/sketchDocument.mjs';
 
@@ -1269,17 +1269,11 @@ export const useProjectSync = (activeProject) => {
     }), { coalesceKey: `asset-transform:${selectedAssetId}:${isScale ? 'scale' : isRotation ? 'rotation' : 'position'}` });
   };
 
-  const adjustWallArtPlacement = (viewerRef, selectedAssetId, change = {}) => {
+  const adjustMountedAssetPlacement = (viewerRef, selectedAssetId, change = {}) => {
     const item = (projectStateRef.current?.furniture || []).find((record) => String(record?.instanceId || '') === String(selectedAssetId || ''));
     const model = viewerRef?.current?.scene?.models?.[selectedAssetId];
-    if (!item || !model || !item.wallHost || !(item.isWallArt || item.assetCategory === 'wall-art')) {
-      setToastMessage('Select a placed wall painting to adjust its position.');
-      return false;
-    }
-
-    const wallHost = sanitizeWallHostRecord(item.wallHost);
-    if (!wallHost) {
-      setToastMessage('This painting is missing its wall attachment data. Re-place it on a wall.');
+    if (!item || !model || (!item.wallHost && !item.surfaceHost)) {
+      setToastMessage('Select a wall- or ceiling-mounted asset to adjust its mounting position.');
       return false;
     }
 
@@ -1287,100 +1281,133 @@ export const useProjectSync = (activeProject) => {
     const currentRotation = isGLBModel(model) ? getGLBRotation(model) : [...(model.rotation || item.rotation || [0, 0, 0])];
     const currentScale = isGLBModel(model) ? getGLBScale(model) : [...(model.scale || item.scale || [1, 1, 1])];
     const measuredDimensions = model?._assetMeta?.assetDimensions;
-    const savedDimensions = item.wallArtDimensions || {};
     const dimensionArray = Array.isArray(measuredDimensions) ? measuredDimensions.map(Number) : [0, 0, 0];
+    const scaleFactor = Number.isFinite(Number(change.scaleFactor)) ? Math.min(1.2, Math.max(0.8, Number(change.scaleFactor))) : 1;
+    const nextScale = currentScale.map((value) => Math.max(0.05, Math.min(8, Number(value) * scaleFactor)));
+
+    if (item.surfaceHost) {
+      const surfaceHost = sanitizeSurfaceHostRecord(item.surfaceHost);
+      if (!surfaceHost) {
+        setToastMessage('This fixture is missing its ceiling attachment. Re-place it on a ceiling.');
+        return false;
+      }
+      const mountingAxis = surfaceHost.mountingAxis || '+Y';
+      const depthInfo = resolveLoadedMountStandoff({
+        dimensions: dimensionArray, scale: nextScale, axis: mountingAxis,
+        gap: Number(surfaceHost.mountGap ?? 0.012), fallbackStandoff: surfaceHost.standoff,
+      });
+      const nextStandoff = depthInfo.usedMeasuredDimensions ? depthInfo.standoff : surfaceHost.standoff;
+      const nextOffsetU = change.center === true ? -Number(surfaceHost.localAnchor?.u || 0) : (Number(change.offsetU) || 0);
+      const nextOffsetV = change.center === true ? -Number(surfaceHost.localAnchor?.v || 0) : (Number(change.offsetV) || 0);
+      const placement = offsetSurfaceHostPlacement(surfaceHost, {
+        offsetU: nextOffsetU, offsetV: nextOffsetV, standoff: nextStandoff,
+      });
+      if (!placement) return false;
+
+      let nextRotation = currentRotation;
+      const rotateDegrees = Number(change.rotateDegrees || 0);
+      if (Number.isFinite(rotateDegrees) && Math.abs(rotateDegrees) > 0) {
+        const worldLengthDirection = rotateVectorAroundAxis(surfaceHost.worldLengthDirection || surfaceHost.tangent, surfaceHost.normal, rotateDegrees);
+        nextRotation = resolveSurfaceMountRotation({
+          hostNormal: surfaceHost.normal,
+          mountingAxis,
+          lengthAxis: surfaceHost.lengthAxis || '+X',
+          worldLengthDirection,
+        });
+      }
+      const nextHost = {
+        ...placement.surfaceHost,
+        ...(Number.isFinite(Number(change.rotateDegrees)) && Math.abs(Number(change.rotateDegrees)) > 0
+          ? { worldLengthDirection: rotateVectorAroundAxis(surfaceHost.worldLengthDirection || surfaceHost.tangent, surfaceHost.normal, Number(change.rotateDegrees)) }
+          : {}),
+        mountDepth: depthInfo.usedMeasuredDimensions ? depthInfo.measuredDepth : surfaceHost.mountDepth || 0,
+        mountGap: Number(surfaceHost.mountGap ?? 0.012),
+      };
+      if (isGLBModel(model)) applyGLBPlacementTransform(model, placement.position, nextRotation, nextScale);
+      else { model.position = placement.position; model.rotation = nextRotation; model.scale = nextScale; }
+      if (model?._assetMeta) model._assetMeta.surfaceHost = nextHost;
+      let persistedItem = null;
+      setProjectStateTracked((previous) => ({
+        ...previous,
+        furniture: (previous.furniture || []).map((record) => {
+          if (String(record?.instanceId || '') !== String(selectedAssetId)) return record;
+          persistedItem = {
+            ...record, position: [...placement.position], rotation: [...nextRotation], scale: [...nextScale],
+            surfaceHost: nextHost, pivotMode: 'center',
+          };
+          return persistedItem;
+        }),
+      }), { coalesceKey: `surface-mount-adjust:${selectedAssetId}` });
+      if (persistedItem) markAssetTransformApplied(model, persistedItem);
+      return true;
+    }
+
+    const wallHost = sanitizeWallHostRecord(item.wallHost);
+    if (!wallHost) {
+      setToastMessage('This asset is missing its wall attachment. Re-place it on a wall.');
+      return false;
+    }
+    const forwardAxis = String(wallHost.forwardAxis || item.wallMountForwardAxis || '-Z').toUpperCase();
+    const widthAxis = forwardAxis.endsWith('X') ? 2 : 0;
+    const depthAxis = forwardAxis.endsWith('X') ? 0 : 2;
+    const gap = Number.isFinite(Number(wallHost.mountGap)) ? Number(wallHost.mountGap) : (item.isWallArt ? 0.006 : 0.012);
+    const baseWidth = dimensionArray[widthAxis] || Number(item.wallMountWidth || item.wallArtDimensions?.width || 0);
+    const baseHeight = dimensionArray[1] || Number(item.wallMountHeight || item.wallArtDimensions?.height || 0);
+    const baseDepth = dimensionArray[depthAxis] || Number(item.wallMountDepth || item.wallArtDimensions?.depth || 0);
+    const width = baseWidth > 0 ? baseWidth * nextScale[widthAxis] : 0;
+    const height = baseHeight > 0 ? baseHeight * nextScale[1] : 0;
+    const nextStandoff = baseDepth > 0 ? (baseDepth * nextScale[depthAxis]) / 2 + gap : wallHost.standoff;
 
     if (change.flipFacing === true) {
-      const currentAxis = String(wallHost.forwardAxis || item.wallMountForwardAxis || '-Z').toUpperCase();
-      const nextAxis = currentAxis.startsWith('+') ? `-${currentAxis.slice(1)}` : `+${currentAxis.slice(1)}`;
+      const nextAxis = forwardAxis.startsWith('+') ? `-${forwardAxis.slice(1)}` : `+${forwardAxis.slice(1)}`;
       const nextRotation = [...currentRotation];
       nextRotation[1] = forwardYawDegrees(wallHost.normal, nextAxis);
-      const depthAxis = nextAxis.endsWith('X') ? 0 : 2;
-      const baseDepth = Number(savedDimensions.depth) > 0 ? Number(savedDimensions.depth) : (dimensionArray[depthAxis] || 0);
-      const nextStandoff = baseDepth > 0
-        ? Math.max(0.008, (baseDepth * Number(currentScale[depthAxis] || 1)) / 2 + 0.006)
-        : wallHost.standoff;
-      const nextPlacement = offsetWallHostPlacement(wallHost, { standoff: nextStandoff });
+      const flipDepthAxis = nextAxis.endsWith('X') ? 0 : 2;
+      const flipDepth = dimensionArray[flipDepthAxis] || Number(item.wallMountDepth || item.wallArtDimensions?.depth || 0);
+      const flipStandoff = flipDepth > 0 ? (flipDepth * nextScale[flipDepthAxis]) / 2 + gap : wallHost.standoff;
+      const nextPlacement = offsetWallHostPlacement(wallHost, { standoff: flipStandoff });
       if (!nextPlacement) return false;
-      const nextWallHost = { ...nextPlacement.wallHost, forwardAxis: nextAxis };
-      const nextPosition = [...nextPlacement.position];
-      if (isGLBModel(model)) applyGLBPlacementTransform(model, nextPosition, nextRotation, currentScale);
-      else { model.position = nextPosition; model.rotation = nextRotation; model.scale = currentScale; }
+      const nextWallHost = { ...nextPlacement.wallHost, forwardAxis: nextAxis, mountDepth: flipDepth * nextScale[flipDepthAxis], mountGap: gap };
+      if (isGLBModel(model)) applyGLBPlacementTransform(model, nextPlacement.position, nextRotation, nextScale);
+      else { model.position = nextPlacement.position; model.rotation = nextRotation; model.scale = nextScale; }
       if (model?._assetMeta) model._assetMeta.wallHost = nextWallHost;
       let persistedItem = null;
       setProjectStateTracked((previous) => ({
         ...previous,
         furniture: (previous.furniture || []).map((record) => {
           if (String(record?.instanceId || '') !== String(selectedAssetId)) return record;
-          persistedItem = { ...record, position: nextPosition, rotation: [...nextRotation], scale: [...currentScale], wallHost: nextWallHost, wallMountForwardAxis: nextAxis };
+          persistedItem = { ...record, position: [...nextPlacement.position], rotation: [...nextRotation], scale: [...nextScale], wallHost: nextWallHost, wallMountForwardAxis: nextAxis };
           return persistedItem;
         }),
-      }), { coalesceKey: `wall-art-facing:${selectedAssetId}` });
+      }), { coalesceKey: `wall-mount-facing:${selectedAssetId}` });
       if (persistedItem) markAssetTransformApplied(model, persistedItem);
-      setToastMessage(nextAxis === '+Z' ? 'Painting front now faces the room (+Z).' : 'Painting face orientation flipped.');
+      setToastMessage('Mounted asset front direction updated.');
       return true;
     }
 
-    const scaleFactor = Number.isFinite(Number(change.scaleFactor)) ? Math.min(1.2, Math.max(0.8, Number(change.scaleFactor))) : 1;
-    const nextScale = currentScale.map((value) => Math.max(0.05, Math.min(8, Number(value) * scaleFactor)));
-    const forwardAxis = wallHost.forwardAxis || '-Z';
-    const widthAxis = forwardAxis.endsWith('X') ? 2 : 0;
-    const depthAxis = forwardAxis.endsWith('X') ? 0 : 2;
-    const baseWidth = Number(savedDimensions.width) > 0 ? Number(savedDimensions.width) : (dimensionArray[widthAxis] || 0);
-    const baseHeight = Number(savedDimensions.height) > 0 ? Number(savedDimensions.height) : (dimensionArray[1] || 0);
-    const baseDepth = Number(savedDimensions.depth) > 0 ? Number(savedDimensions.depth) : (dimensionArray[depthAxis] || 0);
-    const width = baseWidth > 0 ? baseWidth * nextScale[widthAxis] : 0;
-    const height = baseHeight > 0 ? baseHeight * nextScale[1] : 0;
-    const depthScale = nextScale[depthAxis];
-    const nextStandoff = baseDepth > 0 ? (baseDepth * depthScale) / 2 + 0.006 : wallHost.standoff;
     const centerOffsetU = change.center === true ? -Number(wallHost.localAnchor?.u || 0) : (Number(change.offsetU) || 0);
     const centerOffsetV = change.center === true && wallHost.bounds
       ? ((Number(wallHost.bounds.max?.[1]) - Number(wallHost.bounds.min?.[1])) / 2) - Number(wallHost.localAnchor?.v || 0)
       : (Number(change.offsetV) || 0);
-    const placement = offsetWallHostPlacement(wallHost, {
-      offsetU: centerOffsetU,
-      offsetV: centerOffsetV,
-      standoff: nextStandoff,
-    });
+    const placement = offsetWallHostPlacement(wallHost, { offsetU: centerOffsetU, offsetV: centerOffsetV, standoff: nextStandoff });
     if (!placement) return false;
-
-    const validation = validateWallMountedFootprint({
-      wallHost: placement.wallHost,
-      width,
-      height,
-      margin: 0.025,
-    });
-    if (!validation.valid) {
-      setToastMessage(validation.reason);
-      return false;
+    if (width > 0 && height > 0) {
+      const validation = validateWallMountedFootprint({ wallHost: placement.wallHost, width, height, margin: 0.025 });
+      if (!validation.valid) { setToastMessage(validation.reason); return false; }
     }
-
-    if (isGLBModel(model)) {
-      applyGLBPlacementTransform(model, placement.position, currentRotation, nextScale);
-    } else {
-      model.position = placement.position;
-      model.rotation = currentRotation;
-      model.scale = nextScale;
-    }
-
-    if (model?._assetMeta) model._assetMeta.wallHost = placement.wallHost;
+    const nextWallHost = { ...placement.wallHost, mountDepth: baseDepth > 0 ? baseDepth * nextScale[depthAxis] : wallHost.mountDepth || 0, mountGap: gap };
+    if (isGLBModel(model)) applyGLBPlacementTransform(model, placement.position, currentRotation, nextScale);
+    else { model.position = placement.position; model.rotation = currentRotation; model.scale = nextScale; }
+    if (model?._assetMeta) model._assetMeta.wallHost = nextWallHost;
     let persistedItem = null;
-    setProjectStateTracked((previous) => {
-      const furniture = (previous.furniture || []).map((record) => {
+    setProjectStateTracked((previous) => ({
+      ...previous,
+      furniture: (previous.furniture || []).map((record) => {
         if (String(record?.instanceId || '') !== String(selectedAssetId)) return record;
-        persistedItem = {
-          ...record,
-          position: [...placement.position],
-          rotation: [...currentRotation],
-          scale: [...nextScale],
-          wallHost: placement.wallHost,
-          wallMountForwardAxis: placement.wallHost.forwardAxis,
-          pivotMode: 'center',
-        };
+        persistedItem = { ...record, position: [...placement.position], rotation: [...currentRotation], scale: [...nextScale], wallHost: nextWallHost, pivotMode: 'center' };
         return persistedItem;
-      });
-      return { ...previous, furniture };
-    }, { coalesceKey: `wall-art-adjust:${selectedAssetId}` });
+      }),
+    }), { coalesceKey: `wall-mount-adjust:${selectedAssetId}` });
     if (persistedItem) markAssetTransformApplied(model, persistedItem);
     return true;
   };
@@ -1619,6 +1646,7 @@ export const useProjectSync = (activeProject) => {
     const position = Array.isArray(coordinates) && coordinates.length === 3 ? [...coordinates] : [0, 0, 0];
     const safeRotation = Array.isArray(rotation) && rotation.length === 3 ? [...rotation] : [0, 0, 0];
     const wallHost = sanitizeWallHostRecord(asset.wallHost);
+    const surfaceHost = sanitizeSurfaceHostRecord(asset.surfaceHost);
 
     // GLB doors placed via insert-door carry hostWallId. Persisting doorHostWallId
     // tells the compiler to use the exact Python-computed void-center position
@@ -1657,7 +1685,7 @@ export const useProjectSync = (activeProject) => {
       isWallArt: asset.isWallArt === true || asset.assetCategory === 'wall-art',
       isLightFixture: asset.isLightFixture === true || asset.assetCategory === 'lighting',
       lightEnabled: asset.lightEnabled === true,
-      pivotMode: wallHost?.anchorMode === 'center' ? 'center' : (asset.pivotMode || null),
+      pivotMode: (wallHost?.anchorMode === 'center' || surfaceHost?.anchorMode === 'center') ? 'center' : (asset.pivotMode || null),
       placementSurface: asset.placementSurface || null,
       ...(asset.wallMountForwardAxis ? { wallMountForwardAxis: asset.wallMountForwardAxis } : {}),
       ...(asset.wallMountForwardAxisExplicit === true ? { wallMountForwardAxisExplicit: true } : {}),
@@ -1669,7 +1697,8 @@ export const useProjectSync = (activeProject) => {
           ...(Number(asset.wallMountDepth) > 0 ? { depth: Number(asset.wallMountDepth) } : {}),
         },
       } : {}),
-      ...(wallHost ? { wallHost, wallPlacementKind: asset.wallPlacementKind || 'surface' } : {}),
+      ...(wallHost ? { wallHost, wallPlacementKind: asset.wallPlacementKind || 'surface', mountingSurface: 'wall' } : {}),
+      ...(surfaceHost ? { surfaceHost, mountingSurface: 'ceiling', mountingType: asset.mountingType || 'surface' } : {}),
       ...(asset.roomId ? { roomId: String(asset.roomId) } : {}),
       ...(asset.roomLabel ? { roomLabel: String(asset.roomLabel).slice(0, 120) } : {}),
       ...(asset.ceilingRoomId ? { ceilingRoomId: String(asset.ceilingRoomId) } : {}),
@@ -1698,9 +1727,71 @@ export const useProjectSync = (activeProject) => {
       const normalizedGLB = isGLB
         ? model?._assetMeta?.glbNormalization
         : null;
-      const semanticPosition = isGLB
+      let semanticPosition = isGLB
         ? getGLBPlacementTarget(model)
         : (Array.isArray(finalPosition) ? [...finalPosition] : null);
+      let resolvedWallHost = wallHost;
+      let resolvedSurfaceHost = surfaceHost;
+
+      // The catalogue may not know the GLB's physical mounting-axis depth. Once
+      // Xeokit has loaded and normalized the real mesh bounds, recalculate the
+      // centre-to-host standoff so TVs, lamps and tube lights do not intersect
+      // the wall/ceiling. Persist this exact attachment frame for reload/GLB.
+      if (isGLB && asset.wallPlacementKind !== 'opening' && !asset.windowHostWallId) {
+        const localDimensions = model?._assetMeta?.assetDimensions;
+        const modelScale = getGLBScale(model);
+        let hostRecord = null;
+        let hostAxis = null;
+        let hostNormal = null;
+        let hostHitPoint = null;
+        let defaultGap = 0.012;
+        if (resolvedWallHost) {
+          hostRecord = resolvedWallHost;
+          hostAxis = resolvedWallHost.forwardAxis || asset.wallMountForwardAxis || '-Z';
+          hostNormal = resolvedWallHost.normal;
+          hostHitPoint = resolvedWallHost.hitPoint;
+          defaultGap = Number.isFinite(Number(resolvedWallHost.mountGap))
+            ? Number(resolvedWallHost.mountGap)
+            : (asset.isWallArt || asset.assetCategory === 'wall-art' ? 0.006 : 0.012);
+        } else if (resolvedSurfaceHost) {
+          hostRecord = resolvedSurfaceHost;
+          hostAxis = resolvedSurfaceHost.mountingAxis || asset.ceilingMountAxis || '+Y';
+          hostNormal = resolvedSurfaceHost.normal;
+          hostHitPoint = resolvedSurfaceHost.hitPoint;
+          defaultGap = Number.isFinite(Number(resolvedSurfaceHost.mountGap))
+            ? Number(resolvedSurfaceHost.mountGap)
+            : Number(asset.ceilingMountOffset ?? asset.ceiling_mount_offset ?? 0.012);
+        }
+        if (hostRecord && Array.isArray(localDimensions) && localDimensions.length === 3 &&
+            Array.isArray(hostNormal) && hostNormal.length === 3 && Array.isArray(hostHitPoint) && hostHitPoint.length === 3) {
+          const fallbackGap = Number.isFinite(defaultGap) && defaultGap >= 0 ? defaultGap : 0.012;
+          const measuredMount = resolveLoadedMountStandoff({
+            dimensions: localDimensions,
+            scale: modelScale,
+            axis: hostAxis,
+            gap: fallbackGap,
+            fallbackStandoff: hostRecord.standoff,
+          });
+          if (measuredMount.usedMeasuredDimensions) {
+            const nextHostRecord = {
+              ...hostRecord,
+              standoff: measuredMount.standoff,
+              mountDepth: measuredMount.measuredDepth,
+              mountGap: measuredMount.mountGap,
+            };
+            const nextPosition = hostHitPoint.map((value, index) => Number(value) + Number(hostNormal[index]) * measuredMount.standoff);
+            applyGLBPlacementTransform(model, nextPosition, getGLBRotation(model), modelScale);
+            semanticPosition = getGLBPlacementTarget(model);
+            if (resolvedWallHost) {
+              resolvedWallHost = nextHostRecord;
+              if (model?._assetMeta) model._assetMeta.wallHost = nextHostRecord;
+            } else {
+              resolvedSurfaceHost = nextHostRecord;
+              if (model?._assetMeta) model._assetMeta.surfaceHost = nextHostRecord;
+            }
+          }
+        }
+      }
       let persistedItemForModel = null;
 
       // Persist semantic transforms only; runtime IFC matrices are not part of
@@ -1716,6 +1807,8 @@ export const useProjectSync = (activeProject) => {
           foundItem = true;
           persistedItemForModel = {
             ...item,
+            ...(resolvedWallHost ? { wallHost: resolvedWallHost } : {}),
+            ...(resolvedSurfaceHost ? { surfaceHost: resolvedSurfaceHost } : {}),
             position: item.doorHostWallId || item.windowHostWallId ? item.position : (semanticPosition || item.position),
             rotation: (Array.isArray(model?.rotation) || ArrayBuffer.isView(model?.rotation)) && model.rotation.length === 3
               ? Array.from(model.rotation, Number)
@@ -1758,8 +1851,11 @@ export const useProjectSync = (activeProject) => {
           windowHostWallId,
           windowDimensions,
           wallPlacementKind: asset.wallPlacementKind || null,
-          pivotMode: wallHost?.anchorMode === 'center' ? 'center' : (asset.pivotMode || null),
+          pivotMode: (wallHost?.anchorMode === 'center' || surfaceHost?.anchorMode === 'center') ? 'center' : (asset.pivotMode || null),
           wallHost,
+          surfaceHost,
+          mountingSurface: asset.mountingSurface || (surfaceHost ? 'ceiling' : (wallHost ? 'wall' : null)),
+          mountingType: asset.mountingType || null,
           assetCategory: asset.assetCategory || null,
           isWallArt: asset.isWallArt === true || asset.assetCategory === 'wall-art',
           wallArtDimensions: furnitureItem.wallArtDimensions || null,
@@ -2262,7 +2358,7 @@ export const useProjectSync = (activeProject) => {
     applyMaterialDefinition,
     applyMaterialDefinitionToAllWalls,
     updateAsset,
-    adjustWallArtPlacement,
+    adjustMountedAssetPlacement,
     setFurnitureGroup,
     deleteAsset,
     replaceAsset,

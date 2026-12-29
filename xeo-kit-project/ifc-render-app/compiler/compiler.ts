@@ -91,10 +91,33 @@ interface FurnitureItem {
     tangent?: [number, number, number];
     up?: [number, number, number];
     standoff?: number;
+    mountDepth?: number;
+    mountGap?: number;
     bounds?: { min: [number, number, number]; max: [number, number, number] } | null;
     localAnchor?: { u: number; v: number };
   };
   wallArtDimensions?: { width?: number; height?: number; depth?: number };
+  mountingSurface?: string;
+  mountingType?: string;
+  pivotMode?: string;
+  surfaceHost?: {
+    schemaVersion?: number;
+    hostSurface?: string;
+    hostType?: string;
+    hostGlobalId?: string | null;
+    hostEntityId?: string | null;
+    hitPoint?: [number, number, number];
+    normal?: [number, number, number];
+    tangent?: [number, number, number];
+    bitangent?: [number, number, number];
+    anchorMode?: string;
+    mountingAxis?: string;
+    lengthAxis?: string;
+    worldLengthDirection?: [number, number, number];
+    standoff?: number;
+    mountDepth?: number;
+    mountGap?: number;
+  };
   /**
    * The editor persists GLB positions as semantic pivot targets. Reuse the
    * same pivot descriptor during compilation when it is available.
@@ -724,6 +747,7 @@ function getCatalogFurniturePivot(
   if (!bounds) return null;
 
   const centerAnchored = item.wallHost?.anchorMode === 'center' ||
+    item.surfaceHost?.anchorMode === 'center' || item.pivotMode === 'center' ||
     item.placementSurface === 'wall' || item.isWallArt === true || item.assetCategory === 'wall-art';
   return [
     (bounds.min[0] + bounds.max[0]) / 2,

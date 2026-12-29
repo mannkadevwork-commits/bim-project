@@ -4,19 +4,31 @@ import * as path from 'path';
 import { fileURLToPath } from 'node:url';
 import { Document, Accessor, Node, Buffer, Texture } from '@gltf-transform/core';
 import { buildFaceProjectedSurfaceUVs, getBoundsFromPositions, getIfcTextureBaseColorFactor } from './floorTileUv.mjs';
+import { isFloorTilePatternCurrent } from '../../shared/floorTileLayout.mjs';
 
 interface StructuralEditEntry { visible?: boolean; }
 interface MaterialDefinition {
     kind?: 'color' | 'fabric' | 'texture';
     color?: string;
     rgb: [number, number, number];
-    texture?: { id?: string; name?: string; src?: string; repeat?: [number, number] } | null;
-    // Compatibility with editor project states created before nested texture metadata.
+    texture?: { id?: string; name?: string; src?: string; sourceSrc?: string; repeat?: [number, number] } | null;
     textureSrc?: string;
+    sourceTextureSrc?: string;
     repeat?: [number, number];
     uvRotation?: number;
     roughness?: number;
     metallic?: number;
+    layout?: 'grid' | 'brick' | 'herringbone';
+    tileSizeMm?: { width?: number; length?: number };
+    groutWidthMm?: number;
+    groutColor?: string;
+    brickOffset?: number;
+    alignment?: 'center' | 'corner' | 'custom';
+    originMm?: { x?: number; z?: number };
+    floorTileSettings?: Record<string, unknown>;
+    tilePatternTextureSrc?: string | null;
+    tilePatternSourceTextureSrc?: string | null;
+    tilePatternLayoutKey?: string | null;
 }
 
 interface MaterialOverrideEntry extends MaterialDefinition {
@@ -59,7 +71,7 @@ function resolveTexturePath(src: string | undefined, assetsDirectory?: string): 
             const parsed = new URL(clean);
             if (!parsed.pathname.startsWith('/assets/')) return null;
             clean = parsed.pathname;
-        } catch (_) {
+        } catch {
             return null;
         }
     }
@@ -110,11 +122,17 @@ function getMaterialUvRotation(definition: MaterialDefinition): number {
     return Number.isFinite(value) ? Math.max(-180, Math.min(180, value)) : 0;
 }
 
-function createTexture(doc: Document, texturePath: string, id: string): Texture {
-    return doc.createTexture(id)
-        .setMimeType(mimeFor(texturePath))
-        .setImage(fs.readFileSync(texturePath));
+function getTilePatternTexturePath(definition: MaterialDefinition, assetsDirectory?: string): string | null {
+    const sourceTexture = getMaterialTextureSource(definition);
+    if (!isFloorTilePatternCurrent(definition, sourceTexture || null)) return null;
+    const texturePath = resolveTexturePath(definition.tilePatternTextureSrc || undefined, assetsDirectory);
+    return texturePath && fs.existsSync(texturePath) ? texturePath : null;
 }
+
+function createTexture(doc: Document, texturePath: string, id: string): Texture {
+    return doc.createTexture(id).setMimeType(mimeFor(texturePath)).setImage(fs.readFileSync(texturePath));
+}
+
 
 function buildBoxProjectedUVs(positions: Float32Array, normals: Float32Array, repeat: [number, number]): Float32Array {
     const uv = new Float32Array((positions.length / 3) * 2);
@@ -133,21 +151,17 @@ function buildBoxProjectedUVs(positions: Float32Array, normals: Float32Array, re
     return uv;
 }
 
-// Uploaded material UVs use the same triangle-based, product-bounds projection
-// as NativeIFCMaterialController. The full IfcProduct bounds are passed when
-// available so a product split across several WebIFC placed geometries does not
-// restart its texture scale at each fragment.
 function buildNormalizedSurfaceUVs(
     positions: Float32Array,
     indices: ArrayLike<number>,
     repeat: [number, number],
     uvRotation = 0,
     projectionBounds: number[] | null = null,
+    tileSettings: MaterialDefinition | null = null,
 ): Float32Array {
     const bounds = projectionBounds || getBoundsFromPositions(positions);
-    return buildFaceProjectedSurfaceUVs(positions, indices, bounds, repeat, uvRotation);
+    return buildFaceProjectedSurfaceUVs(positions, indices, bounds, repeat, uvRotation, tileSettings);
 }
-
 
 function duplicateTriangleVertices(
     positions: Float32Array,
@@ -172,15 +186,10 @@ function duplicateTriangleVertices(
     return { positions: expandedPositions, normals: expandedNormals, indices: expandedIndices };
 }
 
-function computeIfcProductProjectionBounds(
-    ifcApi: WebIFC.IfcAPI,
-    modelId: number,
-    flatMesh: WebIFC.FlatMesh,
-): number[] | null {
+function computeIfcProductProjectionBounds(ifcApi: WebIFC.IfcAPI, modelId: number, flatMesh: WebIFC.FlatMesh): number[] | null {
     const bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
     const geometries = flatMesh?.geometries;
     if (!geometries) return null;
-
     for (let index = 0; index < geometries.size(); index += 1) {
         const placedGeometry = geometries.get(index);
         const geometry = ifcApi.GetGeometry(modelId, placedGeometry.geometryExpressID);
@@ -188,12 +197,7 @@ function computeIfcProductProjectionBounds(
             const vertices = ifcApi.GetVertexArray(geometry.GetVertexData(), geometry.GetVertexDataSize()) as unknown as number[];
             const matrix = Array.from(placedGeometry.flatTransformation) as number[];
             for (let vertex = 0; vertex < vertices.length / 6; vertex += 1) {
-                const point = applyMatrix(
-                    Number(vertices[vertex * 6]),
-                    Number(vertices[vertex * 6 + 1]),
-                    Number(vertices[vertex * 6 + 2]),
-                    matrix,
-                );
+                const point = applyMatrix(Number(vertices[vertex * 6]), Number(vertices[vertex * 6 + 1]), Number(vertices[vertex * 6 + 2]), matrix);
                 bounds[0] = Math.min(bounds[0], point.x);
                 bounds[1] = Math.min(bounds[1], point.y);
                 bounds[2] = Math.min(bounds[2], point.z);
@@ -202,10 +206,9 @@ function computeIfcProductProjectionBounds(
                 bounds[5] = Math.max(bounds[5], point.z);
             }
         } finally {
-            try { geometry.delete(); } catch (_) {}
+            try { geometry.delete(); } catch {}
         }
     }
-
     return bounds.every(Number.isFinite) ? bounds : null;
 }
 
@@ -230,53 +233,36 @@ function expandBounds(bounds: Bounds6, p: { x: number; y: number; z: number }) {
     bounds[5] = Math.max(bounds[5], p.z);
 }
 
-function buildWallContexts(
-    ifcApi: WebIFC.IfcAPI,
-    modelId: number,
-    materialOverrides: Record<string, MaterialOverrideEntry>,
-): Map<number, WallContext> {
+function buildWallContexts(ifcApi: WebIFC.IfcAPI, modelId: number, materialOverrides: Record<string, MaterialOverrideEntry>): Map<number, WallContext> {
     const scopedGlobalIds = new Set(
         Object.entries(materialOverrides)
             .filter(([, value]) => value?.surfaceScope === 'scoped' || ['interior', 'exterior', 'both'].includes(String(value?.surfaceScope)))
-            .map(([globalId]) => globalId)
+            .map(([globalId]) => globalId),
     );
     if (!scopedGlobalIds.size) return new Map();
-
     const wallExpressIds = new Set<number>();
     for (const type of [WebIFC.IFCWALL, WebIFC.IFCWALLSTANDARDCASE]) {
         const ids = ifcApi.GetLineIDsWithType(modelId, type) as any;
         for (const id of (Array.from(ids || []) as unknown[])) wallExpressIds.add(Number(id));
     }
-
     const relevantWallIds = new Set<number>();
     for (const globalId of scopedGlobalIds) {
         try {
             const expressId = Number(ifcApi.GetExpressIdFromGuid(modelId, globalId));
             if (wallExpressIds.has(expressId)) relevantWallIds.add(expressId);
-        } catch (_) {
-            // Ignore stale/non-wall material entries.
-        }
+        } catch {}
     }
     if (!relevantWallIds.size) return new Map();
-
-    // Build a compact geometric footprint for all walls so an exterior wall can
-    // be distinguished from an interior partition without relying on triangle
-    // winding. We deliberately collect only wall bounds here; the main pass
-    // still owns all final GLTF geometry creation.
     const wallBounds = new Map<number, Bounds6>();
     const allWallBounds: Bounds6 = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
-
-    const allWallIdsArray = Array.from(wallExpressIds);
-    ifcApi.StreamMeshes(modelId, allWallIdsArray, (flatMesh: WebIFC.FlatMesh) => {
+    ifcApi.StreamMeshes(modelId, Array.from(wallExpressIds), (flatMesh: WebIFC.FlatMesh) => {
         const expressID = Number(flatMesh.expressID);
         if (!wallExpressIds.has(expressID)) return;
-
         let bounds = wallBounds.get(expressID);
         if (!bounds) {
             bounds = [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
             wallBounds.set(expressID, bounds);
         }
-
         const geometries = flatMesh?.geometries;
         if (!geometries) return;
         for (let i = 0; i < geometries.size(); i++) {
@@ -291,18 +277,15 @@ function buildWallContexts(
                     expandBounds(allWallBounds, p);
                 }
             } finally {
-                try { geometry.delete(); } catch (_) {}
+                try { geometry.delete(); } catch {}
             }
         }
     });
-
     if (!Number.isFinite(allWallBounds[0])) return new Map();
-
     const result = new Map<number, WallContext>();
     for (const expressID of relevantWallIds) {
         const bounds = wallBounds.get(expressID);
         if (!bounds || !Number.isFinite(bounds[0])) continue;
-
         const sizeX = bounds[3] - bounds[0];
         const sizeZ = bounds[5] - bounds[2];
         const axis: 0 | 2 = sizeX <= sizeZ ? 0 : 2;
@@ -310,11 +293,6 @@ function buildWallContexts(
         const axisMax = bounds[axis + 3];
         const center = (axisMin + axisMax) * 0.5;
         const thickness = Math.max(axisMax - axisMin, 1e-5);
-
-        // A wall is external when its centre lies near the outer envelope in
-        // the wall thickness direction. Internal partitions have clearance on
-        // both sides of the overall wall envelope and therefore treat both
-        // faces as interior surfaces.
         const globalMin = allWallBounds[axis];
         const globalMax = allWallBounds[axis + 3];
         const exteriorTolerance = Math.max(thickness * 1.5, 0.05);
@@ -323,16 +301,7 @@ function buildWallContexts(
         const isExterior = nearMinBoundary || nearMaxBoundary;
         const globalCenter = (globalMin + globalMax) * 0.5;
         const interiorIsMinSide = globalCenter <= center;
-
-        result.set(expressID, {
-            axis,
-            axisMin,
-            axisMax,
-            center,
-            thickness,
-            isExterior,
-            interiorIsMinSide,
-        });
+        result.set(expressID, { axis, axisMin, axisMax, center, thickness, isExterior, interiorIsMinSide });
     }
     return result;
 }
@@ -368,27 +337,18 @@ function createMaterialFromDefinition(
 ): { material: any; texture: Texture | null } {
     const [r, g, b] = Array.isArray(definition.rgb) ? definition.rgb : [sourceColor[0], sourceColor[1], sourceColor[2]];
     const alpha = sourceColor[3] === 0 || sourceColor[3] === undefined ? 1 : sourceColor[3];
-
     let texture: Texture | null = null;
     if ((definition.kind === 'fabric' || definition.kind === 'texture') && getMaterialTextureSource(definition)) {
-        const texturePath = resolveTexturePath(getMaterialTextureSource(definition), assetsDirectory);
-        if (texturePath) {
-            texture = createTexture(doc, texturePath, `Tex_${idPrefix}_${definition.texture?.id || 'material'}`);
-        }
+        const generatedPatternPath = getTilePatternTexturePath(definition, assetsDirectory);
+        const texturePath = generatedPatternPath || resolveTexturePath(getMaterialTextureSource(definition), assetsDirectory);
+        if (texturePath) texture = createTexture(doc, texturePath, `Tex_${idPrefix}_${definition.texture?.id || 'material'}`);
     }
-
-    // An image-based fabric/tile already carries its base color. Use white as
-    // the factor (as NativeIFCMaterialController does in the editor) rather than
-    // multiplying by the catalog's sampled HEX value a second time.
-    const baseFactor: [number, number, number, number] = texture
-        ? [1, 1, 1, alpha]
-        : [r, g, b, alpha];
+    const baseFactor: [number, number, number, number] = texture ? [1, 1, 1, alpha] : [r, g, b, alpha];
     const material = doc.createMaterial(idPrefix)
         .setBaseColorFactor(baseFactor)
         .setDoubleSided(true)
         .setRoughnessFactor(definition.roughness ?? 0.8)
         .setMetallicFactor(definition.metallic ?? 0.0);
-
     if (texture) material.setBaseColorTexture(texture);
     return { material, texture };
 }
@@ -404,16 +364,22 @@ function addTrianglePrimitive(
     definition: MaterialDefinition,
     assetsDirectory: string | undefined,
     nodeName: string,
+    projectionBounds: number[] | null = null,
 ): void {
     if (!positions.length) return;
     const positionArray = new Float32Array(positions);
     const normalArray = new Float32Array(normals);
-    const texturePath = (definition.kind === 'fabric' || definition.kind === 'texture')
+    const sourceTexturePath = (definition.kind === 'fabric' || definition.kind === 'texture')
         ? resolveTexturePath(getMaterialTextureSource(definition), assetsDirectory)
         : null;
+    const generatedPatternPath = (definition.kind === 'fabric' || definition.kind === 'texture')
+        ? getTilePatternTexturePath(definition, assetsDirectory)
+        : null;
+    const texturePath = generatedPatternPath || sourceTexturePath;
     const repeat = texturePath ? getMaterialTextureRepeat(definition) : [1, 1] as [number, number];
-    const uv = texturePath
-        ? buildNormalizedSurfaceUVs(positionArray, indices, repeat, getMaterialUvRotation(definition))
+    const hasTexture = Boolean(texturePath);
+    const uv = hasTexture
+        ? buildNormalizedSurfaceUVs(positionArray, indices, repeat, getMaterialUvRotation(definition), projectionBounds, generatedPatternPath ? definition : null)
         : buildBoxProjectedUVs(positionArray, normalArray, repeat);
     const indexAccessor = doc.createAccessor().setType(Accessor.Type.SCALAR).setArray(new Uint32Array(indices)).setBuffer(buffer);
     const positionAccessor = doc.createAccessor().setType(Accessor.Type.VEC3).setArray(positionArray).setBuffer(buffer);
@@ -429,43 +395,22 @@ function addTrianglePrimitive(
     const gltfMesh = doc.createMesh(`Mesh_${nodeName}`).addPrimitive(primitive);
     const geometryNode = doc.createNode(`Geom_${nodeName}`).setMesh(gltfMesh);
     rootNode.addChild(geometryNode);
-    // Keep texture owned by the document graph; no explicit destroy needed.
     void texture;
 }
 
-/**
- * Opening elements are subtraction volumes, not visible building surfaces.
- * web-ifc can stream their meshes independently even when the host wall's
- * Body geometry already has the opening applied. Exporting those cutter meshes
- * makes them visible/solid again in the GLB and, more importantly, turns the
- * doorway into an obstacle for Recast. IfcSpace solids are also semantic volumes,
- * not renderable physical walls/floors, and must not enter the output mesh.
- */
-function getNonRenderableIfcTypeName(
-    ifcApi: WebIFC.IfcAPI,
-    modelId: number,
-    expressID: number,
-): string | null {
+function getNonRenderableIfcTypeName(ifcApi: WebIFC.IfcAPI, modelId: number, expressID: number): string | null {
     try {
         const typeCode = ifcApi.GetLineType(modelId, expressID);
         const rawName = ifcApi.GetNameFromTypeCode(typeCode);
         const typeName = String(rawName || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
         if (typeName.startsWith('IFCOPENING') || typeName === 'IFCSPACE') return typeName;
-    } catch (_) {
-        // If an older/unusual IFC schema cannot resolve the type name, preserve
-        // its geometry rather than accidentally hiding an otherwise valid element.
-    }
+    } catch {}
     return null;
 }
 
-
 type DefaultVisualSurfaceKind = 'wall' | 'floor';
 
-function getIfcVisualSurfaceKind(
-    ifcApi: WebIFC.IfcAPI,
-    modelId: number,
-    expressID: number,
-): DefaultVisualSurfaceKind | null {
+function getIfcVisualSurfaceKind(ifcApi: WebIFC.IfcAPI, modelId: number, expressID: number): DefaultVisualSurfaceKind | null {
     try {
         const typeCode = ifcApi.GetLineType(modelId, expressID);
         const typeName = String(ifcApi.GetNameFromTypeCode(typeCode) || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -479,24 +424,15 @@ function getIfcVisualSurfaceKind(
             const line: any = ifcApi.GetLine(modelId, expressID);
             const predefined = String(line?.PredefinedType?.value ?? line?.PredefinedType ?? '').toUpperCase();
             const objectName = String(line?.Name?.value ?? line?.Name ?? '').toLowerCase();
-            // IFC2x3/older authoring tools often leave PredefinedType unset.
-            // In that case only a clearly named floor/landing slab gets the
-            // default tile map; roof and balcony concrete decks stay untouched.
             if (predefined === 'FLOOR' || predefined === 'BASESLAB' || predefined === 'LANDING') return 'floor';
             if (!predefined && /\b(main\s+)?floor\b|\blanding\b/.test(objectName) && !/roof|balcony|deck/.test(objectName)) return 'floor';
             return null;
         }
-    } catch (_) {
-        // Unknown schemas/types keep the original, untextured IFC appearance.
-    }
+    } catch {}
     return null;
 }
 
-function getDefaultVisualTexture(
-    doc: Document,
-    kind: DefaultVisualSurfaceKind,
-    cache: Map<string, Texture>,
-): Texture | null {
+function getDefaultVisualTexture(doc: Document, kind: DefaultVisualSurfaceKind, cache: Map<string, Texture>): Texture | null {
     const cached = cache.get(kind);
     if (cached) return cached;
     const assetName = kind === 'wall' ? 'ifc-wall-plaster.png' : 'ifc-floor-tile.png';
@@ -516,7 +452,7 @@ export function extractGeometry(
     doc: Document,
     buffer: Buffer,
     nodeName: string,
-    options?: ExtractGeometryOptions
+    options?: ExtractGeometryOptions,
 ): Node {
     const rootNode = doc.createNode(nodeName);
     const structuralEdits = options?.structuralEdits;
@@ -543,17 +479,8 @@ export function extractGeometry(
         const hasImageFinish = Boolean(materialOverride
             && (materialOverride.kind === 'fabric' || materialOverride.kind === 'texture')
             && getMaterialTextureSource(materialOverride));
-        // Match the editor's single product-wide UV frame even when WebIFC
-        // streams one IFC element as several placed geometries. This pre-pass
-        // runs only for authored image finishes; untouched IFC geometry pays no cost.
-        const productProjectionBounds = hasImageFinish
-            ? computeIfcProductProjectionBounds(ifcApi, modelId, flatMesh)
-            : null;
-        // Apply subtle default finishes only to unmodified structural walls and
-        // floor-like IFC surfaces. Designer-selected material overrides win.
-        const defaultVisualSurfaceKind = materialOverride
-            ? null
-            : getIfcVisualSurfaceKind(ifcApi, modelId, Number(flatMesh.expressID));
+        const productProjectionBounds = hasImageFinish ? computeIfcProductProjectionBounds(ifcApi, modelId, flatMesh) : null;
+        const defaultVisualSurfaceKind = materialOverride ? null : getIfcVisualSurfaceKind(ifcApi, modelId, Number(flatMesh.expressID));
         const size = flatMesh.geometries.size();
         const wallContext = materialOverride && wallContexts.get(Number(flatMesh.expressID));
 
@@ -569,7 +496,7 @@ export function extractGeometry(
 
             try {
                 for (let v = 0; v < numVertices; v++) {
-                    const rawX = verticesWASM[v * 6 + 0];
+                    const rawX = verticesWASM[v * 6];
                     const rawY = verticesWASM[v * 6 + 1];
                     const rawZ = verticesWASM[v * 6 + 2];
                     const bakedPos = applyMatrix(rawX, rawY, rawZ, matrix);
@@ -590,70 +517,29 @@ export function extractGeometry(
                 if (wallContext && isScopedOverride(materialOverride)) {
                     const requested = getRequestedSurfaceDefinitions(materialOverride);
                     const requestedBySide = new Map<'interior' | 'exterior', MaterialDefinition>();
-
-                    for (const entry of requested) {
-                        requestedBySide.set(entry.side, entry.definition);
-                    }
-
-                    // Build ONE complete wall primitive set. A scoped finish changes
-                    // only the requested surface; the opposite wall face and all
-                    // non-side geometry must remain present with the original IFC
-                    // appearance. The previous implementation emitted only the
-                    // requested face and therefore made the opposite face disappear
-                    // in the 360 render.
+                    for (const entry of requested) requestedBySide.set(entry.side, entry.definition);
                     const buckets = new Map<string, {
                         positions: number[];
                         normals: number[];
                         indices: number[];
                         definition: MaterialDefinition;
                     }>();
-
-                    const nativeDefinition: MaterialDefinition = {
-                        rgb: [r, g, b],
-                        roughness: 0.8,
-                        metallic: 0.0,
-                    };
-
+                    const nativeDefinition: MaterialDefinition = { rgb: [r, g, b], roughness: 0.8, metallic: 0.0 };
                     const getBucket = (key: string, definition: MaterialDefinition) => {
                         let bucket = buckets.get(key);
                         if (!bucket) {
-                            bucket = {
-                                positions: [],
-                                normals: [],
-                                indices: [],
-                                definition,
-                            };
+                            bucket = { positions: [], normals: [], indices: [], definition };
                             buckets.set(key, bucket);
                         }
                         return bucket;
                     };
-
-                    const addTriangle = (
-                        bucket: {
-                            positions: number[];
-                            normals: number[];
-                            indices: number[];
-                            definition: MaterialDefinition;
-                        },
-                        ia: number,
-                        ib: number,
-                        ic: number,
-                    ) => {
+                    const addTriangle = (bucket: { positions: number[]; normals: number[]; indices: number[]; definition: MaterialDefinition }, ia: number, ib: number, ic: number) => {
                         for (const index of [ia, ib, ic]) {
-                            bucket.positions.push(
-                                positions[index * 3],
-                                positions[index * 3 + 1],
-                                positions[index * 3 + 2],
-                            );
-                            bucket.normals.push(
-                                normals[index * 3],
-                                normals[index * 3 + 1],
-                                normals[index * 3 + 2],
-                            );
+                            bucket.positions.push(positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]);
+                            bucket.normals.push(normals[index * 3], normals[index * 3 + 1], normals[index * 3 + 2]);
                             bucket.indices.push(bucket.indices.length);
                         }
                     };
-
                     const axis = wallContext.axis;
                     const axisMin = wallContext.axisMin;
                     const axisMax = wallContext.axisMax;
@@ -663,64 +549,35 @@ export function extractGeometry(
                         const ia = Number(indicesWASM[t]);
                         const ib = Number(indicesWASM[t + 1]);
                         const ic = Number(indicesWASM[t + 2]);
-
                         const p0Axis = positions[ia * 3 + axis];
                         const p1Axis = positions[ib * 3 + axis];
                         const p2Axis = positions[ic * 3 + axis];
                         const triCenterAxis = (p0Axis + p1Axis + p2Axis) / 3;
-
                         const e1x = positions[ib * 3] - positions[ia * 3];
                         const e1y = positions[ib * 3 + 1] - positions[ia * 3 + 1];
                         const e1z = positions[ib * 3 + 2] - positions[ia * 3 + 2];
                         const e2x = positions[ic * 3] - positions[ia * 3];
                         const e2y = positions[ic * 3 + 1] - positions[ia * 3 + 1];
                         const e2z = positions[ic * 3 + 2] - positions[ia * 3 + 2];
-
                         const fnx = e1y * e2z - e1z * e2y;
                         const fny = e1z * e2x - e1x * e2z;
                         const fnz = e1x * e2y - e1y * e2x;
                         const fl = Math.hypot(fnx, fny, fnz);
-
                         let side: 'interior' | 'exterior' | null = null;
-
-                        // Only the two large wall faces aligned with the wall
-                        // thickness axis are classified as interior/exterior.
-                        // Header, sill, and other thickness-direction geometry
-                        // continue using the native IFC material.
                         if (fl >= 1e-9) {
-                            const thicknessNormal =
-                                axis === 0
-                                    ? Math.abs(fnx) / fl
-                                    : Math.abs(fnz) / fl;
-
+                            const thicknessNormal = axis === 0 ? Math.abs(fnx) / fl : Math.abs(fnz) / fl;
                             const distMin = Math.abs(triCenterAxis - axisMin);
                             const distMax = Math.abs(triCenterAxis - axisMax);
                             const nearSide = Math.min(distMin, distMax) <= sideTolerance;
-
                             if (thicknessNormal >= 0.65 && nearSide) {
                                 const minSide = distMin <= distMax;
-
-                                if (!wallContext.isExterior) {
-                                    // Interior partition: both physical faces
-                                    // are interior surfaces.
-                                    side = 'interior';
-                                } else {
-                                    const isInteriorFace =
-                                        minSide === wallContext.interiorIsMinSide;
-                                    side = isInteriorFace ? 'interior' : 'exterior';
-                                }
+                                if (!wallContext.isExterior) side = 'interior';
+                                else side = minSide === wallContext.interiorIsMinSide ? 'interior' : 'exterior';
                             }
                         }
-
-                        // If the user requested a scoped side and this triangle is
-                        // that side, render it with the scoped definition. Otherwise
-                        // preserve the original IFC appearance.
                         const overrideDefinition = side ? requestedBySide.get(side) : undefined;
                         const definition = overrideDefinition || nativeDefinition;
-                        const bucketKey = overrideDefinition
-                            ? `override:${side}`
-                            : 'native';
-
+                        const bucketKey = overrideDefinition ? `override:${side}` : 'native';
                         addTriangle(getBucket(bucketKey, definition), ia, ib, ic);
                     }
 
@@ -738,43 +595,116 @@ export function extractGeometry(
                             `${flatMesh.expressID}_${i}_${key.replace(/[^a-zA-Z0-9_-]/g, '_')}`,
                         );
                     }
+                    continue;
+                }
 
+                const generatedPatternPath = materialOverride ? getTilePatternTexturePath(materialOverride, assetsDirectory) : null;
+                if (generatedPatternPath && materialOverride) {
+                    const patternPositions: number[] = [];
+                    const patternNormals: number[] = [];
+                    const patternIndices: number[] = [];
+                    const nativePositions: number[] = [];
+                    const nativeNormals: number[] = [];
+                    const nativeIndices: number[] = [];
+                    const productTopY = Number(productProjectionBounds?.[4]);
+                    const localBounds = getBoundsFromPositions(positions);
+                    const topY = Number.isFinite(productTopY) ? productTopY : Number(localBounds?.[4]);
+                    const verticalSpan = Number(productProjectionBounds?.[4]) - Number(productProjectionBounds?.[1]);
+                    const topTolerance = Math.max(0.015, (Number.isFinite(verticalSpan) ? verticalSpan : 0) * 0.12);
+                    for (let triangle = 0; triangle < indicesWASM.length; triangle += 3) {
+                        const ia = Number(indicesWASM[triangle]);
+                        const ib = Number(indicesWASM[triangle + 1]);
+                        const ic = Number(indicesWASM[triangle + 2]);
+                        const a = [positions[ia * 3], positions[ia * 3 + 1], positions[ia * 3 + 2]];
+                        const b = [positions[ib * 3], positions[ib * 3 + 1], positions[ib * 3 + 2]];
+                        const c = [positions[ic * 3], positions[ic * 3 + 1], positions[ic * 3 + 2]];
+                        const e1 = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
+                        const e2 = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+                        const nx = e1[1] * e2[2] - e1[2] * e2[1];
+                        const ny = e1[2] * e2[0] - e1[0] * e2[2];
+                        const nz = e1[0] * e2[1] - e1[1] * e2[0];
+                        const normalLength = Math.hypot(nx, ny, nz);
+                        const centerY = (a[1] + b[1] + c[1]) / 3;
+                        const isTopFloorFace = normalLength > 1e-9
+                            && Math.abs(ny) / normalLength >= 0.65
+                            && Number.isFinite(topY)
+                            && centerY >= topY - topTolerance;
+                        const targetPositions = isTopFloorFace ? patternPositions : nativePositions;
+                        const targetNormals = isTopFloorFace ? patternNormals : nativeNormals;
+                        const targetIndices = isTopFloorFace ? patternIndices : nativeIndices;
+                        for (const index of [ia, ib, ic]) {
+                            targetPositions.push(positions[index * 3], positions[index * 3 + 1], positions[index * 3 + 2]);
+                            targetNormals.push(normals[index * 3], normals[index * 3 + 1], normals[index * 3 + 2]);
+                            targetIndices.push(targetIndices.length);
+                        }
+                    }
+                    if (patternPositions.length) {
+                        addTrianglePrimitive(
+                            doc,
+                            buffer,
+                            rootNode,
+                            patternPositions,
+                            patternNormals,
+                            patternIndices,
+                            [1, 1, 1, safeAlpha],
+                            materialOverride,
+                            assetsDirectory,
+                            `${flatMesh.expressID}_${i}_floor_pattern`,
+                            productProjectionBounds,
+                        );
+                    }
+                    if (nativePositions.length) {
+                        const nativeDefinition: MaterialDefinition = {
+                            kind: 'color',
+                            rgb: [r, g, b],
+                            roughness: 0.86,
+                            metallic: 0,
+                        };
+                        addTrianglePrimitive(
+                            doc,
+                            buffer,
+                            rootNode,
+                            nativePositions,
+                            nativeNormals,
+                            nativeIndices,
+                            [r, g, b, safeAlpha],
+                            nativeDefinition,
+                            assetsDirectory,
+                            `${flatMesh.expressID}_${i}_slab_sides`,
+                            productProjectionBounds,
+                        );
+                    }
                     continue;
                 }
 
                 const [finalR, finalG, finalB] = materialOverride ? materialOverride.rgb : [r, g, b];
-                // Uploaded materials interpret repeat X/Y across the whole IFC
-                // product, matching the element-wide editor preview. Built-in
-                // visual materials retain their original world-space UV scale.
                 const materialTexturePath = materialOverride && (materialOverride.kind === 'fabric' || materialOverride.kind === 'texture')
                     ? resolveTexturePath(getMaterialTextureSource(materialOverride), assetsDirectory)
                     : null;
+                const activeTexturePath = materialTexturePath;
                 const defaultRepeat: [number, number] = defaultVisualSurfaceKind === 'floor' ? [0.62, 0.62] : [1, 1];
-                const repeat = materialTexturePath ? getMaterialTextureRepeat(materialOverride!) : defaultRepeat;
-                // Per-face projection can choose different UV axes for slab tops
-                // and vertical returns. Duplicate the indexed triangles so a
-                // shared IFC vertex can carry a different UV on each face.
-                const expanded = materialTexturePath
+                const repeat = activeTexturePath ? getMaterialTextureRepeat(materialOverride!) : defaultRepeat;
+                const expanded = activeTexturePath
                     ? duplicateTriangleVertices(positions, normals, indicesWASM)
                     : null;
                 const renderPositions = expanded?.positions || positions;
                 const renderNormals = expanded?.normals || normals;
                 const renderIndices = expanded?.indices || new Uint32Array(indicesWASM);
-                const uv = materialTexturePath
+                const uv = activeTexturePath
                     ? buildNormalizedSurfaceUVs(
                         renderPositions,
                         renderIndices,
                         repeat,
                         getMaterialUvRotation(materialOverride!),
                         productProjectionBounds,
+                        generatedPatternPath ? materialOverride : null,
                     )
                     : buildBoxProjectedUVs(renderPositions, renderNormals, repeat);
                 const indexAccessor = doc.createAccessor().setType(Accessor.Type.SCALAR).setArray(renderIndices).setBuffer(buffer);
                 const positionAccessor = doc.createAccessor().setType(Accessor.Type.VEC3).setArray(renderPositions).setBuffer(buffer);
                 const normalAccessor = doc.createAccessor().setType(Accessor.Type.VEC3).setArray(renderNormals).setBuffer(buffer);
                 const uvAccessor = doc.createAccessor().setType(Accessor.Type.VEC2).setArray(uv).setBuffer(buffer);
-
-                const textureBaseFactor = materialTexturePath
+                const textureBaseFactor = activeTexturePath
                     ? getIfcTextureBaseColorFactor(materialOverride!.rgb)
                     : [finalR, finalG, finalB] as [number, number, number];
                 const material = doc.createMaterial(`Mat_${flatMesh.expressID}_${i}`)
@@ -792,8 +722,8 @@ export function extractGeometry(
                     }
                 }
 
-                if (materialTexturePath && materialOverride) {
-                    material.setBaseColorTexture(createTexture(doc, materialTexturePath, `Tex_${materialOverride.texture?.id || flatMesh.expressID}_${i}`));
+                if (activeTexturePath && materialOverride) {
+                    material.setBaseColorTexture(createTexture(doc, activeTexturePath, `Tex_${materialOverride.texture?.id || flatMesh.expressID}_${i}`));
                 }
 
                 const primitive = doc.createPrimitive()
@@ -802,23 +732,19 @@ export function extractGeometry(
                     .setAttribute('TEXCOORD_0', uvAccessor)
                     .setIndices(indexAccessor)
                     .setMaterial(material);
-
                 const gltfMesh = doc.createMesh(`Mesh_${flatMesh.expressID}_${i}`).addPrimitive(primitive);
                 const geometryNode = doc.createNode(`Geom_${flatMesh.expressID}_${i}`).setMesh(gltfMesh);
                 rootNode.addChild(geometryNode);
             } finally {
-                try { geometry.delete(); } catch (_) {}
+                try { geometry.delete(); } catch {}
             }
         }
     });
 
     if (skippedIfcTypes.size) {
-        const summary = Array.from(skippedIfcTypes.entries())
-            .map(([typeName, count]) => `${typeName}=${count}`)
-            .join(', ');
+        const summary = Array.from(skippedIfcTypes.entries()).map(([typeName, count]) => `${typeName}=${count}`).join(', ');
         console.info(`[IFC Geometry] Excluded non-renderable semantic/cutter meshes: ${summary}`);
     }
-
     if (texturedWallMeshes || texturedFloorMeshes) {
         console.log(`[VisualMaterials] Applied subtle procedural finishes to ${texturedWallMeshes} IFC wall mesh(es) and ${texturedFloorMeshes} IFC floor mesh(es).`);
     }
