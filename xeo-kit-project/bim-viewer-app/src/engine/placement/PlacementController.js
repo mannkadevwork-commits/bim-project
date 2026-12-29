@@ -1,5 +1,5 @@
 import { WALL_IFC_CLASSES } from '../utils/constants';
-import { classifyWallHost, createWallHostPlacement, isVerticalWallNormal, resolveWallPlacementIntent, validateWallMountedFootprint } from './wallHostPlacement.mjs';
+import { classifyWallHost, classifyCeilingHost, createWallHostPlacement, createCeilingHostPlacement, isVerticalWallNormal, resolveAssetMountingIntent, resolveWallPlacementIntent, validateWallMountedFootprint } from './wallHostPlacement.mjs';
 
 export const resolveCollisionFreePosition = (pos, projectStateRef, minDistance = 0.9) => {
   const furniture = projectStateRef.current.furniture || [];
@@ -59,20 +59,33 @@ export const getWallSnapData = (viewerRef, canvasPos) => {
 
 
 
-const resolveWallStandoff = (asset = {}) => {
-  const explicit = Number(asset.wallMountOffset ?? asset.wall_mount_offset);
-  if (Number.isFinite(explicit) && explicit > 0) return Math.min(0.35, explicit);
-  const dimensions = asset.dimensions || asset.size || {};
+const readMountingAttributes = (asset = {}) => {
+  const raw = asset.attributes ?? asset.catalogAttributes ?? asset.catalog_attributes;
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw;
+  if (typeof raw === 'string' && raw.trim()) {
+    try { const parsed = JSON.parse(raw); return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}; }
+    catch (_) { return {}; }
+  }
+  return {};
+};
+
+const resolveWallStandoff = (asset = {}, intent = {}) => {
+  const attributes = readMountingAttributes(asset);
+  const dimensions = asset.dimensions || asset.size || attributes.dimensions || {};
   const depth = Number(
-    asset.wallMountDepth ?? asset.wall_mount_depth ??
-    asset.depth ?? dimensions.depth ?? dimensions.z ??
+    intent.wallMountDepth ?? asset.wallMountDepth ?? asset.wall_mount_depth ??
+    attributes.wallMountDepth ?? attributes.wall_mount_depth ?? asset.depth ?? attributes.depth ?? dimensions.depth ?? dimensions.z ??
     (Array.isArray(dimensions) ? dimensions[2] : NaN)
   );
-  const isWallArt = asset.isWallArt === true || asset.assetCategory === 'wall-art' || asset.asset_category === 'wall-art';
-  // A painting should sit close to the wall. Larger wall-mounted fixtures keep
-  // the more generous legacy clearance so housings and shades cannot intersect.
+  const isWallArt = intent.isWallArt === true || asset.isWallArt === true || asset.assetCategory === 'wall-art' || asset.asset_category === 'wall-art';
+  const configuredGap = Number(
+    intent.wallMountOffset ?? asset.wallMountOffset ?? asset.wall_mount_offset ?? attributes.wallMountOffset ?? attributes.wall_mount_offset
+  );
+  const gap = Number.isFinite(configuredGap) && configuredGap >= 0
+    ? Math.min(0.35, configuredGap)
+    : (isWallArt ? 0.006 : 0.012);
   return Number.isFinite(depth) && depth > 0
-    ? Math.min(0.35, Math.max(0.008, depth / 2 + (isWallArt ? 0.006 : 0.012)))
+    ? Math.min(0.35, Math.max(0.008, depth / 2 + gap))
     : (isWallArt ? 0.012 : 0.06);
 };
 
@@ -117,7 +130,7 @@ export const getWallHostData = (viewerRef, canvasPos, asset = {}) => {
   if (!classification.accepted) return null;
 
   const isGLBAsset = String(asset.file_type || asset.fileType || asset.url || '').toLowerCase().includes('glb');
-  const wallIntent = resolveWallPlacementIntent(asset);
+  const wallIntent = resolveAssetMountingIntent(asset) || resolveWallPlacementIntent(asset);
   const isWallArt = wallIntent?.isWallArt === true || asset.isWallArt === true || asset.assetCategory === 'wall-art' || asset.asset_category === 'wall-art';
   const attributes = asset.attributes && typeof asset.attributes === 'object' ? asset.attributes : {};
   const axisExplicit = asset.wallMountForwardAxisExplicit === true || attributes.wallMountForwardAxisExplicit === true;
@@ -138,7 +151,11 @@ export const getWallHostData = (viewerRef, canvasPos, asset = {}) => {
     confidence: classification.confidence,
     reason: classification.reason,
     forwardAxis,
-    standoff: resolveWallStandoff(asset),
+    standoff: resolveWallStandoff(asset, wallIntent || {}),
+    mountDepth: Number(wallIntent?.wallMountDepth ?? asset.wallMountDepth ?? asset.wall_mount_depth ?? asset.depth ?? 0),
+    mountGap: Number.isFinite(Number(wallIntent?.wallMountOffset ?? asset.wallMountOffset ?? asset.wall_mount_offset))
+      ? Number(wallIntent?.wallMountOffset ?? asset.wallMountOffset ?? asset.wall_mount_offset)
+      : (isWallArt ? 0.006 : 0.012),
   });
   if (!placement) return null;
 
@@ -154,6 +171,76 @@ export const getWallHostData = (viewerRef, canvasPos, asset = {}) => {
     wallEntityId: String(entity.id),
     wallEntityModelId: model?.id || entity.modelId || null,
     wallGlobalId: metaObject && /^ifc/i.test(String(metaObject.type || metaObject.ifcType || ''))
+      ? String(metaObject.globalId || metaObject.id || entity.id)
+      : null,
+    snapped: true,
+  };
+};
+
+/** Resolve a verified ceiling underside as a persistent mount host for GLB fixtures. */
+export const getCeilingHostData = (viewerRef, canvasPos, asset = {}) => {
+  const viewer = viewerRef?.current;
+  if (!viewer || !canvasPos) return null;
+
+  let pick = null;
+  try { pick = viewer.scene.pick({ canvasPos, pickSurface: true }); } catch (_) { return null; }
+  const entity = pick?.entity;
+  const position = pick?.worldPos;
+  const normal = pick?.worldNormal;
+  if (!entity || !position || !normal || Number(normal[1]) > -0.65) return null;
+
+  const metaObject = viewer.metaScene?.metaObjects?.[entity.id] ||
+    viewer.metaScene?.metaObjects?.[String(entity.id)] || null;
+  const model = entity.model || viewer.scene?.models?.[entity.modelId] || null;
+  const modelMeta = {
+    ...(model?._assetMeta || {}),
+    fileType: model?._assetMeta?.fileType || model?._assetMeta?.assetFormat || model?.fileType || null,
+    name: model?._assetMeta?.name || model?.name || null,
+  };
+  const classification = classifyCeilingHost({
+    entityId: entity.id,
+    entityName: metaObject?.name || entity.name || entity.id,
+    entityType: metaObject?.type || metaObject?.ifcType || entity.type,
+    modelMeta,
+    aabb: entity.aabb || entity.worldAABB || entity.bounds || null,
+  });
+  if (!classification.accepted) return null;
+
+  const intent = resolveAssetMountingIntent(asset) || asset;
+  const attributes = asset.attributes && typeof asset.attributes === 'object' ? asset.attributes : {};
+  const mountDepth = Number(
+    intent.ceilingMountDepth ?? asset.ceilingMountDepth ?? asset.ceiling_mount_depth ?? attributes.ceilingMountDepth ?? attributes.ceiling_mount_depth ??
+    asset.depth ?? asset.dimensions?.depth ?? asset.dimensions?.height ?? attributes.depth ?? 0
+  );
+  const offsetValue = Number(
+    intent.ceilingMountOffset ?? asset.ceilingMountOffset ?? asset.ceiling_mount_offset ?? attributes.ceilingMountOffset ?? attributes.ceiling_mount_offset ?? 0.012
+  );
+  const mountAxis = intent.ceilingMountAxis || asset.ceilingMountAxis || attributes.ceilingMountAxis || '+Y';
+  const lengthAxis = intent.ceilingLengthAxis || asset.ceilingLengthAxis || attributes.ceilingLengthAxis || '+X';
+  const placement = createCeilingHostPlacement({
+    position,
+    normal,
+    entityId: entity.id,
+    modelId: model?.id || entity.modelId || null,
+    globalId: metaObject && /^ifc/i.test(String(metaObject.type || metaObject.ifcType || ''))
+      ? (metaObject.globalId || metaObject.id || entity.id)
+      : null,
+    hostType: classification.hostType,
+    bounds: classification.bounds,
+    confidence: classification.confidence,
+    reason: classification.reason,
+    mountingAxis: mountAxis,
+    lengthAxis,
+    mountDepth: Number.isFinite(mountDepth) && mountDepth > 0 ? mountDepth : 0,
+    offset: Number.isFinite(offsetValue) && offsetValue >= 0 ? offsetValue : 0.012,
+  });
+  if (!placement) return null;
+
+  return {
+    ...placement,
+    ceilingEntityId: String(entity.id),
+    ceilingEntityModelId: model?.id || entity.modelId || null,
+    ceilingGlobalId: metaObject && /^ifc/i.test(String(metaObject.type || metaObject.ifcType || ''))
       ? String(metaObject.globalId || metaObject.id || entity.id)
       : null,
     snapped: true,

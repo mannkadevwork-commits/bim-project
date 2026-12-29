@@ -4,7 +4,7 @@ import { Eye, EyeOff, Layers3, Building2 } from 'lucide-react';
 const OPTIONS = [
   { id: 'room-cutaway', label: 'Cutaway', Icon: EyeOff, title: 'Show the selected room and hide the nearest wall side panels for a clean, solid interior view.' },
   { id: 'room-only', label: 'Room', Icon: Eye, title: 'Show this room with all of its walls, floor, doors, windows and furniture.' },
-  { id: 'ghost-surroundings', label: 'Ghost', Icon: Layers3, title: 'Keep neighbouring rooms visible as faint, non-selectable context.' },
+  { id: 'ghost-surroundings', label: 'Context', Icon: Layers3, title: 'Show neighbouring building geometry as a very faint 6% opacity, non-selectable context layer. This is surrounding geometry, not a floor or wall texture reflection.' },
   { id: 'full-building', label: 'Building', Icon: Building2, title: 'Show the entire building normally.' },
 ];
 
@@ -39,7 +39,7 @@ export const RoomVisibilityControls = ({ mode = 'room-cutaway', onChange, compac
     </div>
     {!compact && (
       <p className={`mt-2 text-[9px] leading-4 ${isDarkMode ? 'text-slate-500' : 'text-slate-400'}`}>
-        Room view keeps the architectural envelope. Ghost and Building add surrounding context.
+        Room and Cutaway focus on the selected room. Context and Building add surrounding geometry.
       </p>
     )}
   </div>

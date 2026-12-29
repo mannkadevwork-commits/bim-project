@@ -1,0 +1,1157 @@
+[
+  {
+    "id": "uploaded-a4ae78f11ec560cd",
+    "name": "HCI Floor Pattern 20997e4b",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_532ceb025f83d2f0c0fe.png",
+    "texturePath": "/assets/materials/uploaded_532ceb025f83d2f0c0fe.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T10:14:12.514Z"
+  },
+  {
+    "id": "uploaded-23af2102ed156ab0",
+    "name": "HCI Floor Pattern eef4b19d",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_6b7e8ef7a54c4f385ef3.png",
+    "texturePath": "/assets/materials/uploaded_6b7e8ef7a54c4f385ef3.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T10:14:10.083Z"
+  },
+  {
+    "id": "uploaded-4228db3c7ee9cae1",
+    "name": "HCI Floor Pattern 20997e4b",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_bdf2f78ee08afa9b0d6d.png",
+    "texturePath": "/assets/materials/uploaded_bdf2f78ee08afa9b0d6d.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T10:14:05.473Z"
+  },
+  {
+    "id": "uploaded-3c3857ad886bf409",
+    "name": "HCI Floor Pattern 73d67d47",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_d2902d9da6c09fef9620.png",
+    "texturePath": "/assets/materials/uploaded_d2902d9da6c09fef9620.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T10:14:00.809Z"
+  },
+  {
+    "id": "uploaded-d455a961ce6ec04b",
+    "name": "HCI Floor Pattern cd031142",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_361ca7d417a73e1fb2dc.png",
+    "texturePath": "/assets/materials/uploaded_361ca7d417a73e1fb2dc.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T10:13:59.196Z"
+  },
+  {
+    "id": "uploaded-89a22714bd4399f8",
+    "name": "HCI Floor Pattern d6639a28",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_a2dfb6e410d8a9f022fc.png",
+    "texturePath": "/assets/materials/uploaded_a2dfb6e410d8a9f022fc.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T10:13:56.997Z"
+  },
+  {
+    "id": "uploaded-619d144b4d78abd6",
+    "name": "HCI Floor Pattern 73d67d47",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_3e6a0d073490ec909546.png",
+    "texturePath": "/assets/materials/uploaded_3e6a0d073490ec909546.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T10:13:51.998Z"
+  },
+  {
+    "id": "uploaded-63eeedcaed9b1018",
+    "name": "HCI Floor Pattern 5702f983",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_5f9198c74b078f544844.png",
+    "texturePath": "/assets/materials/uploaded_5f9198c74b078f544844.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T10:13:48.807Z"
+  },
+  {
+    "id": "uploaded-71d29a6894730523",
+    "name": "HCI Floor Pattern ad125917",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_def42e9000c0a31da757.png",
+    "texturePath": "/assets/materials/uploaded_def42e9000c0a31da757.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T10:13:43.926Z"
+  },
+  {
+    "id": "uploaded-bbf7484c60bdd2b0",
+    "name": "HCI Floor Pattern 2ce5ba48",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_a363d2ac98bafcf432c4.png",
+    "texturePath": "/assets/materials/uploaded_a363d2ac98bafcf432c4.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T10:13:35.923Z"
+  },
+  {
+    "id": "uploaded-8c15bd002d4e6b52",
+    "name": "HCI Floor Pattern 2ce5ba48",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_4fab10f1a2b9d836189a.png",
+    "texturePath": "/assets/materials/uploaded_4fab10f1a2b9d836189a.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T09:20:07.367Z"
+  },
+  {
+    "id": "uploaded-217c0961ff42c70c",
+    "name": "HCI Floor Pattern 96a664bc",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_db7cb26811accd97f34c.png",
+    "texturePath": "/assets/materials/uploaded_db7cb26811accd97f34c.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T08:47:58.664Z"
+  },
+  {
+    "id": "uploaded-ac61def8ec336770",
+    "name": "HCI Floor Pattern 0cab1fd9",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_8556834adf3f4656f05a.png",
+    "texturePath": "/assets/materials/uploaded_8556834adf3f4656f05a.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T08:47:51.267Z"
+  },
+  {
+    "id": "uploaded-91c3ce5f76bc3b6b",
+    "name": "HCI Floor Pattern 9a5ef3bd",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_27c9bf3146572642d3b9.png",
+    "texturePath": "/assets/materials/uploaded_27c9bf3146572642d3b9.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T08:47:38.705Z"
+  },
+  {
+    "id": "uploaded-61af1bc5702544c3",
+    "name": "HCI Floor Pattern fd1ef55c",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_86eb93fa9ad373c02899.png",
+    "texturePath": "/assets/materials/uploaded_86eb93fa9ad373c02899.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T08:40:47.003Z"
+  },
+  {
+    "id": "uploaded-0d79c5e14b7ffb5a",
+    "name": "HCI Floor Pattern 3472e420",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_29d2dd9f6ca014b5825f.png",
+    "texturePath": "/assets/materials/uploaded_29d2dd9f6ca014b5825f.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T08:40:39.558Z"
+  },
+  {
+    "id": "uploaded-f1f0a51f45fdc3dd",
+    "name": "HCI Floor Pattern d505cbc9",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_2ef057e42815fa4bf486.png",
+    "texturePath": "/assets/materials/uploaded_2ef057e42815fa4bf486.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T08:35:17.827Z"
+  },
+  {
+    "id": "uploaded-8b19dc942a14ed62",
+    "name": "HCI Floor Pattern b410dd1f",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_dfbc40d61b37a92e4bfe.png",
+    "texturePath": "/assets/materials/uploaded_dfbc40d61b37a92e4bfe.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T08:35:13.848Z"
+  },
+  {
+    "id": "uploaded-515b436276bbe779",
+    "name": "HCI Floor Pattern 2ce5ba48",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_3f78fbf123c2f4996ab0.png",
+    "texturePath": "/assets/materials/uploaded_3f78fbf123c2f4996ab0.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T08:34:23.390Z"
+  },
+  {
+    "id": "uploaded-87f1dd0265ce9ecd",
+    "name": "HCI Floor Pattern 2ce5ba48",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_d1216971b7b0ed010267.png",
+    "texturePath": "/assets/materials/uploaded_d1216971b7b0ed010267.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:46:15.028Z"
+  },
+  {
+    "id": "uploaded-1d45f53f8f30397b",
+    "name": "HCI Floor Pattern 2ce5ba48",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_f860e942c25ae5c6acde.png",
+    "texturePath": "/assets/materials/uploaded_f860e942c25ae5c6acde.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:45:32.022Z"
+  },
+  {
+    "id": "uploaded-006029d921554491",
+    "name": "HCI Floor Pattern e04a887c",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_74fbd2230b19bda7f5b8.png",
+    "texturePath": "/assets/materials/uploaded_74fbd2230b19bda7f5b8.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:15:13.402Z"
+  },
+  {
+    "id": "uploaded-f25e4d5bdb05a1e5",
+    "name": "HCI Floor Pattern 486056d7",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_0ae5a72634156d7a986a.png",
+    "texturePath": "/assets/materials/uploaded_0ae5a72634156d7a986a.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:15:10.843Z"
+  },
+  {
+    "id": "uploaded-28bcd8f9be202bf3",
+    "name": "HCI Floor Pattern e04a887c",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_d5e297b68b0da1afadb5.png",
+    "texturePath": "/assets/materials/uploaded_d5e297b68b0da1afadb5.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:15:07.849Z"
+  },
+  {
+    "id": "uploaded-b7656471ef61baf9",
+    "name": "HCI Floor Pattern cbe8073b",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_b5cb44f1057b1c0d545f.png",
+    "texturePath": "/assets/materials/uploaded_b5cb44f1057b1c0d545f.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:15:05.826Z"
+  },
+  {
+    "id": "uploaded-26a72fe9c0dcb026",
+    "name": "HCI Floor Pattern d90b0ef8",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_0dd9120620bb6d808b07.png",
+    "texturePath": "/assets/materials/uploaded_0dd9120620bb6d808b07.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:15:02.919Z"
+  },
+  {
+    "id": "uploaded-a74c18631f6733bd",
+    "name": "HCI Floor Pattern eda928f2",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_c72786aa06b0997fb7eb.png",
+    "texturePath": "/assets/materials/uploaded_c72786aa06b0997fb7eb.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:14:57.754Z"
+  },
+  {
+    "id": "uploaded-adff34c6e0366210",
+    "name": "HCI Floor Pattern 486056d7",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_83bc99afd8c53b18d38e.png",
+    "texturePath": "/assets/materials/uploaded_83bc99afd8c53b18d38e.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:14:57.621Z"
+  },
+  {
+    "id": "uploaded-da42b026df0137d0",
+    "name": "HCI Floor Pattern c95ec172",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_fa657583490fc3012945.png",
+    "texturePath": "/assets/materials/uploaded_fa657583490fc3012945.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:14:46.649Z"
+  },
+  {
+    "id": "uploaded-32ae5f9d7a32ee01",
+    "name": "HCI Floor Pattern 2ce5ba48",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_c0bd13c87e5d8363aafb.png",
+    "texturePath": "/assets/materials/uploaded_c0bd13c87e5d8363aafb.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:14:35.997Z"
+  },
+  {
+    "id": "uploaded-f125cfa1122fde1a",
+    "name": "HCI Floor Pattern 2ce5ba48",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_e5b18e8f9a3f7366f45c.png",
+    "texturePath": "/assets/materials/uploaded_e5b18e8f9a3f7366f45c.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T07:01:01.504Z"
+  },
+  {
+    "id": "uploaded-bd1077a3704616a9",
+    "name": "HCI Floor Pattern 2ce5ba48",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_486938bd958b1571f4cf.png",
+    "texturePath": "/assets/materials/uploaded_486938bd958b1571f4cf.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T06:38:29.912Z"
+  },
+  {
+    "id": "uploaded-fb981a7ebdc404cb",
+    "name": "HCI Floor Pattern b99cdc2c",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_2f3704668aaf38b7046a.png",
+    "texturePath": "/assets/materials/uploaded_2f3704668aaf38b7046a.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T05:52:57.943Z"
+  },
+  {
+    "id": "uploaded-9978133912a3b025",
+    "name": "HCI Floor Pattern 2ce5ba48",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_96e55b23d621c820bc82.png",
+    "texturePath": "/assets/materials/uploaded_96e55b23d621c820bc82.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T05:52:13.900Z"
+  },
+  {
+    "id": "uploaded-86db969290c2aed8",
+    "name": "HCI Floor Pattern 379e1ad3",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_3f1791456f7fd0391e85.png",
+    "texturePath": "/assets/materials/uploaded_3f1791456f7fd0391e85.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T05:32:53.110Z"
+  },
+  {
+    "id": "uploaded-495b235a95eee033",
+    "name": "HCI Floor Pattern b410dd1f",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_65d82b38dc3dcc3ea6a8.png",
+    "texturePath": "/assets/materials/uploaded_65d82b38dc3dcc3ea6a8.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T05:32:43.104Z"
+  },
+  {
+    "id": "uploaded-bed628109112f872",
+    "name": "HCI Floor Pattern 2ce5ba48",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_b0fe05108444d09f69e6.png",
+    "texturePath": "/assets/materials/uploaded_b0fe05108444d09f69e6.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T05:31:19.916Z"
+  },
+  {
+    "id": "uploaded-70de6b518e4172a1",
+    "name": "HCI Floor Pattern 03738e61",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_76c64c2aad8d6abbf418.png",
+    "texturePath": "/assets/materials/uploaded_76c64c2aad8d6abbf418.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-29T05:29:59.148Z"
+  },
+  {
+    "id": "uploaded-ad43b66dd649258c",
+    "name": "HCI Floor Pattern f2a5218e",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_2754cb5997a03cdd1f25.png",
+    "texturePath": "/assets/materials/uploaded_2754cb5997a03cdd1f25.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:04:00.977Z"
+  },
+  {
+    "id": "uploaded-f4496d80eb21fb36",
+    "name": "HCI Floor Pattern 64580940",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_3fba1b531800058d352e.png",
+    "texturePath": "/assets/materials/uploaded_3fba1b531800058d352e.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:03:47.873Z"
+  },
+  {
+    "id": "uploaded-87fc3e5099ed2738",
+    "name": "HCI Floor Pattern 881c0057",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_1f4a332e12ee893d059f.png",
+    "texturePath": "/assets/materials/uploaded_1f4a332e12ee893d059f.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:03:47.775Z"
+  },
+  {
+    "id": "uploaded-94a0b6053edf1c91",
+    "name": "HCI Floor Pattern 03738e61",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_ece0beab907c0c84213b.png",
+    "texturePath": "/assets/materials/uploaded_ece0beab907c0c84213b.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:03:39.134Z"
+  },
+  {
+    "id": "uploaded-2f440df8d995b309",
+    "name": "HCI Floor Pattern 7c50108c",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_9da8687dbb518d9f78d7.png",
+    "texturePath": "/assets/materials/uploaded_9da8687dbb518d9f78d7.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:03:15.564Z"
+  },
+  {
+    "id": "uploaded-422690095cf7eae1",
+    "name": "HCI Floor Pattern ba06322d",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_86a3a0b111e2d599edf7.png",
+    "texturePath": "/assets/materials/uploaded_86a3a0b111e2d599edf7.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:03:14.091Z"
+  },
+  {
+    "id": "uploaded-92bb1e91e0350b8e",
+    "name": "HCI Floor Pattern 7c50108c",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_16af45fde5f97bd385eb.png",
+    "texturePath": "/assets/materials/uploaded_16af45fde5f97bd385eb.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:03:11.610Z"
+  },
+  {
+    "id": "uploaded-1f55e6c71e8678bc",
+    "name": "HCI Floor Pattern 8b18eab0",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_6203c6c4d4e0c7f2497d.png",
+    "texturePath": "/assets/materials/uploaded_6203c6c4d4e0c7f2497d.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:03:10.262Z"
+  },
+  {
+    "id": "uploaded-c87fbc77cbb09933",
+    "name": "HCI Floor Pattern ba06322d",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_fe2855d70659356b0755.png",
+    "texturePath": "/assets/materials/uploaded_fe2855d70659356b0755.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:02:59.828Z"
+  },
+  {
+    "id": "uploaded-50cc3a57e84e2407",
+    "name": "HCI Floor Pattern ba06322d",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_516964dfb245bc52696b.png",
+    "texturePath": "/assets/materials/uploaded_516964dfb245bc52696b.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:02:26.089Z"
+  },
+  {
+    "id": "uploaded-d2981bd7510cfe8d",
+    "name": "HCI Floor Pattern 6ac9d7d5",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_1510331d4a9ecb7fab3f.png",
+    "texturePath": "/assets/materials/uploaded_1510331d4a9ecb7fab3f.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:02:22.394Z"
+  },
+  {
+    "id": "uploaded-932a2c3f50eb00b0",
+    "name": "HCI Floor Pattern 64fc7b70",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_4b15899345c2eab3946e.png",
+    "texturePath": "/assets/materials/uploaded_4b15899345c2eab3946e.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:01:55.506Z"
+  },
+  {
+    "id": "uploaded-06158caea798858f",
+    "name": "HCI Floor Pattern 6b2e35ac",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_19a1308fc8dcce86b3be.png",
+    "texturePath": "/assets/materials/uploaded_19a1308fc8dcce86b3be.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T15:01:33.342Z"
+  },
+  {
+    "id": "uploaded-4cccef51f9966fb8",
+    "name": "HCI Floor Pattern 64fc7b70",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_27845d45e8f5e76b4a24.png",
+    "texturePath": "/assets/materials/uploaded_27845d45e8f5e76b4a24.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T14:58:40.343Z"
+  },
+  {
+    "id": "uploaded-adf22b944a41e1cc",
+    "name": "HCI Floor Pattern 9e83f07c",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_0cd1699874aee7fda555.png",
+    "texturePath": "/assets/materials/uploaded_0cd1699874aee7fda555.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T14:58:26.916Z"
+  },
+  {
+    "id": "uploaded-99bb9c6af52b6516",
+    "name": "HCI Floor Pattern 9eda1942",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_807c06fbe5ce7019dc4a.png",
+    "texturePath": "/assets/materials/uploaded_807c06fbe5ce7019dc4a.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T14:58:25.444Z"
+  },
+  {
+    "id": "uploaded-242d07a671f327c5",
+    "name": "HCI Floor Pattern 03738e61",
+    "category": "Uploaded Texture",
+    "kind": "texture",
+    "fileName": "uploaded_6e9b786f111a532716ea.png",
+    "texturePath": "/assets/materials/uploaded_6e9b786f111a532716ea.png",
+    "color": "#FFFFFF",
+    "rgb": [
+      1,
+      1,
+      1
+    ],
+    "repeat": [
+      2,
+      2
+    ],
+    "roughness": 0.78,
+    "metallic": 0,
+    "createdAt": "2026-12-28T14:58:09.705Z"
+  }
+]

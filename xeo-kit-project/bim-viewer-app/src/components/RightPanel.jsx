@@ -9,7 +9,7 @@ import { RoomPropertiesPanel } from './RoomPropertiesPanel';
 import { resolveRoomPanelView } from './roomPanelState.mjs';
 import { TransformInspector } from './TransformInspector';
 import { ObjectEditingControls } from './ObjectEditingControls';
-import { WallArtPlacementControls } from './WallArtPlacementControls';
+import { MountedAssetPlacementControls } from './MountedAssetPlacementControls';
 import { FloorTilesWorkflow } from './FloorTilesWorkflow';
 import { classifyEditorSelection, getSelectionContextCopy } from '../engine/assets/selectionContext.mjs';
 
@@ -51,7 +51,7 @@ export const RightPanel = ({
   onBatchTranslate = null, onBatchRotate = null, onBatchScale = null, onBatchAlign = null, onBatchDistribute = null,
   onGroupSelection = null, onUngroupSelection = null, onBrowseMaterials = null, onBrowseFloorMaterials = null,
   floorTileSettings = { repeat: [2, 2], uvRotation: 0 }, onFloorTileSettingsChange = null,
-  smartPlacementDisabledReason = '', smartAssistAvailable = true, onAdjustWallArt = null,
+  smartPlacementDisabledReason = '', smartAssistAvailable = true, onAdjustMountedAsset = null,
 }) => {
   const [propertySubTab, setPropertySubTab] = useState('design');
   const [showSaveLayoutForm, setShowSaveLayoutForm] = useState(false);
@@ -87,6 +87,7 @@ export const RightPanel = ({
     ? projectState?.furniture?.find((item) => String(item?.instanceId || '') === String(selectedAssetId || ''))
     : null;
   const isWallArtSelection = Boolean(selectedFurnitureRecord?.isWallArt || selectedFurnitureRecord?.assetCategory === 'wall-art');
+  const isMountedAssetSelection = Boolean(selectedFurnitureRecord?.surfaceHost || (selectedFurnitureRecord?.wallHost && selectedFurnitureRecord?.wallPlacementKind !== 'opening'));
 
   // Unified State for Transform
   const [liveTransform, setLiveTransform] = useState({ 
@@ -416,7 +417,7 @@ export const RightPanel = ({
                                       <button type="button" onClick={onOpenRoomCeilingDesigner} className="w-full rounded-lg bg-[#ff914d] px-2 py-2 text-[9px] font-bold text-white transition hover:bg-[#f17d35]">Open ceiling designer</button>
                                     </div>
                                   )}
-                                  {activeAsset && !isMultiSelection && !isWallArtSelection && (
+                                  {activeAsset && !isMultiSelection && !isWallArtSelection && !isMountedAssetSelection && (
                                     <div className="mt-3 grid grid-cols-3 gap-1.5">
                                       {[{ mode: 'move', label: 'Move', Icon: Move }, { mode: 'rotate', label: 'Rotate', Icon: RotateCcw }, { mode: 'stretch', label: 'Resize', Icon: Maximize2 }].map(({ mode, label, Icon }) => {
                                         const active = engineState?.transformMode === mode;
@@ -429,15 +430,17 @@ export const RightPanel = ({
                                     <p className="mt-2 text-[8px] text-slate-400">{selectedMaterial?.name ? `Current finish: ${selectedMaterial.name}` : 'No finish selected yet'}</p>
                                   )}
                                 </section>
-                                {!isMultiSelection && activeAsset && isWallArtSelection && (
-                                  <WallArtPlacementControls
-                                    name={selectedFurnitureRecord?.name || activeAsset?.name || 'Wall painting'}
-                                    forwardAxis={selectedFurnitureRecord?.wallHost?.forwardAxis || '-Z'}
-                                    onAdjust={onAdjustWallArt}
-                                    disabled={!selectedFurnitureRecord?.wallHost || !onAdjustWallArt}
+                                {!isMultiSelection && activeAsset && isMountedAssetSelection && (
+                                  <MountedAssetPlacementControls
+                                    name={selectedFurnitureRecord?.name || activeAsset?.name || 'Mounted asset'}
+                                    mountingSurface={selectedFurnitureRecord?.surfaceHost ? 'ceiling' : 'wall'}
+                                    forwardAxis={selectedFurnitureRecord?.wallHost?.forwardAxis || selectedFurnitureRecord?.wallMountForwardAxis || '-Z'}
+                                    mountingAxis={selectedFurnitureRecord?.surfaceHost?.mountingAxis || selectedFurnitureRecord?.ceilingMountAxis || '+Y'}
+                                    onAdjust={onAdjustMountedAsset}
+                                    disabled={!onAdjustMountedAsset}
                                   />
                                 )}
-                                {!isMultiSelection && activeAsset && !isWallArtSelection && (
+                                {!isMultiSelection && activeAsset && !isWallArtSelection && !isMountedAssetSelection && (
                                   <>
                                     <ObjectEditingControls
                                       settings={objectEditSettings}

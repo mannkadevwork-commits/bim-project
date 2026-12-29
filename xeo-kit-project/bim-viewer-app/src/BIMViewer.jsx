@@ -39,6 +39,7 @@ import { normalizeFloorTileSettings, withFloorTileSettings } from './engine/floo
 import { createSketchDocumentFromDetectedRooms, normalizeSketchDocument } from './utils/sketchDocument.mjs';
 import { buildRoomNavigationModel } from './utils/roomNavigationModel.mjs';
 import { resolveRoomNavigatorData } from './engine/roomNavigatorData.mjs';
+import { resolveMountedAssetPlacement } from './engine/placement/mountedAssetPlacement.mjs';
 
 const doorIntrinsicBoundsCache = new Map();
 
@@ -299,7 +300,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     projectState, projectStateRef, projectStateHydratedRef, saveStatus, lastSavedTime,
     availableAssets, availableLayouts, layoutsLoading, layoutsError, homeTemplates,
     savedLayouts, savedLayoutsLoading, savedLayoutsError, saveRenderedLayout, updateSavedLayout, updateSavedLayoutSnapshot, deleteSavedLayout,
-    toastMessage, customColor, applyMaterial, applyMaterialToAllWalls, applyMaterialDefinition, applyMaterialDefinitionToAllWalls, updateAsset, adjustWallArtPlacement, setFurnitureGroup,
+    toastMessage, customColor, applyMaterial, applyMaterialToAllWalls, applyMaterialDefinition, applyMaterialDefinitionToAllWalls, updateAsset, adjustMountedAssetPlacement, setFurnitureGroup,
     deleteAsset, replaceAsset, spawnAsset, applyTemplate, setCustomColor, adoptIsolatedAsset,
     updateStructuralEdit, setAssetLightEnabled, setAssetLightIntensity, setRoomCeilingDesigns, setCeilingHiddenEntityIds,
     transformFurnitureForCalibration, repairLegacyCalibrationState, setToastMessage,
@@ -742,23 +743,19 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
         insertDoor(asset, data);
       } else if (asset.wallPlacementKind === 'opening' || asset.type === 'window') {
         insertWindow(asset, data);
-      } else if (data?.wallHost && Array.isArray(data.position)) {
-        const wallMountedAsset = {
-          ...asset,
-          wallHost: data.wallHost,
-          placementSurface: 'wall',
-          wallPlacementKind: 'surface',
-          pivotMode: 'center',
-        };
-        spawnAsset(
-          attachActiveRoomMetadata(wallMountedAsset, data.position),
-          data.position,
-          engineActions.loadIFCAssetIntoScene,
-          Array.isArray(data.rotation) ? data.rotation : [0, 0, 0]
-        );
       } else {
-        const placementPosition = Array.isArray(data) ? data : data?.position;
-        spawnAsset(attachActiveRoomMetadata(asset, placementPosition), data, engineActions.loadIFCAssetIntoScene);
+        const mountedPlacement = resolveMountedAssetPlacement(asset, data);
+        if (mountedPlacement) {
+          spawnAsset(
+            attachActiveRoomMetadata(mountedPlacement.asset, mountedPlacement.position),
+            mountedPlacement.position,
+            engineActions.loadIFCAssetIntoScene,
+            mountedPlacement.rotation,
+          );
+        } else {
+          const placementPosition = Array.isArray(data) ? data : data?.position;
+          spawnAsset(attachActiveRoomMetadata(asset, placementPosition), placementPosition, engineActions.loadIFCAssetIntoScene);
+        }
       }
     },
     setIsRightPanelOpen,
@@ -1529,7 +1526,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     const sourceType = String(meta.nativeSourceType || meta.nativeSourceClass || selectedFurnitureItem?.assetCategory || selectedFurnitureItem?.category || '').toLowerCase();
     if (meta.isNativeIsolation) return 'Unlocking creates an isolated IFC copy. Use the 3D gizmo for this element; exact TRS editing is reserved for catalogue assets.';
     if (selectedFurnitureItem?.isWallArt || selectedFurnitureItem?.assetCategory === 'wall-art') return 'Use the Wall Placement controls to move or resize this painting along its host wall.';
-    if (meta.windowHostWallId || meta.doorHostWallId || meta.wallHostWallId || meta.wallPlacementKind || selectedFurnitureItem?.windowHostWallId || selectedFurnitureItem?.doorHostWallId || selectedFurnitureItem?.wallHostWallId || selectedFurnitureItem?.wallPlacementKind) return 'This asset is attached to a structural host. Its transform is locked to preserve the physical wall opening or mounting relationship.';
+    if (meta.windowHostWallId || meta.doorHostWallId || meta.wallHostWallId || meta.wallPlacementKind || meta.surfaceHost || selectedFurnitureItem?.windowHostWallId || selectedFurnitureItem?.doorHostWallId || selectedFurnitureItem?.wallHostWallId || selectedFurnitureItem?.wallPlacementKind || selectedFurnitureItem?.surfaceHost) return 'This asset is attached to a structural host. Its transform is locked to preserve the physical wall opening or mounting relationship.';
     if (/(ifcwall|ifcslab|ifcwindow|ifcdoor|ifcopening|structural|wall|opening)/i.test(sourceType)) return 'Structural elements and hosted openings are protected from generic transform edits.';
     return '';
   })();
@@ -2333,6 +2330,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           ...asset,
           wallHost: wallPlacement.wallHost,
           placementSurface: 'wall',
+          mountingSurface: 'wall',
           wallPlacementKind: 'surface',
           pivotMode: 'center',
         };
@@ -2341,6 +2339,27 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
           wallPlacement.position,
           engineActions.loadIFCAssetIntoScene,
           wallPlacement.rotation
+        );
+      } else if (asset.placementSurface === 'surface' || asset.mountingSurface === 'ceiling') {
+        const ceilingPlacement = engineActions.getCeilingHostData(canvasPos, asset);
+        if (!ceilingPlacement?.surfaceHost) {
+          setToastMessage('Drop this item onto the underside of a detected ceiling or slab.');
+          setTimeout(() => setToastMessage(null), 3200);
+          return;
+        }
+        const ceilingMountedAsset = {
+          ...asset,
+          placementSurface: 'surface',
+          mountingSurface: 'ceiling',
+          mountingType: 'surface',
+          surfaceHost: ceilingPlacement.surfaceHost,
+          pivotMode: 'center',
+        };
+        await spawnAsset(
+          attachActiveRoomMetadata(ceilingMountedAsset, ceilingPlacement.position),
+          ceilingPlacement.position,
+          engineActions.loadIFCAssetIntoScene,
+          ceilingPlacement.rotation
         );
       } else {
         const placementSurface = asset.placementSurface === 'surface' ? 'surface' : null;
@@ -3021,7 +3040,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             canEditSelectedTransform={canEditSelectedTransform}
             selectedTransformEditReason={selectedAssetTransformBlockReason}
             onApplyAssetTransform={commitSelectedAssetTransform}
-            onAdjustWallArt={(change) => adjustWallArtPlacement(refs.viewerRef, engineState.selectedAssetId, change)}
+            onAdjustMountedAsset={(change) => adjustMountedAssetPlacement(refs.viewerRef, engineState.selectedAssetId, change)}
             objectEditSettings={engineState.objectEditSettings}
             objectEditFeedback={engineState.objectEditFeedback}
             onObjectEditSettingsChange={engineActions.updateObjectEditSettings}

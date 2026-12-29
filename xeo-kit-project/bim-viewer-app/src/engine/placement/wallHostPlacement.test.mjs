@@ -2,13 +2,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   classifyWallHost,
+  classifyCeilingHost,
   createWallHostPlacement,
+  createCeilingHostPlacement,
   forwardYawDegrees,
+  normalizeMountAxis,
   offsetWallHostPlacement,
+  offsetSurfaceHostPlacement,
+  rotateVectorAroundAxis,
   isVerticalWallNormal,
   readAabb,
+  resolveAssetMountingIntent,
+  resolveLoadedMountStandoff,
+  resolveSurfaceMountRotation,
   resolveWallPlacementIntent,
   sanitizeWallHostRecord,
+  sanitizeSurfaceHostRecord,
   validateWallMountedFootprint,
 } from './wallHostPlacement.mjs';
 
@@ -219,4 +228,158 @@ test('validates painting width and height against its host wall bounds', () => {
   assert.equal(validateWallMountedFootprint({ wallHost: placement.wallHost, width: 1.2, height: 0.8 }).valid, true);
   assert.equal(validateWallMountedFootprint({ wallHost: placement.wallHost, width: 4.2, height: 0.8 }).valid, false);
   assert.equal(validateWallMountedFootprint({ wallHost: placement.wallHost, width: 1.2, height: 3 }).valid, false);
+});
+
+test('resolves wall-mounted TVs as wall-hosted centre-pivot GLBs', () => {
+  const intent = resolveAssetMountingIntent({
+    name: '55 inch Smart TV',
+    file_type: 'glb',
+    attributes: { placementSurface: 'wall', wallMountForwardAxis: '+Z', wallMountForwardAxisExplicit: true },
+  });
+  assert.equal(intent.placementSurface, 'wall');
+  assert.equal(intent.mountingSurface, 'wall');
+  assert.equal(intent.pivotMode, 'center');
+  assert.equal(intent.wallMountForwardAxis, '+Z');
+});
+
+test('infers wall-mounted televisions and wall tube lights from clear catalogue labels', () => {
+  assert.equal(resolveAssetMountingIntent({ name: 'Wall Mounted Television' })?.mountingSurface, 'wall');
+  assert.equal(resolveAssetMountingIntent({ name: 'Wall Tube Light', category: 'Lighting' })?.mountingSurface, 'wall');
+  assert.equal(resolveAssetMountingIntent({ name: 'Floor Lamp', category: 'Lighting' }), null);
+  assert.equal(resolveAssetMountingIntent({ name: 'Smart Display', attributes: { mountingSurface: 'wall' } })?.mountingSurface, 'wall');
+});
+
+test('infers tube lights, LED battens and pendants as ceiling-mounted fixtures', () => {
+  for (const name of ['LED Tube Light 4ft', 'LED Batten 1200mm', 'Linear Light', 'Pendant Light', 'Modern Chandelier']) {
+    const intent = resolveAssetMountingIntent({ name, file_type: 'glb' });
+    assert.equal(intent?.placementSurface, 'surface', name);
+    assert.equal(intent?.mountingSurface, 'ceiling', name);
+    assert.equal(intent?.pivotMode, 'center', name);
+  }
+});
+
+test('explicit ceiling metadata resolves generic fixtures without relying on the asset name', () => {
+  const intent = resolveAssetMountingIntent({
+    name: 'Fixture 07',
+    attributes: {
+      placementSurface: 'surface', mountingSurface: 'ceiling',
+      ceilingMountAxis: '-Y', ceilingLengthAxis: '+Z', ceilingMountDepth: 0.09,
+    },
+  });
+  assert.equal(intent.mountingSurface, 'ceiling');
+  assert.equal(intent.ceilingMountAxis, '-Y');
+  assert.equal(intent.ceilingLengthAxis, '+Z');
+  assert.equal(intent.ceilingMountDepth, 0.09);
+});
+
+test('maps a +Y local ceiling mount face and +X tube axis to a level ceiling frame', () => {
+  assert.deepEqual(resolveSurfaceMountRotation({
+    hostNormal: [0, -1, 0], mountingAxis: '+Y', lengthAxis: '+X', worldLengthDirection: [1, 0, 0],
+  }), [0, 0, 0]);
+});
+
+test('supports inverted and alternate local mounting axes', () => {
+  const inverted = resolveSurfaceMountRotation({
+    hostNormal: [0, -1, 0], mountingAxis: '-Y', lengthAxis: '+X', worldLengthDirection: [1, 0, 0],
+  });
+  assert.ok(Math.abs(Math.abs(inverted[0]) - 180) < 1e-6);
+  const forward = resolveSurfaceMountRotation({
+    hostNormal: [0, -1, 0], mountingAxis: '+Z', lengthAxis: '+X', worldLengthDirection: [1, 0, 0],
+  });
+  assert.ok(Math.abs(Math.abs(forward[0]) - 90) < 1e-6);
+});
+
+test('creates a centred ceiling attachment below the ceiling with depth-aware clearance', () => {
+  const placement = createCeilingHostPlacement({
+    position: [2, 3, 4], normal: [0, -1, 0], entityId: 'ceiling-slab-1',
+    modelId: 'ifc-building', globalId: 'ceiling-guid', hostType: 'ifc',
+    bounds: readAabb([0, 2.9, 0, 4, 3.1, 5]),
+    mountingAxis: '+Y', lengthAxis: '+X', mountDepth: 0.1, offset: 0.02,
+  });
+  assert.deepEqual(placement.position, [2, 2.93, 4]);
+  assert.equal(placement.surfaceHost.hostSurface, 'ceiling');
+  assert.equal(placement.surfaceHost.anchorMode, 'center');
+  assert.equal(placement.surfaceHost.hostGlobalId, 'ceiling-guid');
+  assert.ok(Math.abs(placement.surfaceHost.standoff - 0.07) < 1e-8);
+});
+
+test('rejects ceiling placement against floors and vertical walls', () => {
+  assert.equal(createCeilingHostPlacement({ position: [0, 0, 0], normal: [0, 1, 0], entityId: 'floor' }), null);
+  assert.equal(createCeilingHostPlacement({ position: [0, 0, 0], normal: [1, 0, 0], entityId: 'wall' }), null);
+});
+
+test('accepts IFC slab and roof host classes only for underside picks', () => {
+  assert.equal(classifyCeilingHost({ entityType: 'IfcSlab', aabb: [0, 2.9, 0, 4, 3.1, 5] }).accepted, true);
+  assert.equal(classifyCeilingHost({ entityType: 'IfcRoof', aabb: [0, 2.9, 0, 4, 3.1, 5] }).accepted, true);
+  assert.equal(classifyCeilingHost({ entityType: 'IfcFurniture', aabb: [0, 2.9, 0, 4, 3.1, 5] }).accepted, false);
+});
+
+test('sanitizes ceiling host attachment records for persistence and restore', () => {
+  const placement = createCeilingHostPlacement({
+    position: [1, 2, 3], normal: [0, -1, 0], entityId: 'slab-2', modelId: 'main-model',
+  });
+  const restored = sanitizeSurfaceHostRecord(placement.surfaceHost);
+  assert.equal(restored.hostEntityId, 'slab-2');
+  assert.equal(restored.hostSurface, 'ceiling');
+  assert.deepEqual(restored.normal, [0, -1, 0]);
+  assert.deepEqual(restored.worldLengthDirection, [1, 0, 0]);
+  assert.equal(sanitizeSurfaceHostRecord({ ...placement.surfaceHost, schemaVersion: 7 }), null);
+});
+
+test('normalizes mount-axis values and safely falls back for invalid metadata', () => {
+  assert.equal(normalizeMountAxis('-z'), '-Z');
+  assert.equal(normalizeMountAxis('diagonal', '+Y'), '+Y');
+});
+
+
+test('resolves real loaded GLB depth along the wall-facing axis', () => {
+  const result = resolveLoadedMountStandoff({
+    dimensions: [1.2, 0.8, 0.12], scale: [1, 1, 1], axis: '+Z', gap: 0.01,
+  });
+  assert.equal(result.axisIndex, 2);
+  assert.ok(Math.abs(result.measuredDepth - 0.12) < 1e-8);
+  assert.ok(Math.abs(result.standoff - 0.07) < 1e-8);
+  assert.equal(result.usedMeasuredDimensions, true);
+});
+
+test('resolves actual ceiling fixture depth with project scale and inverted mounting axis', () => {
+  const result = resolveLoadedMountStandoff({
+    dimensions: [0.08, 0.16, 1.2], scale: [1, 1.5, 2], axis: '-Y', gap: 0.02,
+  });
+  assert.equal(result.axisIndex, 1);
+  assert.ok(Math.abs(result.measuredDepth - 0.24) < 1e-8);
+  assert.ok(Math.abs(result.standoff - 0.14) < 1e-8);
+});
+
+test('keeps a safe fallback when the GLB has no measurable mounting-axis depth', () => {
+  const result = resolveLoadedMountStandoff({
+    dimensions: [0, 0, 0], scale: [1, 1, 1], axis: '+Z', gap: 0.02, fallbackStandoff: 0.075,
+  });
+  assert.equal(result.usedMeasuredDimensions, false);
+  assert.equal(result.standoff, 0.075);
+});
+
+
+test('moves ceiling-mounted fixtures within the saved host plane without changing height', () => {
+  const placement = createCeilingHostPlacement({
+    position: [0, 3, 0], normal: [0, -1, 0], entityId: 'ceiling-1', offset: 0.02,
+  });
+  const moved = offsetSurfaceHostPlacement(placement.surfaceHost, { offsetU: 0.4, offsetV: -0.2 });
+  assert.ok(Math.abs(moved.surfaceHost.hitPoint[0] - 0.4) < 1e-8);
+  assert.ok(Math.abs(moved.surfaceHost.hitPoint[2] + 0.2) < 1e-8);
+  assert.ok(Math.abs(moved.position[1] - placement.position[1]) < 1e-8);
+});
+
+test('rotates a mounted fixture length direction around the host normal', () => {
+  const rotated = rotateVectorAroundAxis([1, 0, 0], [0, -1, 0], 90);
+  assert.ok(Math.abs(rotated[0]) < 1e-8);
+  assert.ok(Math.abs(rotated[2] - 1) < 1e-8);
+});
+
+
+test('keeps a stable fixture length direction across repeated ceiling rotations', () => {
+  const first = rotateVectorAroundAxis([1, 0, 0], [0, -1, 0], 90);
+  const second = rotateVectorAroundAxis(first, [0, -1, 0], 90);
+  assert.ok(Math.abs(second[0] + 1) < 1e-8);
+  assert.ok(Math.abs(second[2]) < 1e-8);
 });

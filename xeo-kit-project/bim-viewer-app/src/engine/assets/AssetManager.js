@@ -238,6 +238,9 @@ export const loadIFCAssetIntoScene = async (
         wallArtDimensions: options.wallArtDimensions || null,
         isLightFixture: options.isLightFixture === true || options.assetCategory === 'lighting',
         wallHost: options.wallHost || null,
+        surfaceHost: options.surfaceHost || null,
+        mountingSurface: options.mountingSurface || (options.surfaceHost ? 'ceiling' : (options.wallHost ? 'wall' : null)),
+        mountingType: options.mountingType || null,
         wallPlacementKind: options.wallPlacementKind || (options.wallHost ? 'surface' : null),
         nativeReplacement: options.nativeReplacement || null,
         ...(options.windowHostWallId ? { windowHostWallId: options.windowHostWallId, windowDimensions: options.windowDimensions || null } : {}),
@@ -470,6 +473,9 @@ export const loadIFCAssetIntoScene = async (
       assetCategory: options.assetCategory || null,
       isLightFixture: options.isLightFixture === true || options.assetCategory === 'lighting',
       wallHost: options.wallHost || null,
+      surfaceHost: options.surfaceHost || null,
+      mountingSurface: options.mountingSurface || (options.surfaceHost ? 'ceiling' : (options.wallHost ? 'wall' : null)),
+      mountingType: options.mountingType || null,
       wallPlacementKind: options.wallPlacementKind || (options.wallHost ? 'surface' : null),
       nativeReplacement: options.nativeReplacement || null,
       lightEnabled: options.lightEnabled === true,
@@ -545,7 +551,7 @@ export const loadIFCAssetIntoScene = async (
           const aabb = assetModel.aabb;
           if (aabb && aabb.length >= 6) {
             const centerX = (aabb[0] + aabb[3]) / 2;
-            const centerY = options.wallHost?.anchorMode === 'center' ? (aabb[1] + aabb[4]) / 2 : aabb[1];
+            const centerY = (options.wallHost?.anchorMode === 'center' || options.surfaceHost?.anchorMode === 'center' || options.pivotMode === 'center') ? (aabb[1] + aabb[4]) / 2 : aabb[1];
             const centerZ = (aabb[2] + aabb[5]) / 2;
             assetModel.position = [
               targetPosition[0] - centerX,
