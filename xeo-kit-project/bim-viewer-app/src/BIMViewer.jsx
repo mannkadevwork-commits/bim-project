@@ -2,6 +2,7 @@ import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useBIMEngine } from './engine/useBIMEngine';
 import { useProjectSync } from './hooks/useProjectSync';
 import { useCloudRender } from './hooks/useCloudRender';
+import { normalizeEditorCameraPose } from './hooks/walkthrough/editorCameraPose.mjs';
 import { LeftPanel } from './components/LeftPanel';
 import { RightPanel } from './components/RightPanel';
 import { CeilingDesignerModal } from './components/CeilingDesignerModal';
@@ -1273,6 +1274,11 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     state: renderState, config: renderConfig, setRenderConfig, executeRender,
     setRenderResult, setRenderError, renderCurrentProject,
   } = useCloudRender(activeProject, projectStateRef);
+  const [renderInitialCameraPose, setRenderInitialCameraPose] = useState(null);
+
+  useEffect(() => {
+    setRenderInitialCameraPose(null);
+  }, [jobId]);
 
   useEffect(() => {
     if (!jobId) {
@@ -2485,8 +2491,30 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   }, [engineActions, updateAsset]);
 
 
+  const captureEditorCameraPose = useCallback(() => {
+    const camera = refs.viewerRef.current?.camera;
+    if (!camera) return null;
+    const room = activeRoomContext || engineState.selectedRoom || null;
+    const vector = (value) => value ? Array.from(value).slice(0, 3).map(Number) : null;
+    return normalizeEditorCameraPose({
+      eye: vector(camera.eye),
+      look: vector(camera.look),
+      up: vector(camera.up),
+      fov: Number(camera.perspective?.fov ?? camera.project?.fov ?? 74),
+      projection: camera.projection || 'perspective',
+      roomId: room?.id ? String(room.id) : null,
+      roomLabel: room?.label || room?.semanticSpace?.name || null,
+    });
+  }, [refs.viewerRef, activeRoomContext, engineState.selectedRoom]);
+
+  const handleExecuteRender = useCallback(async () => {
+    const pose = renderConfig.type === '360' ? captureEditorCameraPose() : null;
+    setRenderInitialCameraPose(pose);
+    return executeRender();
+  }, [renderConfig.type, captureEditorCameraPose, executeRender]);
+
   const handleOpen360Walkthrough = () => {
-    // This action opens the dedicated 360° render studio, not a live viewport preview.
+    setRenderInitialCameraPose(captureEditorCameraPose());
     setRenderConfig((previous) => ({ ...previous, type: '360' }));
     setShowRenderStudio(true);
   };
@@ -3197,10 +3225,11 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
 
       <RenderStudioModal
         show={showRenderStudio}
-        onClose={() => setShowRenderStudio(false)}
+        onClose={() => { setShowRenderStudio(false); setRenderInitialCameraPose(null); }}
         renderConfig={renderConfig}
         setRenderConfig={setRenderConfig}
-        onExecute={executeRender}
+        onExecute={handleExecuteRender}
+        initialCameraPose={renderInitialCameraPose}
         {...renderState}
         setRenderResult={setRenderResult}
         setRenderError={setRenderError}

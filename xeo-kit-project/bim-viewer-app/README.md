@@ -1,26 +1,39 @@
-# HCI Camera Docking and Room Orbit Update
+# HCI Editor Camera -> 360 Walkthrough Start View
 
-Replace the files in your project while preserving their paths:
+This update passes the live editor camera into the interactive 360 walkthrough as its initial overview camera.
 
-- `src/components/RoomWorkspaceNavigator.jsx`
-- `src/engine/cameraCommandBus.mjs`
+## Behavior
 
-## Camera workspace
+- When Start Render is pressed for a 360 walkthrough, the editor captures the current camera eye, look target, up vector, FOV and projection.
+- The selected room ID and label are included when a room is active.
+- The camera snapshot is attached to the walkthrough iframe URL as `editorCamera`.
+- The walkthrough validates the payload and checks that the pose is reasonably close to the compiled GLB bounds.
+- After the GLB and navigation scene load, the walkthrough sets its overview camera to the captured editor position and target.
+- OrbitControls remain enabled, so the user can continue exploring from that starting view.
+- If the payload is missing, invalid or outside the rendered model bounds, the walkthrough keeps its existing default overview camera.
+- Walk mode and the existing navigation/tour behavior are not replaced.
 
-- Drag the navigator from any non-button area of its header.
-- Release near the left, right, top, or bottom workspace edge to dock it there.
-- Release away from an edge to keep it freely floating.
-- Use the dock button to return it to the right-side dock.
-- The panel is raised above editor side panels while floating or docked.
+## Files
 
-## Room camera controls
+- `src/BIMViewer.jsx`
+- `src/components/RenderStudioModal.jsx`
+- `src/pages/WalkthroughPage.jsx`
+- `src/hooks/useWalkthroughEngine.js`
+- `src/hooks/walkthrough/editorCameraPose.mjs`
+- `src/hooks/walkthrough/editorCameraPose.test.mjs`
 
-- Room selection continues to establish the initial room-centred camera target.
-- Mouse orbit remains enabled unless Lock rotation is enabled in Camera settings.
-- Lock movement independently disables pan and zoom.
-- Movement speed now also adjusts native mouse and keyboard rotation sensitivity, as well as the mini 3D preview controls.
-- The existing room boundary and Walk mode behavior are preserved.
+## Installation
 
-## Validation
+Extract this ZIP into the frontend project root (the directory containing `package.json`) and allow the files above to replace their matching paths.
 
-The camera command bus test passes. The combined existing room camera test suite still has two unrelated pre-existing failures: one room pitch assertion and one test fixture missing `focusAABB`. A production Vite build could not be run because Vite is not installed in this environment.
+## Verification
+
+Run:
+
+```powershell
+node --test src/hooks/walkthrough/editorCameraPose.test.mjs
+npm run build
+npm run dev
+```
+
+The six new camera-pose tests pass. The Vite build was not run successfully in the preparation environment because the uploaded workspace does not have the Vite executable installed; run the build after dependencies are installed locally.
