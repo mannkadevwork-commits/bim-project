@@ -12,6 +12,7 @@ export const RenderStudioModal = ({
   currentSavedLayout = null,
   activeFileName = '',
   existingSavedLayouts = [],
+  initialCameraPose = null,
 }) => {
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState(null);
@@ -30,7 +31,17 @@ export const RenderStudioModal = ({
   if (!show) return null;
 
   const jobId = renderResult?.jobId;
-  const walkthroughUrl = renderResult?.walkthroughUrl || (jobId ? `${window.location.origin}/walkthrough/${encodeURIComponent(jobId)}` : null);
+  const walkthroughUrlBase = renderResult?.walkthroughUrl || (jobId ? `${window.location.origin}/walkthrough/${encodeURIComponent(jobId)}` : null);
+  let walkthroughUrl = walkthroughUrlBase;
+  if (walkthroughUrlBase && renderConfig.type === '360' && initialCameraPose) {
+    try {
+      const url = new URL(walkthroughUrlBase, window.location.origin);
+      url.searchParams.set('editorCamera', JSON.stringify(initialCameraPose));
+      walkthroughUrl = url.toString();
+    } catch (_) {
+      walkthroughUrl = walkthroughUrlBase;
+    }
+  }
   const modelUrl = renderResult?.modelUrl || (jobId ? `${API_BASE_URL}/jobs/${encodeURIComponent(jobId)}/output.glb` : null);
 
   // Saved layouts have durable presentation metadata, so the render header should
@@ -146,6 +157,7 @@ export const RenderStudioModal = ({
         <div className="flex-1 bg-slate-100 dark:bg-[#0b0f1a] relative p-3">
           {renderConfig.type === '360' ? (
             <iframe
+              key={walkthroughUrl}
               src={walkthroughUrl}
               className="w-full h-full rounded-xl border-2 border-slate-200 dark:border-slate-700 shadow-inner bg-black"
               allowFullScreen

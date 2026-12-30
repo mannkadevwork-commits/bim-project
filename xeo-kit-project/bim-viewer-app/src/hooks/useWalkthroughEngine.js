@@ -13,6 +13,7 @@ import { homeTourDirectorMethods } from './walkthrough/homeTourDirector.js';
 import { WalkthroughPerformanceMonitor } from './walkthrough/WalkthroughPerformanceMonitor.js';
 import { DEFAULT_PRESENTATION_SETTINGS, normalizePresentationSettings, resolveQualityProfile } from './walkthrough/presentationSettings.js';
 import { HOME_TOUR_FIXED_FOV_DEGREES, homeTourCameraTurnRate } from './walkthrough/homeTourPlan.js';
+import { isEditorCameraPoseWithinBounds, normalizeEditorCameraPose } from './walkthrough/editorCameraPose.mjs';
 
 const DEFAULT_SPEEDS = { walk: 1.65, run: 3.2 };
 const GUIDED_AUTO_TRAVEL_SPEED_SCALE = 0.70; // ~1.15 m/s at the default physical scale.
@@ -244,6 +245,7 @@ class WalkRuntime {
     this.viewTarget = new THREE.Vector3();
     this.viewDistance = 1;
     this.fov = this.presentationSettings.camera.overviewFov;
+    this.editorCameraPoseFov = null;
     this.overviewPanSpeed = 1;
     this.keys = new Set();
     this.lastPointer = { x: 0, y: 0 };
@@ -489,7 +491,7 @@ class WalkRuntime {
     this.renderer.setSize(rect.width, rect.height, false);
   };
 
-  async load(jobId, baseUrl) {
+  async load(jobId, baseUrl, initialCameraPose = null) {
     this.jobId = String(jobId || '');
     this.apiBaseUrl = String(baseUrl || '').replace(/\/$/, '');
     const loadStartedAt = performance.now();
@@ -883,8 +885,18 @@ class WalkRuntime {
       this.guidedLastCompositionAt = performance.now();
       this.guidedPanPhase = 0;
     }
-    // Keep the player position prepared in the background, but leave the camera in overview mode.
     this._buildPortals();
+    if (initialCameraPose) {
+      const bounds = [box.min.x, box.min.y, box.min.z, box.max.x, box.max.y, box.max.z];
+      const applied = this.applyEditorCameraPose(initialCameraPose, bounds);
+      console.info('[Walkthrough] Editor camera start view', {
+        applied,
+        roomId: initialCameraPose.roomId || null,
+        roomLabel: initialCameraPose.roomLabel || null,
+        cameraPosition: this.camera.position.toArray(),
+        cameraTarget: this.viewTarget.toArray(),
+      });
+    }
 
     console.info('[Walkthrough] Scene ready', {
       jobId,
@@ -2520,7 +2532,9 @@ class WalkRuntime {
         : 0;
       this.heightOffset = guidedBaseOffset + cameraSettings.heightOffsetMeters;
     }
-    this.fov = cameraSettings[this._currentPresentationFovKey()] || DEFAULT_FOV_DEGREES;
+    this.fov = this.viewMode === 'overview' && Number.isFinite(this.editorCameraPoseFov)
+      ? this.editorCameraPoseFov
+      : (cameraSettings[this._currentPresentationFovKey()] || DEFAULT_FOV_DEGREES);
     this.camera.fov = this.fov;
     this.camera.updateProjectionMatrix();
     if (notify) this._notifyCameraSettings();
@@ -2625,11 +2639,43 @@ class WalkRuntime {
     if (notify) this.onState?.({ type: 'look-lock', locked: this.lookLocked });
   }
 
+
+  applyEditorCameraPose(source, bounds = null) {
+    const pose = normalizeEditorCameraPose(source);
+    if (!pose || !isEditorCameraPoseWithinBounds(pose, bounds, 2.5)) return false;
+
+    const target = new THREE.Vector3(...pose.look);
+    const eye = new THREE.Vector3(...pose.eye);
+    const distance = eye.distanceTo(target);
+    if (!(distance > 0.05)) return false;
+
+    this.viewMode = 'overview';
+    this.editorCameraPoseFov = pose.fov;
+    this.viewTarget.copy(target);
+    this.viewDistance = distance;
+    this.camera.up.set(...pose.up);
+    this.camera.position.copy(eye);
+    this.fov = pose.fov;
+    this.camera.fov = pose.fov;
+    this.camera.updateProjectionMatrix();
+    this.orbitControls.enabled = true;
+    this.orbitControls.autoRotate = false;
+    this.orbitControls.target.copy(target);
+    this.orbitControls.update();
+    this.camera.position.copy(eye);
+    this.camera.up.set(...pose.up);
+    this.camera.lookAt(target);
+    this.camera.updateMatrixWorld(true);
+    this.onState?.({ type: 'editor-camera-applied', roomId: pose.roomId, roomLabel: pose.roomLabel });
+    return true;
+  }
+
   setViewMode(mode) {
     const next = mode === 'overview' ? 'overview' : 'walk';
     if (this.homeTourActive && next !== this.viewMode) this.stopHomeTour('view-mode-change');
     if (next === this.viewMode) return;
     this.viewMode = next;
+    if (next === 'walk') this.editorCameraPoseFov = null;
     if (next === 'overview') {
       this.arrivalSettleUntil = 0;
       this.guidedApproachActive = false;
@@ -2694,6 +2740,7 @@ class WalkRuntime {
   }
 
   setViewPreset(name) {
+    this.editorCameraPoseFov = null;
     const target = this.viewTarget.clone();
     const presets = {
       top: new THREE.Vector3(0, 1, 0),
@@ -2774,6 +2821,7 @@ if (name === 'top') {
   }
 
   setFov(value) {
+    this.editorCameraPoseFov = null;
     const key = this._currentPresentationFovKey();
     this.presentationSettings.camera[key] = THREE.MathUtils.clamp(Number(value) || DEFAULT_FOV_DEGREES, 45, 100);
     this._applyCurrentCameraSettings();
@@ -2782,6 +2830,7 @@ if (name === 'top') {
 
   fitView() {
     if (!this.model) return;
+    this.editorCameraPoseFov = null;
     const box = new THREE.Box3().setFromObject(this.model);
     const center = box.getCenter(new THREE.Vector3());
     const size = box.getSize(new THREE.Vector3());
@@ -4773,7 +4822,7 @@ Object.assign(
   homeTourDirectorMethods,
 );
 
-export function useWalkthroughEngine({ containerRef, jobId }) {
+export function useWalkthroughEngine({ containerRef, jobId, initialCameraPose = null }) {
   const runtimeRef = useRef(null);
   const [state, setState] = useState({
     status: 'idle',
@@ -4916,7 +4965,7 @@ export function useWalkthroughEngine({ containerRef, jobId }) {
     });
     runtimeRef.current = runtime;
     const base = import.meta.env.VITE_API_URL || 'http://localhost:3000';
-    runtime.load(jobId, base).catch((error) => {
+    runtime.load(jobId, base, initialCameraPose).catch((error) => {
       console.error('[Walkthrough] Failed to load job:', error);
       setState((previous) => ({ ...previous, status: 'error', areas: [], activeArea: null, message: error.message, lookLocked: true, walkMode: 'guided', stuck: false, recoveryAvailable: false }));
     });
@@ -4924,7 +4973,7 @@ export function useWalkthroughEngine({ containerRef, jobId }) {
       runtime.dispose();
       runtimeRef.current = null;
     };
-  }, [containerRef, jobId]);
+  }, [containerRef, jobId, initialCameraPose]);
 
   const travelTo = useCallback((area) => runtimeRef.current?.travelTo(area.center, area.label), []);
   const switchRoom = useCallback((area) => runtimeRef.current?.switchRoom(area, area?.label), []);

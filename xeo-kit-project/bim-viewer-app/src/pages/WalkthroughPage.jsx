@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   ArrowLeft, Camera, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleHelp, Gauge,
   Maximize2, Minimize2, Minus, Map, Move3d, MousePointer2, Pause, Play, Plus,
   RotateCcw, RotateCw, Settings2, Target, View, X,
 } from 'lucide-react';
 import { useWalkthroughEngine } from '../hooks/useWalkthroughEngine';
+import { parseEditorCameraPose } from '../hooks/walkthrough/editorCameraPose.mjs';
 import { DEFAULT_PRESENTATION_SETTINGS, loadPresentationSettings, mergePresentationSettings, normalizePresentationSettings, savePresentationSettings } from '../hooks/walkthrough/presentationSettings.js';
 
 function IconButton({ title, onClick, children, active = false, disabled = false }) {
@@ -27,7 +28,9 @@ const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000';
 export default function WalkthroughPage() {
   const { jobId } = useParams();
   const navigate = useNavigate();
+  const location = useLocation();
   const viewportRef = useRef(null);
+  const initialCameraPose = useMemo(() => parseEditorCameraPose(location.search), [location.search]);
   const [railOpen, setRailOpen] = useState(false);
   const [touring, setTouring] = useState(false);
   const [heightOffset, setHeightOffset] = useState(DEFAULT_PRESENTATION_SETTINGS.camera.heightOffsetMeters);
@@ -146,7 +149,7 @@ export default function WalkthroughPage() {
     }
   };
 
-  const walkthrough = useWalkthroughEngine({ containerRef: viewportRef, jobId });
+  const walkthrough = useWalkthroughEngine({ containerRef: viewportRef, jobId, initialCameraPose });
   const navigationPlan = walkthrough.navigationPlan || null;
   const navigationHotspots = navigationPlan?.hotspots || [];
   const effectiveWalkMode = walkthrough.walkMode || walkMode;
