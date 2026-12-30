@@ -916,7 +916,7 @@ export class CameraManager {
         return this.setRoomFocusBoundaryLock(Boolean(enabled), room);
     }
     moveRoomCameraFromNavigator(position = {}) {
-        if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing || this.roomCameraLocked)
+        if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing || this.roomCameraLocked || this.roomCameraMovementLocked)
             return false;
         const x = Number(position?.x);
         const z = Number(position?.z);
@@ -948,7 +948,7 @@ export class CameraManager {
         return this.snapshot();
     }
     orbitRoomCameraFromNavigator({ deltaX = 0, deltaY = 0 } = {}) {
-        if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing || this.roomCameraLocked)
+        if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing || this.roomCameraLocked || this.roomCameraRotationLocked)
             return false;
         const eye = Array.from(this.camera.eye || []).slice(0, 3).map(Number);
         const look = Array.from(this.camera.look || []).slice(0, 3).map(Number);
@@ -958,9 +958,9 @@ export class CameraManager {
         const radius = Math.hypot(dx, dy, dz);
         if (![...eye, ...look, radius, Number(deltaX), Number(deltaY)].every(Number.isFinite) || radius < 1e-5)
             return false;
-        let azimuth = Math.atan2(dz, dx) + Number(deltaX) * 0.008;
-        let elevation = Math.asin(Math.max(-1, Math.min(1, dy / radius))) - Number(deltaY) * 0.006;
-        elevation = Math.max(0.16, Math.min(1.30, elevation));
+        const speed = Math.max(0.5, Math.min(1.5, Number(this.roomCameraControlPreferences?.movementSpeed || 100) / 100));
+        const azimuth = Math.atan2(dz, dx) + Number(deltaX) * 0.0048 * speed;
+        const elevation = Math.max(0.13, Math.min(1.24, Math.asin(Math.max(-1, Math.min(1, dy / radius))) - Number(deltaY) * 0.0036 * speed));
         const horizontal = radius * Math.cos(elevation);
         const desiredEye = [
             look[0] + Math.cos(azimuth) * horizontal,
@@ -970,8 +970,82 @@ export class CameraManager {
         this.camera.eye = this.clampRoomFocusEye(look, desiredEye);
         return this.snapshot();
     }
+    panRoomCameraFromNavigator({ deltaX = 0, deltaY = 0 } = {}) {
+        if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing || this.roomCameraLocked || this.roomCameraMovementLocked)
+            return false;
+        const eye = Array.from(this.camera.eye || []).slice(0, 3).map(Number);
+        const look = Array.from(this.camera.look || []).slice(0, 3).map(Number);
+        const up = Array.from(this.camera.up || [0, 1, 0]).slice(0, 3).map(Number);
+        if (![...eye, ...look, ...up, Number(deltaX), Number(deltaY)].every(Number.isFinite))
+            return false;
+        const direction = look.map((value, index) => value - eye[index]);
+        const distance = Math.hypot(...direction);
+        if (distance < 1e-5)
+            return false;
+        const forward = direction.map((value) => value / distance);
+        const rightRaw = [
+            forward[1] * up[2] - forward[2] * up[1],
+            forward[2] * up[0] - forward[0] * up[2],
+            forward[0] * up[1] - forward[1] * up[0],
+        ];
+        const rightLength = Math.hypot(...rightRaw) || 1;
+        const right = rightRaw.map((value) => value / rightLength);
+        const cameraUp = [
+            right[1] * forward[2] - right[2] * forward[1],
+            right[2] * forward[0] - right[0] * forward[2],
+            right[0] * forward[1] - right[1] * forward[0],
+        ];
+        const canvas = this.viewer?.scene?.canvas?.canvas || this.viewer?.scene?.canvas || this.viewer?.canvas;
+        const viewportHeight = Math.max(240, Number(canvas?.clientHeight || canvas?.height) || 720);
+        const speed = Math.max(0.5, Math.min(1.5, Number(this.roomCameraControlPreferences?.movementSpeed || 100) / 100));
+        const fov = Math.max(25, Math.min(100, Number(this.camera.perspective?.fov) || 60)) * Math.PI / 180;
+        const worldPerPixel = this.camera.projection === 'ortho' && this.camera.ortho
+            ? Math.max(0.05, Number(this.camera.ortho.scale) || distance) / viewportHeight
+            : (2 * distance * Math.tan(fov / 2)) / viewportHeight;
+        const scale = worldPerPixel * 0.78 * speed;
+        const translation = right.map((value, index) => (-Number(deltaX) * value + Number(deltaY) * cameraUp[index]) * scale);
+        const desiredLook = look.map((value, index) => value + translation[index]);
+        const resolvedLook = resolveRoomCameraMovement(this.activeRoom, look, desiredLook, { margin: 0.12, samples: 48 });
+        if (!resolvedLook || !resolvedLook.every(Number.isFinite))
+            return false;
+        const resolvedOffset = resolvedLook.map((value, index) => value - look[index]);
+        this.camera.look = resolvedLook;
+        this.camera.eye = eye.map((value, index) => value + resolvedOffset[index]);
+        this.lastSafeRoomFocusLook = [...resolvedLook];
+        if (this.focusTarget)
+            this.focusTarget.center = [...resolvedLook];
+        return this.snapshot();
+    }
+    zoomRoomCameraFromNavigator({ deltaY = 0 } = {}) {
+        if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing || this.roomCameraLocked || this.roomCameraMovementLocked)
+            return false;
+        const eye = Array.from(this.camera.eye || []).slice(0, 3).map(Number);
+        const look = Array.from(this.camera.look || []).slice(0, 3).map(Number);
+        if (![...eye, ...look, Number(deltaY)].every(Number.isFinite))
+            return false;
+        const speed = Math.max(0.5, Math.min(1.5, Number(this.roomCameraControlPreferences?.movementSpeed || 100) / 100));
+        const amount = Math.max(-140, Math.min(140, Number(deltaY))) * 0.00105 * speed;
+        const factor = Math.exp(amount);
+        if (this.camera.projection === 'ortho' && this.camera.ortho) {
+            const bounds = this.getRoomRenderBounds(this.activeRoom);
+            const span = bounds ? Math.max(bounds[3] - bounds[0], bounds[5] - bounds[2], 1) : 4;
+            const currentScale = Math.max(0.1, Number(this.camera.ortho.scale) || span * 2);
+            this.camera.ortho.scale = Math.max(span * 0.22, Math.min(span * 8, currentScale * factor));
+            return this.snapshot();
+        }
+        const offset = eye.map((value, index) => value - look[index]);
+        const distance = Math.hypot(...offset);
+        if (distance < 1e-5)
+            return false;
+        const limits = this.getRoomFocusDistanceLimits();
+        const nextDistance = Math.max(limits.min, Math.min(limits.max, distance * factor));
+        const ratio = nextDistance / distance;
+        const desiredEye = look.map((value, index) => value + offset[index] * ratio);
+        this.camera.eye = this.clampRoomFocusEye(look, desiredEye);
+        return this.snapshot();
+    }
     setRoomCameraHeadingFromNavigator(headingRadians) {
-        if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing || this.roomCameraLocked)
+        if (!this.camera || !this.activeRoom?.id || !this.roomFocusEditing || this.roomCameraLocked || this.roomCameraRotationLocked)
             return false;
         const heading = Number(headingRadians);
         const eye = Array.from(this.camera.eye || []).slice(0, 3).map(Number);

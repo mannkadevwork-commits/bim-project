@@ -149,3 +149,48 @@ test('lock and unlock toggles preserve the current camera position', () => {
   assert.deepEqual(camera.eye, beforeUnlock);
   assert.equal(control.active, true);
 });
+
+
+test('room preview orbit stays centred on the selected room target', () => {
+  const { manager, camera } = createManager();
+  manager.focusRoomForEditing(createRoom(), { duration: 0 });
+  const lookBefore = [...camera.look];
+  const eyeBefore = [...camera.eye];
+  const result = manager.orbitRoomCameraFromNavigator({ deltaX: 24, deltaY: -8 });
+  assert.ok(result);
+  assert.deepEqual(camera.look, lookBefore);
+  assert.notDeepEqual(camera.eye, eyeBefore);
+});
+
+test('room preview pan translates eye and look together while remaining in the room', () => {
+  const { manager, camera } = createManager();
+  manager.focusRoomForEditing(createRoom(), { duration: 0 });
+  const eyeBefore = [...camera.eye];
+  const lookBefore = [...camera.look];
+  const result = manager.panRoomCameraFromNavigator({ deltaX: 18, deltaY: -8 });
+  assert.ok(result);
+  assert.notDeepEqual(camera.look, lookBefore);
+  assert.notDeepEqual(camera.eye, eyeBefore);
+  const eyeShift = camera.eye.map((value, index) => value - eyeBefore[index]);
+  const lookShift = camera.look.map((value, index) => value - lookBefore[index]);
+  eyeShift.forEach((value, index) => assert.ok(Math.abs(value - lookShift[index]) < 1e-8));
+});
+
+test('room preview zoom changes distance without moving the room target', () => {
+  const { manager, camera } = createManager();
+  manager.focusRoomForEditing(createRoom(), { duration: 0 });
+  const lookBefore = [...camera.look];
+  const distanceBefore = Math.hypot(...camera.eye.map((value, index) => value - camera.look[index]));
+  assert.ok(manager.zoomRoomCameraFromNavigator({ deltaY: -90 }));
+  const distanceAfter = Math.hypot(...camera.eye.map((value, index) => value - camera.look[index]));
+  assert.deepEqual(camera.look, lookBefore);
+  assert.ok(distanceAfter < distanceBefore);
+});
+
+test('room preview pan and zoom respect movement lock', () => {
+  const { manager } = createManager();
+  manager.focusRoomForEditing(createRoom(), { duration: 0 });
+  manager.roomCameraMovementLocked = true;
+  assert.equal(manager.panRoomCameraFromNavigator({ deltaX: 8, deltaY: 4 }), false);
+  assert.equal(manager.zoomRoomCameraFromNavigator({ deltaY: -80 }), false);
+});

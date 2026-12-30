@@ -780,6 +780,8 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     isRoomOrbitLocked: engineActions.camera?.isRoomOrbitLocked,
     moveRoomCameraFromNavigator: engineActions.camera?.moveRoomCameraFromNavigator,
     orbitRoomCameraFromNavigator: engineActions.camera?.orbitRoomCameraFromNavigator,
+    panRoomCameraFromNavigator: engineActions.camera?.panRoomCameraFromNavigator,
+    zoomRoomCameraFromNavigator: engineActions.camera?.zoomRoomCameraFromNavigator,
     setRoomCameraHeadingFromNavigator: engineActions.camera?.setRoomCameraHeadingFromNavigator,
     setRoomOrbitLock: engineActions.camera?.setRoomOrbitLock,
   };
@@ -787,6 +789,8 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   const getRoomOrbitLocked = useCallback(() => roomCameraActionsRef.current.isRoomOrbitLocked?.() || false, []);
   const moveRoomCameraFromNavigator = useCallback((position) => roomCameraActionsRef.current.moveRoomCameraFromNavigator?.(position) || false, []);
   const orbitRoomCameraFromNavigator = useCallback((delta) => roomCameraActionsRef.current.orbitRoomCameraFromNavigator?.(delta) || false, []);
+  const panRoomCameraFromNavigator = useCallback((delta) => roomCameraActionsRef.current.panRoomCameraFromNavigator?.(delta) || false, []);
+  const zoomRoomCameraFromNavigator = useCallback((delta) => roomCameraActionsRef.current.zoomRoomCameraFromNavigator?.(delta) || false, []);
   const rotateRoomCameraFromNavigator = useCallback((heading) => roomCameraActionsRef.current.setRoomCameraHeadingFromNavigator?.(heading) || false, []);
   const setRoomOrbitLockFromNavigator = useCallback((enabled) => roomCameraActionsRef.current.setRoomOrbitLock?.(enabled, activeRoomContextRef.current) || false, []);
 
@@ -936,9 +940,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     activeRoomContextRef.current = room;
     setActiveRoomContext(room);
     setRoomVisibilityMode(cameraMode === 'room-lock' ? 'room-only' : 'room-cutaway');
-    engineActions.selectRoom?.(room);
-    setIsRightPanelOpen(true);
-    setRightTab('properties');
+    engineActions.selectRoom?.(room, { openProperties: false });
     if (!focus) return;
 
     if (cameraMode === 'room-lock') {
@@ -990,7 +992,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     // visibility is controlled separately by Room / Ghost / Building buttons.
     if (!room) return false;
     engineActions.camera.setRoomBoundaryLock?.(false);
-    engineActions.selectRoom?.(room);
+    engineActions.selectRoom?.(room, { openProperties: false });
     activeRoomContextRef.current = room;
     setActiveRoomContext(room);
     setRoomCameraMode('free');
@@ -1038,7 +1040,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     if (activeRoomContextRef.current !== updatedRoom) {
       activeRoomContextRef.current = updatedRoom;
       setActiveRoomContext(updatedRoom);
-      if (String(engineState.selectedRoom?.id || '') === activeId) roomCameraActionsRef.current.selectRoom?.(updatedRoom);
+      if (String(engineState.selectedRoom?.id || '') === activeId) roomCameraActionsRef.current.selectRoom?.(updatedRoom, { openProperties: false });
       if (roomCameraMode === 'locked') roomCameraActionsRef.current.setRoomBoundaryLock?.(true, updatedRoom);
       else if (isRoomFocusEditing) roomCameraActionsRef.current.updateRoomFocusRoom?.(updatedRoom);
       // The activeRoomContext update below reapplies the reversible
@@ -1092,7 +1094,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
   const handleRoomCameraPreset = useCallback((preset) => {
     const room = activeRoomContext || engineState.selectedRoom;
     if (!room?.id) return false;
-    engineActions.selectRoom?.(room);
+    engineActions.selectRoom?.(room, { openProperties: false });
     activeRoomContextRef.current = room;
     setActiveRoomContext(room);
     setRoomVisibilityMode('room-cutaway');
@@ -1103,28 +1105,24 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     });
     setIsRoomFocusEditing(Boolean(focused));
     setCameraProjection(preset === 'top' ? 'ortho' : 'perspective');
-    setIsRightPanelOpen(true);
-    setRightTab('properties');
     return Boolean(focused);
-  }, [activeRoomContext, engineState.selectedRoom, engineActions, setIsRightPanelOpen, setRightTab]);
+  }, [activeRoomContext, engineState.selectedRoom, engineActions]);
 
   const returnToRoomOverview = useCallback(() => {
     if (!activeRoomContext) return;
-    engineActions.selectRoom?.(activeRoomContext);
+    engineActions.selectRoom?.(activeRoomContext, { openProperties: false });
     setRoomVisibilityMode('room-cutaway');
     const focused = engineActions.camera.focusRoomForEditing?.(activeRoomContext, { duration: 0.72, preset: 'corner-a' });
     setIsRoomFocusEditing(Boolean(focused));
     setRoomCameraMode('free');
     if (!focused) engineActions.camera.focusRoom?.(activeRoomContext, 'perspective', 0.6);
     setCameraProjection('perspective');
-    setIsRightPanelOpen(true);
-    setRightTab('properties');
   }, [activeRoomContext, engineActions]);
 
   const walkSelectedRoom = useCallback(() => {
     const room = activeRoomContext || engineState.selectedRoom;
     if (!room) return false;
-    engineActions.selectRoom?.(room);
+    engineActions.selectRoom?.(room, { openProperties: false });
     setRoomVisibilityMode('room-only');
     const entered = engineActions.camera.enterRoom?.(room, { duration: 0.9, eyeHeight: 1.55, lockBoundary: true });
     setIsRoomFocusEditing(false);
@@ -1147,7 +1145,7 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
     if (!room) return;
     activeRoomContextRef.current = room;
     setActiveRoomContext(room);
-    engineActions.selectRoom?.(room);
+    engineActions.selectRoom?.(room, { openProperties: false });
     engineActions.camera.focusRoom?.(room, 'plan', 0.7);
     setIsRoomFocusEditing(false);
     setRoomCameraMode('free');
@@ -2828,6 +2826,8 @@ const BIMViewer = ({ activeProject, onDelete, onAdd, onReplaceProject, onOpenSav
             getOrbitLocked={getRoomOrbitLocked}
             onMoveCamera={moveRoomCameraFromNavigator}
             onOrbitCamera={orbitRoomCameraFromNavigator}
+            onPanCamera={panRoomCameraFromNavigator}
+            onZoomCamera={zoomRoomCameraFromNavigator}
             onRotateCamera={rotateRoomCameraFromNavigator}
             onSetOrbitLock={setRoomOrbitLockFromNavigator}
             onSelectRoom={selectRoomInEditor}

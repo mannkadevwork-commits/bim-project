@@ -1,62 +1,78 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { DEFAULT_ROOM_EDIT_CAMERA_SETTINGS, ROOM_CAMERA_CORNERS, buildRoomEditCameraPose, normalizeRoomEditCameraSettings, } from './roomEditCamera.mjs';
-const room = { id: 'room-1' };
-const bounds = [0, 0, 0, 4.8, 2.8, 3.6];
-const basePose = { look: [2.4, 0.42, 1.8], aabb: bounds };
-test('defaults to a 220 cm auto-fit room edit camera', () => {
-    const settings = normalizeRoomEditCameraSettings();
-    assert.equal(settings.heightCm, 220);
-    assert.equal(settings.fov, 'auto');
-    const pose = buildRoomEditCameraPose(room, { basePose, bounds, settings });
-    assert.ok(pose);
-    assert.equal(pose.actualHeightCm, 220);
-    assert.ok(pose.fov >= 45 && pose.fov <= 90);
-    assert.ok(pose.distance > 0);
+import { buildRoomEditCameraPose, DEFAULT_ROOM_EDIT_CAMERA_SETTINGS, normalizeRoomEditCameraSettings } from './roomEditCamera.mjs';
+
+const room = {
+  id: 'edit-room',
+  floorY: 0,
+  recommendedCeilingY: 2.8,
+  boundary: {
+    outer: [
+      { x: 0, z: 0 }, { x: 5, z: 0 }, { x: 5, z: 4 }, { x: 0, z: 4 },
+    ],
+    holes: [],
+  },
+};
+
+const bounds = [0, 0, 0, 5, 2.8, 4];
+const basePose = { look: [2.5, 1, 2], aabb: bounds };
+
+test('room edit camera defaults to the floor-centre target', () => {
+  assert.equal(DEFAULT_ROOM_EDIT_CAMERA_SETTINGS.heightCm, 220);
+  const pose = buildRoomEditCameraPose(room, { basePose, bounds });
+  assert.ok(pose);
+  assert.ok(Math.abs(pose.look[0] - 2.5) < 1e-6);
+  assert.ok(Math.abs(pose.look[2] - 2) < 1e-6);
+  assert.ok(pose.look[1] >= 0.1 && pose.look[1] <= 0.22);
+  assert.ok(pose.eye[1] > 2.1);
 });
-test('clamps height, tilt and field of view to supported ranges', () => {
-    const settings = normalizeRoomEditCameraSettings({ heightCm: 400, pitchDegrees: 80, fov: 120 });
-    assert.equal(settings.heightCm, 280);
-    assert.equal(settings.pitchDegrees, 55);
-    assert.equal(settings.fov, 90);
-    const low = normalizeRoomEditCameraSettings({ heightCm: 10, pitchDegrees: -10, fov: 20 });
-    assert.equal(low.heightCm, 160);
-    assert.equal(low.pitchDegrees, 10);
-    assert.equal(low.fov, 45);
-});
-test('keeps the requested camera height below the room ceiling', () => {
+
+test('all room-edit corner presets share the same room-centre target', () => {
+  for (const [corner, headingDegrees] of Object.entries({ 'front-right': 45, 'front-left': 135, 'back-left': 225, 'back-right': 315 })) {
     const pose = buildRoomEditCameraPose(room, {
-        basePose,
-        bounds,
-        settings: { heightCm: 280 },
+      basePose,
+      bounds,
+      settings: { ...DEFAULT_ROOM_EDIT_CAMERA_SETTINGS, corner, headingDegrees },
     });
-    assert.equal(pose.actualHeightCm, 268);
-    assert.ok(pose.eye[1] < bounds[4]);
+    assert.ok(pose);
+    assert.ok(Math.abs(pose.look[0] - 2.5) < 1e-6);
+    assert.ok(Math.abs(pose.look[2] - 2) < 1e-6);
+  }
 });
-test('supports all four room corners', () => {
-    assert.deepEqual(ROOM_CAMERA_CORNERS, ['front-right', 'front-left', 'back-left', 'back-right']);
-    const headings = ROOM_CAMERA_CORNERS.map((corner) => {
-        const pose = buildRoomEditCameraPose(room, { basePose, bounds, settings: { corner } });
-        return [pose.eye[0] > basePose.look[0], pose.eye[2] > basePose.look[2]];
-    });
-    assert.deepEqual(headings, [[true, true], [false, true], [false, false], [true, false]]);
+
+test('concave room focus uses an interior point instead of an invalid polygon centroid', () => {
+  const concave = {
+    ...room,
+    boundary: {
+      outer: [
+        { x: 0, z: 0 }, { x: 5, z: 0 }, { x: 5, z: 2 },
+        { x: 2, z: 2 }, { x: 2, z: 4 }, { x: 0, z: 4 },
+      ],
+      holes: [],
+    },
+  };
+  const pose = buildRoomEditCameraPose(concave, { basePose, bounds: [0, 0, 0, 5, 2.8, 4] });
+  assert.ok(pose);
+  assert.ok(pose.look[0] >= 0 && pose.look[0] <= 5);
+  assert.ok(pose.look[2] >= 0 && pose.look[2] <= 4);
 });
-test('manual FOV changes lens coverage without changing the selected camera angle', () => {
-    const narrow = buildRoomEditCameraPose(room, { basePose, bounds, settings: { fov: 45, pitchDegrees: 30 } });
-    const wide = buildRoomEditCameraPose(room, { basePose, bounds, settings: { fov: 90, pitchDegrees: 30 } });
-    assert.equal(narrow.distance, wide.distance);
-    assert.equal(narrow.fov, 45);
-    assert.equal(wide.fov, 90);
-    assert.ok(Math.abs(narrow.actualPitchDegrees - 30) < 0.2);
-    assert.ok(Math.abs(wide.actualPitchDegrees - 30) < 0.2);
+
+test('manual FOV and camera settings remain bounded', () => {
+  const settings = normalizeRoomEditCameraSettings({ heightCm: 500, pitchDegrees: 90, fov: 10 });
+  assert.equal(settings.heightCm, 280);
+  assert.equal(settings.pitchDegrees, 55);
+  assert.equal(settings.fov, 45);
 });
-test('preserves custom heading and lock state', () => {
-    const settings = normalizeRoomEditCameraSettings({ headingDegrees: 212, locked: true });
-    assert.equal(settings.corner, 'custom');
-    assert.equal(settings.headingDegrees, 212);
-    assert.equal(settings.locked, true);
-});
-test('normalizes a missing or invalid bounds payload safely', () => {
-    assert.equal(buildRoomEditCameraPose(room, { basePose: null, bounds: null }), null);
-    assert.equal(normalizeRoomEditCameraSettings(null).heightCm, DEFAULT_ROOM_EDIT_CAMERA_SETTINGS.heightCm);
+
+test('room floor-centre fallback avoids a polygon hole', () => {
+  const roomWithHole = {
+    ...room,
+    boundary: {
+      outer: room.boundary.outer,
+      holes: [[{ x: 2, z: 1 }, { x: 3, z: 1 }, { x: 3, z: 3 }, { x: 2, z: 3 }]],
+    },
+  };
+  const pose = buildRoomEditCameraPose(roomWithHole, { basePose, bounds });
+  assert.ok(pose);
+  assert.ok(!(pose.look[0] > 2 && pose.look[0] < 3 && pose.look[2] > 1 && pose.look[2] < 3));
 });

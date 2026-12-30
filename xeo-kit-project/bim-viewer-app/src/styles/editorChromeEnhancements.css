@@ -1,0 +1,31 @@
+div:has(> canvas#myNavCubeCanvas) {
+  bottom: 120px !important;
+}
+
+.hci-transform-toolbar-drag-handle {
+  position: relative;
+  touch-action: none;
+  user-select: none;
+}
+
+.hci-transform-toolbar-drag-handle::after {
+  content: 'MOVE';
+  flex-shrink: 0;
+  margin-left: auto;
+  padding: 2px 5px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-radius: 5px;
+  color: rgba(148, 163, 184, 0.85);
+  font-size: 7px;
+  font-weight: 800;
+  letter-spacing: 0.12em;
+}
+
+.hci-transform-toolbar-drag-handle[data-hci-dragging='true']::after {
+  border-color: rgba(255, 145, 77, 0.5);
+  color: #ffb07a;
+}
+
+body:has([data-bottom-dock-collapsed='true']) [class*='bottom-[108px]'][class*='z-[120]'] {
+  bottom: 68px !important;
+}

@@ -1,12 +1,5 @@
-import {
-  Expand,
-  Plus,
-  Maximize,
-  Minimize,
-  Orbit,
-  Shrink,
-  Trash2,
-} from 'lucide-react';
+import { useState } from 'react';
+import { ChevronDown, ChevronUp, Expand, Plus, Maximize, Minimize, Orbit, Shrink, Trash2 } from 'lucide-react';
 import { EditorViewSwitcher } from './EditorViewSwitcher';
 
 export const BottomDock = ({
@@ -21,6 +14,7 @@ export const BottomDock = ({
   toggleBrowserFullscreen,
   isDarkMode = true,
 }) => {
+  const [collapsed, setCollapsed] = useState(false);
   const shell = isDarkMode
     ? 'border-slate-700/80 bg-[#0b1322]/94 text-slate-100 shadow-[0_14px_40px_rgba(0,0,0,0.32)]'
     : 'border-slate-200/90 bg-white/95 text-slate-800 shadow-[0_12px_36px_rgba(15,23,42,0.16)]';
@@ -31,8 +25,25 @@ export const BottomDock = ({
   const label = 'hidden xl:inline';
   const separator = <span aria-hidden="true" className={`mx-0.5 h-6 w-px shrink-0 ${isDarkMode ? 'bg-slate-700/80' : 'bg-slate-200'}`} />;
 
+  if (collapsed) {
+    return (
+      <button
+        type="button"
+        onClick={() => setCollapsed(false)}
+        className={`pointer-events-auto inline-flex h-8 items-center gap-2 rounded-full border px-3 text-[9px] font-bold backdrop-blur-2xl transition ${shell}`}
+        title="Expand workspace dock"
+        aria-label="Expand bottom dock"
+        aria-expanded="false"
+        data-bottom-dock-collapsed="true"
+      >
+        <ChevronUp className="h-3.5 w-3.5 text-[#ff914d]" />
+        Show workspace dock
+      </button>
+    );
+  }
+
   return (
-    <div className={`pointer-events-auto mx-auto flex w-fit min-w-0 max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto overscroll-x-contain rounded-2xl border px-2 py-1.5 backdrop-blur-2xl ${shell}`} aria-label="Workspace actions">
+    <div className={`pointer-events-auto mx-auto flex w-fit min-w-0 max-w-full flex-nowrap items-center gap-1.5 overflow-x-auto overscroll-x-contain rounded-2xl border px-2 py-1.5 backdrop-blur-2xl ${shell}`} aria-label="Workspace actions" data-bottom-dock-expanded="true">
       <button type="button" onClick={onAdd} className={`${base} ${idle}`} title="Import a model" aria-label="Import model">
         <Plus className="h-4 w-4 shrink-0" />
         <span className={label}>Import</span>
@@ -57,6 +68,9 @@ export const BottomDock = ({
       <button type="button" onClick={onDelete} className={`${base} ${isDarkMode ? 'text-rose-300 hover:bg-rose-500/10 hover:text-rose-200' : 'text-rose-600 hover:bg-rose-50 hover:text-rose-700'}`} title="Delete current project" aria-label="Delete project">
         <Trash2 className="h-4 w-4 shrink-0" />
         <span className={label}>Delete</span>
+      </button>
+      <button type="button" onClick={() => setCollapsed(true)} className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl transition ${idle}`} title="Collapse bottom dock" aria-label="Collapse bottom dock">
+        <ChevronDown className="h-4 w-4" />
       </button>
     </div>
   );
