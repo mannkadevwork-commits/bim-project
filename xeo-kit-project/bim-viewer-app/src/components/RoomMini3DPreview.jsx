@@ -215,7 +215,7 @@ const makeOpeningMarker = (opening, model) => {
     mesh.rotation.y = opening.wallAngle;
     return mesh;
 };
-export const RoomMini3DPreview = ({ room, cameraPose, materialState = {}, isDarkMode = true, interactive = false, onOrbitCamera, onOpenCameraSettings, }) => {
+export const RoomMini3DPreview = ({ room, cameraPose, materialState = {}, isDarkMode = true, interactive = false, onOrbitCamera, onPanCamera, onZoomCamera, onOpenCameraSettings, }) => {
     const hostRef = useRef(null);
     const sceneRef = useRef(null);
     const rendererRef = useRef(null);
@@ -259,10 +259,18 @@ export const RoomMini3DPreview = ({ room, cameraPose, materialState = {}, isDark
         const render = () => {
             const width = Math.max(90, host.clientWidth || 280);
             const height = Math.max(90, host.clientHeight || 176);
+            const activeCamera = cameraRef.current;
             renderer.setSize(width, height, false);
-            camera.aspect = width / height;
-            camera.updateProjectionMatrix();
-            renderer.render(scene, camera);
+            if (activeCamera?.isPerspectiveCamera) activeCamera.aspect = width / height;
+            if (activeCamera?.isOrthographicCamera) {
+                const halfHeight = Math.max(0.1, Math.abs(activeCamera.top));
+                activeCamera.left = -halfHeight * (width / height);
+                activeCamera.right = halfHeight * (width / height);
+                activeCamera.top = halfHeight;
+                activeCamera.bottom = -halfHeight;
+            }
+            activeCamera?.updateProjectionMatrix?.();
+            if (activeCamera) renderer.render(scene, activeCamera);
         };
         const observer = typeof ResizeObserver !== 'undefined' ? new ResizeObserver(render) : null;
         observer?.observe(host);
@@ -282,10 +290,9 @@ export const RoomMini3DPreview = ({ room, cameraPose, materialState = {}, isDark
     }, [isDarkMode]);
     useEffect(() => {
         const group = roomGroupRef.current;
-        const camera = cameraRef.current;
         const renderer = rendererRef.current;
         const scene = sceneRef.current;
-        if (!group || !camera || !renderer || !scene)
+        if (!group || !cameraRef.current || !renderer || !scene)
             return;
         [...group.children].forEach((child) => {
             group.remove(child);
@@ -294,10 +301,10 @@ export const RoomMini3DPreview = ({ room, cameraPose, materialState = {}, isDark
         markerRef.current = null;
         const model = buildRoomMiniPreviewGeometry(room);
         if (!model) {
-            renderer.render(scene, camera);
+            renderer.render(scene, cameraRef.current);
             return;
         }
-        const renderAgain = () => renderer.render(scene, camera);
+        const renderAgain = () => renderer.render(scene, cameraRef.current);
         group.add(makeRoomFloor(model, resolvedMaterials.floor, isDarkMode, renderer, renderAgain));
         model.walls.forEach((wall) => {
             const definition = resolvedMaterials.walls?.[wall.sourceGlobalId] || resolvedMaterials.defaultWall || resolvedMaterials.walls?.fallback || null;
@@ -318,58 +325,82 @@ export const RoomMini3DPreview = ({ room, cameraPose, materialState = {}, isDark
         group.add(marker);
         markerRef.current = marker;
         const span = model.span;
-        camera.position.set(span * 1.72, model.wallHeight * 1.2 + span * 0.38, span * 1.82);
-        camera.lookAt(0, model.floorY + model.wallHeight * 0.38, 0);
-        camera.near = Math.max(0.02, span * 0.002);
-        camera.far = span * 30 + model.wallHeight * 10;
-        camera.updateProjectionMatrix();
-        renderer.render(scene, camera);
+        const activeCamera = cameraRef.current;
+        activeCamera.position.set(span * 1.72, model.wallHeight * 1.2 + span * 0.38, span * 1.82);
+        activeCamera.lookAt(0, model.floorY + model.wallHeight * 0.38, 0);
+        activeCamera.near = Math.max(0.02, span * 0.002);
+        activeCamera.far = span * 30 + model.wallHeight * 10;
+        activeCamera.updateProjectionMatrix();
+        renderer.render(scene, activeCamera);
     }, [room, isDarkMode, resolvedMaterials]);
     useEffect(() => {
         const marker = markerRef.current;
         const model = buildRoomMiniPreviewGeometry(room);
         const renderer = rendererRef.current;
         const scene = sceneRef.current;
-        const camera = cameraRef.current;
-        if (!marker || !model || !renderer || !scene || !camera || !cameraPose?.eye || !cameraPose?.look)
+        const host = hostRef.current;
+        if (!marker || !model || !renderer || !scene || !host || !cameraPose?.eye || !cameraPose?.look)
             return;
-        const eyeX = Number(cameraPose.eye[0]);
-        const eyeZ = Number(cameraPose.eye[2]);
-        const lookX = Number(cameraPose.look[0]);
-        const lookZ = Number(cameraPose.look[2]);
-        const eyeY = Number(cameraPose.eye[1]);
-        const lookY = Number(cameraPose.look[1]);
-        if (![eyeX, eyeZ, lookX, lookZ, eyeY, lookY].every(Number.isFinite))
+        const eye = cameraPose.eye.slice(0, 3).map(Number);
+        const look = cameraPose.look.slice(0, 3).map(Number);
+        if (![...eye, ...look].every(Number.isFinite))
             return;
         const minX = model.bounds.minX - model.span * 0.25;
         const maxX = model.bounds.maxX + model.span * 0.25;
         const minZ = model.bounds.minZ - model.span * 0.25;
         const maxZ = model.bounds.maxZ + model.span * 0.25;
-        marker.position.set(THREE.MathUtils.clamp(eyeX, minX, maxX) - model.center.x, 0, THREE.MathUtils.clamp(eyeZ, minZ, maxZ) - model.center.z);
-        marker.rotation.y = Math.atan2(lookX - eyeX, lookZ - eyeZ);
-        const deltaX = eyeX - lookX;
-        const deltaY = eyeY - lookY;
-        const deltaZ = eyeZ - lookZ;
-        const horizontal = Math.max(Math.hypot(deltaX, deltaZ), 0.001);
-        const azimuth = Math.atan2(deltaZ, deltaX);
-        const elevation = THREE.MathUtils.clamp(Math.atan2(deltaY, horizontal), 0.26, 0.92);
-        const previewLookY = model.wallHeight * 0.38;
-        const previewDistance = model.span * 2.75;
-        const horizontalDistance = previewDistance * Math.cos(elevation);
-        camera.position.set(Math.cos(azimuth) * horizontalDistance, previewLookY + previewDistance * Math.sin(elevation), Math.sin(azimuth) * horizontalDistance);
-        camera.lookAt(0, previewLookY, 0);
+        marker.position.set(THREE.MathUtils.clamp(eye[0], minX, maxX) - model.center.x, 0, THREE.MathUtils.clamp(eye[2], minZ, maxZ) - model.center.z);
+        marker.rotation.y = Math.atan2(look[0] - eye[0], look[2] - eye[2]);
+        const width = Math.max(90, host.clientWidth || 280);
+        const height = Math.max(90, host.clientHeight || 176);
+        const aspect = width / height;
+        let camera = cameraRef.current;
+        if (cameraPose.projection === 'ortho') {
+            if (!camera?.isOrthographicCamera) {
+                const scale = Math.max(model.span * 0.45, Number(cameraPose.orthoScale) || model.span * 2.5);
+                camera = new THREE.OrthographicCamera(-scale * aspect / 2, scale * aspect / 2, scale / 2, -scale / 2, 0.02, model.span * 40 + model.wallHeight * 12);
+                cameraRef.current = camera;
+            }
+            const scale = Math.max(model.span * 0.35, Number(cameraPose.orthoScale) || model.span * 2.5);
+            camera.left = -scale * aspect / 2;
+            camera.right = scale * aspect / 2;
+            camera.top = scale / 2;
+            camera.bottom = -scale / 2;
+        } else {
+            if (!camera?.isPerspectiveCamera) {
+                camera = new THREE.PerspectiveCamera(52, aspect, 0.02, model.span * 40 + model.wallHeight * 12);
+                cameraRef.current = camera;
+            }
+            camera.aspect = aspect;
+            camera.fov = THREE.MathUtils.clamp(Number(cameraPose.fov) || 52, 25, 100);
+        }
+        camera.near = Math.max(0.02, model.span * 0.0015);
+        camera.far = model.span * 40 + model.wallHeight * 12;
+        camera.position.set(eye[0] - model.center.x, eye[1], eye[2] - model.center.z);
+        const up = Array.isArray(cameraPose.up) && cameraPose.up.length >= 3 ? cameraPose.up : [0, 1, 0];
+        camera.up.set(
+            Number.isFinite(Number(up[0])) ? Number(up[0]) : 0,
+            Number.isFinite(Number(up[1])) ? Number(up[1]) : 1,
+            Number.isFinite(Number(up[2])) ? Number(up[2]) : 0,
+        );
+        camera.lookAt(look[0] - model.center.x, look[1], look[2] - model.center.z);
+        camera.updateProjectionMatrix();
         renderer.render(scene, camera);
     }, [room, cameraPose]);
     const handlePointerDown = (event) => {
-        if (!interactive || !onOrbitCamera)
+        if (!interactive)
             return;
+        const mode = event.shiftKey || event.button === 1 || event.button === 2 ? 'pan' : 'orbit';
+        if (mode === 'orbit' && !onOrbitCamera) return;
+        if (mode === 'pan' && !onPanCamera) return;
         event.preventDefault();
-        pointerRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY };
+        if (event.button === 2) event.stopPropagation();
+        pointerRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, mode };
         try {
             event.currentTarget.setPointerCapture(event.pointerId);
         }
         catch (error) {
-            return;
+            pointerRef.current = null;
         }
     };
     const handlePointerMove = (event) => {
@@ -377,9 +408,16 @@ export const RoomMini3DPreview = ({ room, cameraPose, materialState = {}, isDark
             return;
         const deltaX = event.clientX - pointerRef.current.x;
         const deltaY = event.clientY - pointerRef.current.y;
+        const mode = pointerRef.current.mode;
         pointerRef.current = { ...pointerRef.current, x: event.clientX, y: event.clientY };
-        if (Math.abs(deltaX) + Math.abs(deltaY) > 0)
-            onOrbitCamera?.({ deltaX, deltaY });
+        if (Math.abs(deltaX) + Math.abs(deltaY) <= 0) return;
+        if (mode === 'pan') onPanCamera?.({ deltaX, deltaY });
+        else onOrbitCamera?.({ deltaX, deltaY });
+    };
+    const handleWheel = (event) => {
+        if (!interactive || !onZoomCamera) return;
+        event.preventDefault();
+        onZoomCamera?.({ deltaY: event.deltaY });
     };
     const handlePointerUp = (event) => {
         pointerRef.current = null;
@@ -395,7 +433,7 @@ export const RoomMini3DPreview = ({ room, cameraPose, materialState = {}, isDark
     const floorLabel = resolvedMaterials.floor?.name || resolvedMaterials.floor?.label || '';
     const wallLabel = resolvedMaterials.defaultWall?.name || resolvedMaterials.defaultWall?.label || '';
     return (<div className="relative h-full w-full overflow-hidden rounded-lg">
-      <div ref={hostRef} className="absolute inset-0" onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerCancel={handlePointerUp} onLostPointerCapture={handlePointerUp} style={{ cursor: interactive ? 'grab' : 'default' }} aria-label="Miniature 3D room preview"/>
+      <div ref={hostRef} className="absolute inset-0" onPointerDown={handlePointerDown} onPointerMove={handlePointerMove} onPointerUp={handlePointerUp} onPointerCancel={handlePointerUp} onLostPointerCapture={handlePointerUp} onWheel={handleWheel} onContextMenu={(event) => event.preventDefault()} style={{ cursor: interactive ? 'grab' : 'default', touchAction: 'none' }} aria-label="Miniature 3D room preview"/>
       <div className="pointer-events-none absolute left-2 top-2 flex items-center gap-1 rounded-md border border-slate-500/30 bg-slate-950/65 px-1.5 py-1 text-[8px] font-bold text-slate-100 backdrop-blur">
         <Box className="h-3 w-3 text-sky-300"/> ROOM 3D PREVIEW
       </div>

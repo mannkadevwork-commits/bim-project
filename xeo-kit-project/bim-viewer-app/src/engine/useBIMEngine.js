@@ -3171,15 +3171,17 @@ export const useBIMEngine = (activeProject, projectStateRef, projectState, onAss
       toggleClipping,
       setNavMode,
       setSelectedObject,
-      selectRoom: (room) => {
+      selectRoom: (room, { openProperties = true } = {}) => {
         if (!room?.id) return false;
         updateRoomPickMode(false);
         clearSelection();
         selectedRoomRef.current = room;
         setSelectedRoom(room);
         roomSelectionControllerRef.current?.setSelectedRoom(room.id);
-        setIsRightPanelOpen(true);
-        setRightTab('properties');
+        if (openProperties) {
+          setIsRightPanelOpen(true);
+          setRightTab('properties');
+        }
         return true;
       },
       syncRooms: (rooms) => roomSelectionControllerRef.current?.sync(rooms) || 0,

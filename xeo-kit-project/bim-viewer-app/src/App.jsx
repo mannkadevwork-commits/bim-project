@@ -10,6 +10,8 @@ import { AlertTriangle } from 'lucide-react';
 import ProjectStartModal from './components/ProjectStartModal';
 import WalkthroughPage from './pages/WalkthroughPage';
 import IFCEditorPage from './pages/IFCEditorPage';
+import EditorTopBar from './components/EditorTopBar';
+import './styles/editorExperience.css';
 
 const ensureIfcFileName = (value, fallback = 'model.ifc') => {
   const name = String(value || '').trim();
@@ -25,15 +27,11 @@ function ViewerApp() {
   const [isContinuingProject, setIsContinuingProject] = useState(false);
   const [isContactOpen, setIsContactOpen] = useState(false);
   const [startupMode, setStartupMode] = useState(() => localStorage.getItem('hci_startup_mode') || null);
-  
-  // NEW: Canonical project state holding { jobId, file, fileName }
   const [activeProject, setActiveProject] = useState(null);
   const [isDeleteModalOpen, setIsDeleteModalOpen] = useState(false);
   const [isResettingProject, setIsResettingProject] = useState(false);
   const [isSwitchingLayout, setIsSwitchingLayout] = useState(false);
 
-  // Validate the last project on startup, but DO NOT automatically open it.
-  // The user explicitly decides whether to continue or start a new project.
   useEffect(() => {
     let cancelled = false;
 
@@ -213,8 +211,6 @@ function ViewerApp() {
     };
     setActiveProject(nextProject);
 
-    // Persist the association so reopening/continuing this workspace keeps
-    // the Save design button in Update layout mode.
     try {
       localStorage.setItem('hci_active_project', JSON.stringify({
         jobId: nextProject.jobId,
@@ -261,9 +257,6 @@ function ViewerApp() {
       localStorage.removeItem('hci_active_project');
       localStorage.removeItem('hci_startup_mode');
       setStartupMode(null);
-
-      // Unmount the viewer before opening the modal so no old loader can keep
-      // running while the next project is being created.
       setActiveProject(null);
       setIsUploadOpen(true);
     } catch (error) {
@@ -281,10 +274,6 @@ function ViewerApp() {
     setIsSwitchingLayout(true);
 
     try {
-      // Create a fresh working project from the saved snapshot. This is the
-      // important distinction from the 360 preview: the editor receives the
-      // snapshot IFC + project_state and restores it through the normal xeokit
-      // project-loading path.
       const response = await fetch(
         `${API_BASE_URL}/api/projects/${encodeURIComponent(activeProject.jobId)}/saved-layouts/${encodeURIComponent(layout.id)}/restore`,
         { method: 'POST' }
@@ -365,9 +354,6 @@ function ViewerApp() {
         type: 'application/octet-stream',
       });
 
-      // The layout is a full project replacement: discard only the browser
-      // state for the previous active project. The backend archives the old
-      // project for server-side history.
       localStorage.removeItem(`hci_state_${oldJobId}`);
 
       const nextProject = {
@@ -389,8 +375,6 @@ function ViewerApp() {
         savedLayoutName: null,
       }));
 
-      // Changing the project key forces BIMViewer to unmount the old viewer
-      // and initialize a completely fresh scene for the new IFC.
       setActiveProject(nextProject);
       setIsUploadOpen(false);
     } catch (error) {
@@ -402,7 +386,7 @@ function ViewerApp() {
   };
 
   return (
-    <div className="relative w-screen h-screen bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-50 transition-colors duration-300 overflow-hidden flex flex-col">
+    <div className="hci-editor-shell relative flex h-screen w-screen flex-col overflow-hidden bg-slate-50 text-slate-900 transition-colors duration-300 dark:bg-slate-950 dark:text-slate-50">
       {!activeProject && (
         <Navbar
           onOpenUpload={() => setIsUploadOpen(true)}
@@ -410,7 +394,11 @@ function ViewerApp() {
         />
       )}
 
-      <div className="flex-1 relative h-full">
+      {activeProject && !isBooting && (
+        <EditorTopBar projectName={activeProject.fileName} onDelete={handleDeleteRequest}/>
+      )}
+
+      <div className="relative h-full min-h-0 flex-1">
         {!isBooting && activeProject ? (
           <BIMViewer
             key={activeProject.jobId}
@@ -428,7 +416,7 @@ function ViewerApp() {
         <div className="fixed inset-0 z-[300] flex items-center justify-center bg-slate-950">
           <div className="text-center">
             <div className="mx-auto mb-4 h-10 w-10 rounded-full border-4 border-slate-700 border-t-cyan-400 animate-spin" />
-            <p className="text-white font-semibold">Preparing your workspace</p>
+            <p className="font-semibold text-white">Preparing your workspace</p>
             <p className="mt-1 text-sm text-slate-400">Checking your last project…</p>
           </div>
         </div>
@@ -471,9 +459,9 @@ function ViewerApp() {
 
       {isSwitchingLayout && (
         <div className="fixed inset-0 z-[260] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm">
-          <div className="rounded-2xl bg-slate-900 border border-slate-700 px-8 py-7 text-center shadow-2xl">
+          <div className="rounded-2xl border border-slate-700 bg-slate-900 px-8 py-7 text-center shadow-2xl">
             <div className="mx-auto mb-4 h-10 w-10 rounded-full border-4 border-slate-600 border-t-[#ff914d] animate-spin" />
-            <p className="text-white font-semibold">Loading new layout…</p>
+            <p className="font-semibold text-white">Loading new layout…</p>
             <p className="mt-1 text-sm text-slate-400">Replacing the current project with a fresh workspace.</p>
           </div>
         </div>
@@ -481,9 +469,9 @@ function ViewerApp() {
 
       {isResettingProject && (
         <div className="fixed inset-0 z-[250] flex items-center justify-center bg-slate-950/70 backdrop-blur-sm">
-          <div className="rounded-2xl bg-slate-900 border border-slate-700 px-8 py-7 text-center shadow-2xl">
+          <div className="rounded-2xl border border-slate-700 bg-slate-900 px-8 py-7 text-center shadow-2xl">
             <div className="mx-auto mb-4 h-10 w-10 rounded-full border-4 border-slate-600 border-t-[#ff914d] animate-spin" />
-            <p className="text-white font-semibold">Resetting project…</p>
+            <p className="font-semibold text-white">Resetting project…</p>
             <p className="mt-1 text-sm text-slate-400">Returning to the project start screen.</p>
           </div>
         </div>
@@ -491,29 +479,29 @@ function ViewerApp() {
 
       {isDeleteModalOpen && (
         <div className="fixed inset-0 z-[200] flex items-center justify-center bg-slate-900/50 backdrop-blur-sm">
-          <div className="bg-white dark:bg-slate-900 w-full max-w-md p-6 rounded-2xl shadow-2xl border border-slate-200 dark:border-slate-800 animate-in fade-in zoom-in-95 duration-200">
-            <div className="flex items-start gap-4 mb-4">
-              <div className="w-12 h-12 rounded-full bg-rose-100 dark:bg-rose-900/30 flex items-center justify-center shrink-0">
-                <AlertTriangle className="w-6 h-6 text-rose-600 dark:text-rose-400" />
+          <div className="w-full max-w-md animate-in fade-in zoom-in-95 rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl duration-200 dark:border-slate-800 dark:bg-slate-900">
+            <div className="mb-4 flex items-start gap-4">
+              <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-rose-100 dark:bg-rose-900/30">
+                <AlertTriangle className="h-6 w-6 text-rose-600 dark:text-rose-400" />
               </div>
               <div>
                 <h3 className="text-lg font-bold text-slate-900 dark:text-white">Delete Current Project?</h3>
-                <p className="text-sm text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                <p className="mt-1 text-sm leading-relaxed text-slate-500 dark:text-slate-400">
                   This will archive the current project and return you to the project start screen. Choose a new layout or upload an IFC to start again.
                 </p>
               </div>
             </div>
-            <div className="flex gap-3 mt-6">
-              <button 
+            <div className="mt-6 flex gap-3">
+              <button
                 onClick={() => setIsDeleteModalOpen(false)}
-                className="flex-1 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                className="flex-1 rounded-xl border border-slate-200 py-2.5 font-semibold text-slate-600 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
               >
                 Cancel
               </button>
-              <button 
+              <button
                 onClick={confirmDelete}
                 disabled={isResettingProject}
-                className="flex-1 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-semibold transition-colors shadow-sm"
+                className="flex-1 rounded-xl bg-rose-600 py-2.5 font-semibold text-white shadow-sm transition-colors hover:bg-rose-700"
               >
                 {isResettingProject ? 'Resetting...' : 'Yes, Delete Project'}
               </button>
@@ -531,8 +519,8 @@ function App() {
       <Routes>
         <Route path="/" element={<ViewerApp />} />
         <Route path="/admin" element={<AdminPanel />} />
-         <Route path="/walkthrough/:jobId" element={<WalkthroughPage />} />
-         <Route path="/ifc-editor" element={<IFCEditorPage />} />
+        <Route path="/walkthrough/:jobId" element={<WalkthroughPage />} />
+        <Route path="/ifc-editor" element={<IFCEditorPage />} />
       </Routes>
     </BrowserRouter>
   );

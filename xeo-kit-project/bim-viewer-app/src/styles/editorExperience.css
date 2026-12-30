@@ -1,0 +1,47 @@
+.hci-editor-shell .absolute.inset-y-0.left-0 > div > div:first-child {
+  display: none !important;
+}
+
+.hci-editor-shell .absolute.inset-y-0.right-0 > div > div:first-child > div:first-child {
+  display: none !important;
+}
+
+.hci-editor-shell [aria-label="Room camera and floor map navigator"] [aria-label="Room map with selectable room areas and camera position"] {
+  transform: scale(1.16);
+  transform-origin: center;
+}
+
+.hci-editor-shell [aria-label="Room camera and floor map navigator"] [aria-label="Miniature 3D room preview"] canvas {
+  transform: scale(1.38);
+  transform-origin: 50% 54%;
+}
+
+.hci-editor-topbar #hci-editor-toolbar-slot > div {
+  position: relative !important;
+  inset: auto !important;
+  width: 100%;
+}
+
+.hci-editor-topbar #hci-editor-toolbar-slot [aria-label="Editing tools and camera views"] {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@media (max-width: 1100px) {
+  .hci-editor-topbar {
+    gap: 0.4rem;
+    padding-left: 0.5rem;
+    padding-right: 0.5rem;
+  }
+
+  .hci-editor-topbar > div:first-child {
+    width: 190px;
+    min-width: 150px;
+    gap: 0.4rem;
+  }
+
+  .hci-editor-topbar > div:last-child {
+    width: 190px;
+    min-width: 160px;
+  }
+}
